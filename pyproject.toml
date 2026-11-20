@@ -3,7 +3,7 @@ name = "snc_cribl_mcp"
 version = "0.3.0"
 description = "Cribl MCP for the Cribl-to-Code project"
 readme = "README.md"
-requires-python = ">=3.14"
+requires-python = ">=3.15"
 license = { text = "MIT-0" }
 classifiers = [
   "License :: OSI Approved :: MIT No Attribution License (MIT-0)",
@@ -11,9 +11,9 @@ classifiers = [
 ]
 dependencies = [
   "pydantic>=2.12.5",
-  "fastmcp[apps,code-mode]>=4",
+  "fastmcp>=4.2.0",
   "python-dotenv>=1.1.1",
-  "cribl-control-plane>=0.11.0",
+  "cribl-control-plane>=0.14.0",
   "keyring>=25.7.0",
   "pyyaml>=6.0.3",
 ]
@@ -41,7 +41,7 @@ packages = ["src/snc_cribl_mcp"]
 
 [tool.ruff]
 line-length = 128
-target-version = "py314"
+target-version = "py315"
 src = ["src"]
 exclude = ["docs/", ".venv/", "build/", "dist/"]
 
@@ -76,7 +76,7 @@ ignore = [
 ]
 
 [tool.pyright]
-pythonVersion = "3.14"
+pythonVersion = "3.15"
 typeCheckingMode = "strict"
 include = ["src/snc_cribl_mcp", "tests"]
 extraPaths = ["src"]

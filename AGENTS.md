@@ -17,7 +17,7 @@ uv run pytest                              # run tests
 - **Package manager:** uv
 - **Virtual env:** `.venv/` (created by `uv sync`)
 - **Entry point:** `src/snc_cribl_mcp/server.py`
-- **Python version:** 3.14+
+- **Python version:** 3.145+
 
 ## Build & Test
 
@@ -46,10 +46,7 @@ uv run pyright                             # type check
 
 Before writing code:
 
-1. **Cribl SDK:** Check `docs/CRIBL-SDK-README.md` for examples, documentation and best practices
-2. **Cribl API:** Refer to the [Cribl API reference](https://docs.cribl.io/cribl-as-code/api/) for available endpoints (prefer SDK over direct calls); if you need a local OpenAPI spec, download it from Cribl and place it at `docs/cribl-openapi-spec.yml` (gitignored)
-3. **Cribl:** Check `docs/cribl-llms.txt` for product documentation links and use fetch/search to retrieve details
-4. **FastMCP:** Check `docs/fastmcp-llms.txt` for links to latest docs from gofastmcp.com
+2. **Cribl API:** Refer to the [Cribl API reference](https://docs.cribl.io/cribl-as-code/api/) for available endpoints (prefer SDK over direct calls)
 5. **All:** Use the Context7 and Exa tools to search for the latest library documentation and examples
 6. **All:** Inspect the installed packages in `.venv/` rather than relying on memory
 
@@ -89,7 +86,6 @@ src/snc_cribl_mcp/
 └── tools/                 # MCP tool registrations
 
 tests/unit/                # pytest tests
-docs/                      # SDK docs, schemas, examples
 ```
 
 ## MCP Capabilities

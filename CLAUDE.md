@@ -25,9 +25,6 @@ MCP server exposing Cribl deployment metadata through tools. Uses FastMCP 4 and 
 **When working with external libraries:**
 
 - Inspect the actual installed package in `.venv/` rather than relying on memory
-- For `cribl-control-plane` SDK: check `docs/CRIBL-SDK-README.md` for examples, documentation and best practices
-- For endpoints where the SDK does not have a dedicated function, consult the local `docs/CRIBL-API-README.md`, `docs/CRIBL-API-AUTH.md`, or `docs/cribl-llms.txt`, the [Cribl API reference](https://docs.cribl.io/cribl-as-code/api/), or place a local OpenAPI spec at `docs/cribl-openapi-spec.yml` (gitignored; download from Cribl)
-- For FastMCP: Check `docs/fastmcp-llms.txt` for links to latest documentation from gofastmcp.com
 
 ## Commands
 
@@ -205,5 +202,4 @@ When you need to find something:
 - **Tool definitions**: `src/snc_cribl_mcp/tools/*.py` (list tools are `list_*.py`; non-list tools include `packs.py`, `edge_info.py`, `leader_overview.py`, `group_sync.py`, `config_manifest.py`, `version_control.py`, `system_settings.py`, `users.py`, `get_config_objects.py`, `copy_resource_config.py`, `validate_config_objects.py`, `validate_resource_sync.py`)
 - **API logic**: `src/snc_cribl_mcp/operations/*.py`
 - **Pydantic models**: `src/snc_cribl_mcp/models/`
-- **SDK examples**: `docs/CRIBL-SDK-README.md`
 - **Tests**: `tests/unit/test_*.py`
