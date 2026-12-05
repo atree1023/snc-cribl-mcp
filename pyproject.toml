@@ -86,8 +86,8 @@ preview = true
 # Existing workflow orchestration keeps related state and error boundaries together.
 "src/snc_cribl_mcp/operations/common.py" = ["too-many-statements-in-try-clause"]
 "src/snc_cribl_mcp/operations/config_manifest.py" = ["too-many-locals", "too-many-statements-in-try-clause"]
-# Manifest orchestration shares internal Git primitives with version_control.
-"src/snc_cribl_mcp/operations/manifest_git.py" = ["private-member-access", "too-many-statements-in-try-clause"]
+# Leader finalization shares internal Git primitives with version_control.
+"src/snc_cribl_mcp/operations/leader_git.py" = ["private-member-access"]
 "src/snc_cribl_mcp/operations/git_diff.py" = ["too-many-locals"]
 "src/snc_cribl_mcp/operations/sync.py" = ["too-many-locals", "too-many-statements-in-try-clause"]
 "src/snc_cribl_mcp/operations/validation_errors.py" = ["too-many-locals", "too-many-statements-in-try-clause"]

@@ -30,6 +30,7 @@ from snc_cribl_mcp.operations.common import (
     get_group_url,
     handle_product_unavailable,
     list_groups_minimal,
+    select_group_ids,
     serialize_model,
 )
 
@@ -1059,3 +1060,87 @@ class TestCollectItemsViaHttp:
         assert result["status"] == "validation_error"
         # When cause is not ValidationError, errors list should be empty
         assert result["errors"] == []
+
+
+class TestGroupScope:
+    """A group scope must restrict which groups are read, not just which rows are returned."""
+
+    @staticmethod
+    def _groups_response(*group_ids: str) -> MagicMock:
+        groups = []
+        for group_id in group_ids:
+            group = MagicMock()
+            group.model_dump.return_value = {"id": group_id}
+            groups.append(group)
+        return MagicMock(items=groups, count=len(groups), spec=["items", "count"])
+
+    @staticmethod
+    def _context(group_id: str | None, *, resource_type: str = "sources") -> tuple[CollectionContext, MagicMock]:
+        mock_client = MagicMock()
+        mock_client.sdk_configuration = MagicMock(
+            server_url="https://cribl.example.com",
+            async_client=MagicMock(spec=httpx.AsyncClient),
+        )
+        mock_ctx = MagicMock(spec=Context)
+        mock_ctx.warning = AsyncMock()
+        coll_ctx = CollectionContext(
+            client=mock_client,
+            product=ProductsCore.EDGE,
+            timeout_ms=10000,
+            ctx=mock_ctx,
+            resource_type=resource_type,
+            group_id=group_id,
+        )
+        return coll_ctx, mock_client
+
+    def test_select_group_ids_defaults_to_every_valid_group(self) -> None:
+        """Without a scope, every group with a usable id is kept in inventory order."""
+        groups: list[dict[str, Any]] = [{"id": "linux"}, {"name": "no id"}, {"groupId": "windows"}]
+        assert select_group_ids(groups, None) == ["linux", "windows"]
+
+    def test_select_group_ids_matches_exact_id_case_insensitively(self) -> None:
+        """A scope keeps only the exact id, preserving Cribl's spelling for the request URL."""
+        groups: list[dict[str, Any]] = [{"id": "linux"}, {"id": "Linux-Prod"}, {"id": "windows"}]
+        assert select_group_ids(groups, "LINUX-prod") == ["Linux-Prod"]
+        # Exact id only: a prefix or substring must not widen the scope.
+        assert select_group_ids(groups, "lin") == []
+
+    async def test_sdk_collection_reads_only_the_scoped_group(self) -> None:
+        """One scoped SDK query must issue exactly one per-group request, for that group."""
+        coll_ctx, mock_client = self._context("Windows")
+        mock_client.groups.list_async = AsyncMock(return_value=self._groups_response("linux", "windows", "macos"))
+        item = MagicMock()
+        item.model_dump.return_value = {"id": "in_winlog"}
+        list_method = AsyncMock(return_value=MagicMock(items=[item], count=1, spec=["items", "count"]))
+
+        result = await collect_items_via_sdk(coll_ctx, list_method)
+
+        assert [call.kwargs["server_url"] for call in list_method.await_args_list] == ["https://cribl.example.com/m/windows"]
+        assert [group["group_id"] for group in result["groups"]] == ["windows"]
+        assert result["total_count"] == 1
+
+    async def test_http_collection_reads_only_the_scoped_group(self) -> None:
+        """One scoped HTTP query must issue exactly one per-group request, for that group."""
+        coll_ctx, mock_client = self._context("windows", resource_type="variables")
+        mock_client.groups.list_async = AsyncMock(return_value=self._groups_response("linux", "windows", "macos"))
+        response = MagicMock(status_code=200)
+        response.json.return_value = {"items": [{"id": "var1"}], "count": 1}
+        http_get = AsyncMock(return_value=response)
+        mock_client.sdk_configuration.async_client.get = http_get
+        http_ctx = HttpCollectionContext(coll_ctx=coll_ctx, security=Security(bearer_auth="token"), endpoint_path="lib/vars")
+
+        result = await collect_items_via_http(http_ctx)
+
+        assert [call.args[0] for call in http_get.await_args_list] == ["https://cribl.example.com/m/windows/lib/vars"]
+        assert [group["group_id"] for group in result["groups"]] == ["windows"]
+
+    async def test_scope_matching_no_group_reads_nothing(self) -> None:
+        """An unknown scope returns an empty ok result without touching any group."""
+        coll_ctx, mock_client = self._context("absent")
+        mock_client.groups.list_async = AsyncMock(return_value=self._groups_response("linux", "windows"))
+        list_method = AsyncMock()
+
+        result = await collect_items_via_sdk(coll_ctx, list_method)
+
+        list_method.assert_not_awaited()
+        assert result == {"status": "ok", "total_count": 0, "groups": []}

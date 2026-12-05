@@ -144,6 +144,16 @@ type Push = Annotated[
     bool,
     Field(description="After success, push the Leader Git repository, including all earlier unpushed commits, to its remote."),
 ]
+type WorkflowPush = Annotated[
+    bool,
+    Field(
+        description=(
+            "Finish by pushing the Leader Git repository, including all earlier unpushed commits, to its remote. The push "
+            "is the last step and is still attempted after a partial failure, so commits that are already live are not "
+            "left unpushed. Pass false for a Leader without a Git remote."
+        )
+    ),
+]
 type CommitMessage = Annotated[str, Field(description="Commit message; must not be blank.")]
 type ManifestCommitMessage = Annotated[
     str,
@@ -312,8 +322,9 @@ type ConfigGroupId = Annotated[
     str | None,
     Field(
         description=(
-            "Exact group or fleet id (case-insensitive); names and descriptions do not match here. Omit for all "
-            "groups. Any value returns nothing for kind='groups'."
+            "Exact group or fleet id (case-insensitive); names and descriptions do not match here. Only that group "
+            "is read from Cribl, so set it (with product) whenever the group is known. Omit to read every group "
+            "and fleet. Any value returns nothing for kind='groups'."
         ),
     ),
 ]

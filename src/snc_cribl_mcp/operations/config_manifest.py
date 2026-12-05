@@ -317,11 +317,6 @@ def _leader_plan_item(snapshot_item: SnapshotItem, target_item: dict[str, Any] |
     }
 
 
-def _manifest_deploy_options(manifest: ConfigManifest) -> dict[str, Any]:
-    files = _manifest_leader_files(manifest)
-    return {"_leader_first": True, **({"_leader_files": files} if files else {})}
-
-
 async def _target_replication_plan(  # ruff: ignore[complex-structure, too-many-branches]
     target_server: str,
     *,
@@ -468,8 +463,13 @@ async def collect_manifest_git_status(
                     results.append({"group": selector, "status": "error", "error": _error(exc)})
             # Include descendants affected by inherited configuration; a mappings-only
             # manifest has no group scope and must not expand to the entire inventory.
-            targets = _manifest_target_closure(inventory, [item.group_id for item in selected]) if selected else []
-            for item in _deployment_order(targets):
+            # Order the complete hierarchy before restricting it: a selected subfleet's
+            # parent is outside the closure, so ordering the closure alone would report
+            # that existing parent as an unknown fleet.
+            targets = (
+                _manifest_target_closure(_deployment_order(inventory), [item.group_id for item in selected]) if selected else []
+            )
+            for item in targets:
                 try:
                     status = await _group_status(resolved, item)
                     results.append({"target": _target_status_snapshot(item, status), "status": "ok", "git": status})
@@ -1402,7 +1402,6 @@ async def plan_manifest_commit_deploy(
             stop_on_error=True,
             dry_run=True,
             groups=groups,
-            **_manifest_deploy_options(loaded.manifest),
         )
         inner_plan = cast("dict[str, Any]", inner["plan"])
         blocked.extend(cast("list[str]", inner_plan.get("blocked_reasons", [])))
@@ -1410,8 +1409,10 @@ async def plan_manifest_commit_deploy(
             "server": target,
             "receipt_sha256": receipt["receipt_sha256"],
             "inner_plan_sha256": inner_plan["plan_sha256"],
+            # Groups/fleets are committed and deployed first; the Leader commit and push close the run.
+            "workflow": inner_plan["workflow"],
+            "leader_commit": inner_plan["leader_commit"],
             "push_action": inner_plan["push_action"],
-            "leader_blocked_paths": inner_plan.get("leader_blocked_paths", []),
             "blocked_reasons": list(dict.fromkeys(blocked)),
             "summary": {
                 "target_count": len(cast("list[dict[str, Any]]", inner_plan["targets"])),
@@ -1428,16 +1429,6 @@ async def plan_manifest_commit_deploy(
                 for index, item in enumerate(cast("list[dict[str, Any]]", inner_plan["targets"]), start=1)
             ],
         }
-        if "provisioning_leader_commit" in inner_plan:
-            leader_commit = inner_plan["provisioning_leader_commit"]
-            body["leader_commit_before_fleets"] = {
-                key: leader_commit[key] for key in ("action", "files", "pending_files", "changes", "plan_sha256")
-            }
-        if "initial_leader_commit" in inner_plan:
-            initial = inner_plan["initial_leader_commit"]
-            body["initial_leader_commit"] = {key: initial[key] for key in ("scope", "action", "changes")}
-            body["initial_push_action"] = inner_plan["initial_push_action"]
-            body["workflow"] = inner_plan["workflow"]
         return {**body, "target_plan_sha256": _digest(body)}
 
     target_plans = await _bounded_map(list(receipt_targets), concurrency=effective_concurrency, operation=_plan)
@@ -1563,7 +1554,6 @@ async def execute_manifest_commit_deploy(  # ruff: ignore[complex-structure, too
                         stop_on_error=True,
                         dry_run=True,
                         groups=groups,
-                        **_manifest_deploy_options(loaded.manifest),
                     )
                     inner_plan = cast("dict[str, Any]", current["plan"])
                     blocked.extend(cast("list[str]", inner_plan.get("blocked_reasons", [])))
@@ -1604,7 +1594,6 @@ async def execute_manifest_commit_deploy(  # ruff: ignore[complex-structure, too
                             dry_run=False,
                             expected_plan_sha256=str(inner_plan["plan_sha256"]),
                             groups=groups,
-                            **_manifest_deploy_options(loaded.manifest),
                             progress_callback=_fleet_progress,
                         )
                         if not push and cast("dict[str, Any]", result.get("push", {})).get("requested") is True:
@@ -1616,11 +1605,7 @@ async def execute_manifest_commit_deploy(  # ruff: ignore[complex-structure, too
                             "summary": result["summary"],
                             "push": result["push"],
                             "errors": result["errors"],
-                            "provisioning_leader_commit": result.get("provisioning_leader_commit"),
-                            "initial_leader_commit": result.get("initial_leader_commit"),
-                            "initial_push": result.get("initial_push"),
-                            "final_leader_commit": result.get("leader_commit"),
-                            "final_push": result.get("final_push"),
+                            "leader_commit": result.get("leader_commit"),
                         }
                 except Exception as exc:  # ruff: ignore[blind-except] - preserve one leader failure without aborting peer leaders
                     detail = {"server": target, "status": "failed", "error": _error(exc)}
@@ -1655,7 +1640,6 @@ async def execute_manifest_commit_deploy(  # ruff: ignore[complex-structure, too
                 stop_on_error=True,
                 dry_run=True,
                 groups=groups,
-                **_manifest_deploy_options(loaded.manifest),
             )
             inner_plan = cast("dict[str, Any]", current["plan"])
             reasons.extend(cast("list[str]", inner_plan.get("blocked_reasons", [])))
@@ -1712,7 +1696,6 @@ async def execute_manifest_commit_deploy(  # ruff: ignore[complex-structure, too
         {
             "server": target,
             "status": detail.get("push", {}).get("status", "not_attempted" if push else "not_requested"),
-            "initial_status": (detail.get("initial_push") or {}).get("status", "not_attempted" if push else "not_requested"),
             **{key: detail["push"][key] for key in ("verification", "remote_sync_verified") if key in detail.get("push", {})},
         }
         for target, detail in sorted(results.items())
@@ -1728,10 +1711,6 @@ async def execute_manifest_commit_deploy(  # ruff: ignore[complex-structure, too
         "push_results_truncated": len(pushes) > _MAX_RESPONSE_DETAILS,
         "push_summary": {
             status: sum(item["status"] == status for item in pushes)
-            for status in ("pushed", "failed", "not_attempted", "not_requested", "noop")
-        },
-        "initial_push_summary": {
-            status: sum(item["initial_status"] == status for item in pushes)
             for status in ("pushed", "failed", "not_attempted", "not_requested", "noop")
         },
         "summary": {

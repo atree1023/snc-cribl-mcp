@@ -80,6 +80,8 @@ class CollectionContext:
     timeout_ms: int
     ctx: Context
     resource_type: str
+    # Exact group/fleet id (case-insensitive) to collect from; None collects every group.
+    group_id: str | None = None
 
 
 def serialize_model(obj: object) -> dict[str, Any]:
@@ -353,6 +355,27 @@ def extract_group_id(group: dict[str, Any]) -> str | None:
     return None
 
 
+def select_group_ids(groups: list[dict[str, Any]], group_id: str | None) -> list[str]:
+    """Return the group ids to collect from, honoring an optional exact-id scope.
+
+    Scoping here, before any per-group request is issued, is what keeps a query for
+    one group from reading every group and fleet of the product.
+
+    Args:
+        groups: Serialized group dictionaries for one product.
+        group_id: Exact group/fleet id to keep (case-insensitive), or None for all.
+
+    Returns:
+        Valid group ids in inventory order, restricted to the requested scope.
+
+    """
+    group_ids = [candidate for candidate in map(extract_group_id, groups) if candidate]
+    if group_id is None:
+        return group_ids
+    wanted = group_id.casefold()
+    return [candidate for candidate in group_ids if candidate.casefold() == wanted]
+
+
 async def handle_product_unavailable(
     ctx: Context,
     product: ProductsCore,
@@ -474,11 +497,10 @@ async def collect_items_via_sdk(
         msg = f"Network error while listing {coll_ctx.product.value} groups: {exception_detail(exc)}"
         raise RuntimeError(msg) from exc
 
-    # Filter groups with valid IDs and fetch items in parallel
-    valid_groups = [(group, extract_group_id(group)) for group in groups]
-    valid_groups = [(group, gid) for group, gid in valid_groups if gid]
+    # Keep groups with valid IDs inside the requested scope and fetch items in parallel
+    group_ids = select_group_ids(groups, coll_ctx.group_id)
 
-    if not valid_groups:
+    if not group_ids:
         return build_success_result([], is_grouped=True, groups=[])
 
     tasks = [
@@ -488,7 +510,7 @@ async def collect_items_via_sdk(
             list_method=list_method,
             single_response=single_response,
         )
-        for _, group_id in valid_groups
+        for group_id in group_ids
     ]
 
     try:
@@ -687,11 +709,10 @@ async def collect_items_via_http(http_ctx: HttpCollectionContext) -> ProductResu
     base_url = server_url.rstrip("/")
     headers = get_auth_headers(http_ctx.security)
 
-    # Filter groups with valid IDs and fetch items in parallel
-    valid_groups = [(group, extract_group_id(group)) for group in groups]
-    valid_groups = [(group, gid) for group, gid in valid_groups if gid]
+    # Keep groups with valid IDs inside the requested scope and fetch items in parallel
+    group_ids = select_group_ids(groups, coll_ctx.group_id)
 
-    if not valid_groups:
+    if not group_ids:
         return build_success_result([], is_grouped=True, groups=[])
 
     tasks = [
@@ -704,7 +725,7 @@ async def collect_items_via_http(http_ctx: HttpCollectionContext) -> ProductResu
             endpoint_path=http_ctx.endpoint_path,
             item_id=http_ctx.item_id,
         )
-        for _, group_id in valid_groups
+        for group_id in group_ids
     ]
     group_results: list[GroupEntry] = list(await asyncio.gather(*tasks))
 
@@ -806,6 +827,7 @@ __all__ = [
     "handle_product_unavailable",
     "is_counted_sdk_response",
     "list_groups_minimal",
+    "select_group_ids",
     "serialize_model",
     "unwrap_sdk_response",
 ]

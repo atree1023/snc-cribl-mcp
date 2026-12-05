@@ -9,7 +9,18 @@ All notable changes to snc-cribl-mcp will be documented in this file.
 - Added configurable deployment-job long polling: a 60-second default, configuration/environment overrides, per-call `wait_seconds`, and early completion without cancelling background work.
 - Added `get_manifest_git_status` to read target Leader and selected group/fleet status with bounded concurrency in one call.
 - Excluded ordinary Leader `groups.yml` edits from clean/dirty status and uncommitted-change blockers while retaining conflicts and complete mutation guards.
-- Changed manifest deployment to a reviewed global Leader commit and initial push, selected group/fleet deployment, then a deployment-metadata commit and final push. Remote push now defaults to enabled for this tool. Initial push failures stop deployment; partial deployment successes still finalize metadata.
+- Remote push now defaults to enabled for `commit_and_deploy_manifest`.
+
+### Commit/deploy consistency — 2026-12-05
+
+- Fixed commit/deploy workflows leaving Leaders inconsistent. `commit_and_deploy_all` and `commit_and_deploy_manifest` now share one fixed order: commit each selected group/fleet, deploy each at its own commit, commit the Leader, push. The earlier leader-first manifest flow deployed the 40-character hash of a global Leader commit, which never equals a group's 7-character `git.commit`, so groups reported a pending deployment forever; it also committed unrelated groups' edits without deploying them.
+- Versions are now compared hash-prefix aware, so a group already deployed at the full form of its commit hash reads as in sync and heals on the next deployment.
+- The closing Leader commit holds `local/cribl/groups.yml` plus every pending Leader-level file reviewed in the plan, always with an explicit file list and never a group file. Leader files that change after review are left uncommitted and reported as `leader_commit.left_pending`.
+- The Leader commit and push now close every run, including after a partial failure, and a stale `groups.yml` is committed even when nothing needs deploying. Results report one `leader_commit` and one `push` outcome; `initial_*`, `final_*`, `provisioning_leader_commit`, and `initial_push_summary` are gone.
+- `commit_and_deploy_all` now defaults to `push=true`; a Leader without a Git remote blocks at plan time unless `push=false`.
+- Fixed `commit_leader_config` blocking an untracked Leader file with a misleading rename message: Cribl answers a filename-filtered diff for an untracked file with unrelated tracked files as well.
+- Fixed `get_manifest_git_status` failing with "inherits from unknown fleet" when a manifest selects a subfleet without its parent.
+- Fixed `get_config_objects` reading every group and fleet before filtering: `group_id` now restricts collection to that group or fleet.
 
 ### Dependency compatibility — 2026-12-05
 

@@ -68,31 +68,28 @@ async def _collect_product_results(
     kind: ConfigObjectKind,
     server: str | None,
     product: ProductName | None,
+    group_id: str | None = None,
 ) -> tuple[str, dict[str, dict[str, Any]]]:
     config = deps.resolve_config(server)
     token_manager = deps.get_token_manager(config)
     security = await token_manager.get_security()
     collector = _collector_for_kind(deps, kind)
+    entry = CONFIG_OBJECT_CATALOG[kind]
     results: dict[str, dict[str, Any]] = {}
+    # Push the group scope down to collection so one group's query reads only that
+    # group. Product-scoped kinds (groups) have no per-group fan-out to restrict.
+    scope: dict[str, Any] = {"group_id": group_id} if group_id is not None and entry.scope == "group" else {}
 
     async with deps.create_cp(config, security=security) as client:
         for selected_product in _selected_products(deps.products, product):
-            if CONFIG_OBJECT_CATALOG[kind].requires_security:
-                result = await collector(
-                    client,
-                    security,
-                    product=selected_product,
-                    timeout_ms=config.timeout_ms,
-                    ctx=ctx,
-                )
-            else:
-                result = await collector(
-                    client,
-                    product=selected_product,
-                    timeout_ms=config.timeout_ms,
-                    ctx=ctx,
-                )
-            results[selected_product.value] = result
+            positional = (client, security) if entry.requires_security else (client,)
+            results[selected_product.value] = await collector(
+                *positional,
+                product=selected_product,
+                timeout_ms=config.timeout_ms,
+                ctx=ctx,
+                **scope,
+            )
 
     return config.base_url_str, results
 
@@ -108,7 +105,8 @@ def register(app: FastMCP, *, deps: SimpleNamespace) -> None:
             "and detail='full' for selected payloads. The selector is case-insensitive and supports shell-style "
             "wildcards such as 'source-sysinfo-*'; without wildcards it performs a substring match. "
             "Use it instead of the list_* tools when you need filtering, paging, or only part of a large deployment; "
-            "pages default to 50 rows (maximum 250)."
+            "pages default to 50 rows (maximum 250). product and group_id narrow what is read from Cribl, so a "
+            "group-scoped query never reads other groups or fleets; selector and limit only narrow the response."
         ),
         annotations={
             "title": "Get config objects",
@@ -136,6 +134,7 @@ def register(app: FastMCP, *, deps: SimpleNamespace) -> None:
             kind=kind,
             server=server,
             product=product,
+            group_id=group_id,
         )
         response = shape_config_object_response(
             kind=kind,

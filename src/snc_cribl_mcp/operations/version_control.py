@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol, cast
@@ -19,7 +20,7 @@ from cribl_control_plane.errors import CriblControlPlaneError
 from cribl_control_plane.models.productscore import ProductsCore
 
 from ..client.cribl_client import ResolvedControlPlane, connect_to_server
-from . import manifest_git
+from . import leader_git
 from .common import (
     HTTP_NOT_FOUND,
     collect_paginated_sdk_response_items,
@@ -39,6 +40,9 @@ _MAX_STATUS_PATHS = 25
 _MAX_ERROR_MESSAGE_CHARS = 2000
 _MAX_LEADER_PATH_CHARS = 1024
 _LEADER_METADATA_PATH = "local/cribl/groups.yml"
+# Abbreviated through full SHA-1/SHA-256 object names.
+_GIT_HASH = re.compile(r"[0-9a-f]{7,64}")
+_WORKFLOW = ["commit_groups", "deploy_groups", "commit_leader", "push"]
 
 
 class _ModelLike(Protocol):
@@ -201,6 +205,22 @@ def _canonical_digest(payload: object) -> str:
     """Return a deterministic SHA-256 digest for a JSON-compatible payload."""
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
     return hashlib.sha256(encoded).hexdigest()
+
+
+def _same_version(left: str | None, right: str | None) -> bool:
+    """Return whether two Cribl version strings name the same Git commit.
+
+    Cribl abbreviates a group's ``git.commit`` but echoes ``configVersion`` exactly as
+    it was deployed, and a Leader-scoped commit returns a full hash. One commit can
+    therefore appear in both forms. Comparing them as plain strings reports a
+    deployed group as permanently pending, so genuine hashes compare by prefix.
+    """
+    if left is None or right is None:
+        return False
+    if left == right:
+        return True
+    shorter, longer = sorted((left.casefold(), right.casefold()), key=len)
+    return bool(_GIT_HASH.fullmatch(shorter) and _GIT_HASH.fullmatch(longer)) and longer.startswith(shorter)
 
 
 def _selected_products(scope: ProductScope) -> tuple[ProductsCore, ...]:
@@ -453,7 +473,7 @@ async def _group_status(resolved: ResolvedControlPlane, target: GroupTarget) -> 
         {
             "committed_version": committed_version,
             "deployed_version": target.config_version,
-            "deployment_pending": bool(committed_version and committed_version != target.config_version),
+            "deployment_pending": bool(committed_version) and not _same_version(committed_version, target.config_version),
             # Group inventory and Git status are separate Cribl calls and can race
             # with an in-flight commit. Keep the public status payload internally
             # coherent by deriving this value from the same status response as
@@ -486,6 +506,12 @@ def _diff_files(payload: dict[str, Any]) -> list[dict[str, Any]]:
                 )
             )
     return files
+
+
+def _diff_file_paths(file: dict[str, Any]) -> set[str]:
+    """Return the repository paths one diff entry touches, excluding the null side of an add or delete."""
+    names = {_optional_text(file.get(key)) for key in ("oldName", "newName", "old_name", "new_name")}
+    return {name for name in names if name is not None and name != "/dev/null"}
 
 
 def _diff_summary(payload: dict[str, Any], *, files: set[str] | None = None) -> dict[str, Any]:
@@ -1095,7 +1121,7 @@ async def _build_group_plan(
     action = "noop"
     if has_pending:
         action = "commit_and_deploy" if deploy else "commit"
-    elif deploy and committed_version is not None and committed_version != deployed_version:
+    elif deploy and committed_version is not None and not _same_version(committed_version, deployed_version):
         action = "deploy"
 
     blocked_reasons: list[str] = []
@@ -1189,12 +1215,15 @@ async def _build_leader_commit_plan(
         diff_response = await resolved.client.versions.commits.diff_async(
             filename=path, diff_line_limit=0, timeout_ms=resolved.config.timeout_ms
         )
-        selected_diff = _diff_files(_serialize_counted_response(diff_response))
+        # For an untracked file Cribl also returns the diffs of unrelated tracked
+        # files, so keep only the entries that actually touch the requested path.
+        selected_diff = [
+            file for file in _diff_files(_serialize_counted_response(diff_response)) if path in _diff_file_paths(file)
+        ]
         if not selected_diff:
             blocked.append(f"No diff was returned for pending Leader file '{path}'; its content cannot be reviewed.")
         for file in selected_diff:
-            names = {str(file[key]) for key in ("oldName", "newName", "old_name", "new_name") if file.get(key)}
-            if names - {*files, "/dev/null"}:
+            if _diff_file_paths(file) - set(files):
                 blocked.append("A selected diff includes another path; select both sides of a Leader rename.")
             if file.get("isTooBig") or file.get("is_too_big"):
                 blocked.append("A selected Leader diff is incomplete; its full content is required for review.")
@@ -1430,7 +1459,7 @@ async def _deploy_and_finalize(
         "committed_version": refreshed.committed_version,
         "deployed_version": refreshed.config_version,
         "rollout": _rollout_summary(refreshed),
-        "control_plane_version_confirmed": refreshed.config_version == version,
+        "control_plane_version_confirmed": _same_version(refreshed.config_version, version),
     }
 
 
@@ -1453,7 +1482,7 @@ async def deploy_group_config(
     async with connect_to_server(server) as resolved:
         target = await _get_target(resolved, product=product, selector=group)
         leader_status = await _global_status(resolved)
-        action = "noop" if target.config_version == normalized_version else "deploy"
+        action = "noop" if _same_version(target.config_version, normalized_version) else "deploy"
         git_info = await _git_info(resolved) if push and action == "deploy" else None
         blocked_reasons: list[str] = []
         if action == "deploy" and leader_status["conflicted"]:
@@ -1617,7 +1646,7 @@ def _all_target_plan_action(
         if target.product == ProductsCore.EDGE:
             planned_edge_commits.add(target.group_id)
         return "commit_and_deploy", None
-    if committed is not None and committed != deployed:
+    if committed is not None and not _same_version(committed, deployed):
         return "deploy", None
     if target.product != ProductsCore.EDGE:
         return "noop", None
@@ -1629,7 +1658,7 @@ def _all_target_plan_action(
     return ("deploy_inherited", ancestor) if ancestor is not None else ("noop", None)
 
 
-async def _build_all_plan(  # ruff: ignore[complex-structure]
+async def _build_all_plan(
     resolved: ResolvedControlPlane,
     *,
     product: ProductScope,
@@ -1638,18 +1667,15 @@ async def _build_all_plan(  # ruff: ignore[complex-structure]
     push: bool,
     stop_on_error: bool,
     groups: list[str] | None = None,
-    _leader_files: list[str] | None = None,
-    _leader_first: bool = False,
-) -> tuple[dict[str, Any], list[GroupTarget]]:
-    """Build a deterministic plan for every selected deployment target."""
+) -> tuple[dict[str, Any], list[GroupTarget], dict[str, str]]:
+    """Build a deterministic plan for every selected deployment target.
+
+    Returns the plan, its ordered targets, and the reviewed per-file Leader digests
+    that the closing Leader commit is checked against.
+    """
     # Validate and order the complete hierarchy before restricting mutation scope.
     # An unchanged ancestor can be absent from the manifest, but not from the graph.
     all_targets = _deployment_order(await _list_targets(resolved, _selected_products(product)))
-    # Only the receipt-gated manifest workflow supplies these exact Leader files.
-    selected_leader_files = _validate_leader_files(_leader_files) if _leader_files else []
-    if set(selected_leader_files) - {"local/cribl/groups.yml", "local/cribl/fleet-mappings.yml"}:
-        msg = "Manifest provisioning may commit only groups.yml and fleet-mappings.yml."
-        raise ValueError(msg)
     targets = [] if groups == [] else _manifest_target_closure(all_targets, groups)
     leader_status = await _global_status(resolved)
     git_info = await _git_info(resolved) if push else None
@@ -1688,16 +1714,11 @@ async def _build_all_plan(  # ruff: ignore[complex-structure]
             }
         )
 
-    leader_plan = (
-        await _build_leader_commit_plan(resolved, message=message, files=selected_leader_files, push=False)
-        if selected_leader_files and not _leader_first
-        else None
-    )
-    if leader_plan is not None:
-        blocked_reasons.extend(leader_plan["blocked_reasons"])
-    has_actions = any(target_plan["action"] != "noop" for target_plan in target_plans) or bool(
-        leader_plan and leader_plan["action"] == "commit"
-    )
+    # Groups and fleets go first; the Leader is reviewed here but committed last.
+    deploy_planned = any(target_plan["action"] != "noop" for target_plan in target_plans)
+    leader_plan, reviewed_leader_files = await leader_git.plan_leader_commit(resolved, deploy_planned=deploy_planned)
+    blocked_reasons.extend(cast("list[str]", leader_plan.pop("blocked_reasons")))
+    has_actions = deploy_planned or leader_plan["action"] == "commit"
     push_action = "push" if push and (has_actions or bool(leader_status["ahead"])) else "noop"
     if has_actions and leader_status["conflicted"]:
         blocked_reasons.append("The Leader Git working tree contains conflicts.")
@@ -1717,18 +1738,16 @@ async def _build_all_plan(  # ruff: ignore[complex-structure]
         "push": push,
         "push_action": push_action,
         "stop_on_error": stop_on_error,
+        "workflow": _WORKFLOW,
         "requested_groups": sorted(groups) if groups is not None else None,
         "edge_ancestors": edge_ancestors,
         "leader_git": _compact_git_status(leader_status),
         "git_integration": git_info,
         "targets": target_plans,
+        "leader_commit": leader_plan,
         "blocked_reasons": list(dict.fromkeys(blocked_reasons)),
     }
-    if leader_plan is not None:
-        plan_body["provisioning_leader_commit"] = leader_plan
-    if _leader_first:
-        await manifest_git.add_leader_first_plan(resolved, plan_body)
-    return {**plan_body, "plan_sha256": _canonical_digest(plan_body)}, targets
+    return {**plan_body, "plan_sha256": _canonical_digest(plan_body)}, targets, reviewed_leader_files
 
 
 async def commit_and_deploy_all(  # ruff: ignore[complex-structure, too-many-branches, too-many-statements]
@@ -1742,12 +1761,15 @@ async def commit_and_deploy_all(  # ruff: ignore[complex-structure, too-many-bra
     dry_run: bool = True,
     expected_plan_sha256: str | None = None,
     groups: list[str] | None = None,
-    _leader_files: list[str] | None = None,
-    _leader_first: bool = False,
     progress_callback: FleetProgressCallback | None = None,
     event_callback: FleetProgressCallback | None = None,
 ) -> dict[str, Any]:
-    """Plan or commit and deploy all selected groups in safe dependency order."""
+    """Plan or commit and deploy all selected groups in safe dependency order.
+
+    The workflow is always: commit each group/fleet, deploy each group/fleet, commit
+    the Leader, push. ``groups`` restricts the first two steps to those targets plus
+    their Edge descendants; an empty list selects none.
+    """
 
     async def _event(event: str, **detail: object) -> None:
         if event_callback is not None:
@@ -1755,7 +1777,7 @@ async def commit_and_deploy_all(  # ruff: ignore[complex-structure, too-many-bra
 
     normalized_message = _validate_message(message)
     async with connect_to_server(server) as resolved:
-        plan, targets = await _build_all_plan(
+        plan, targets, reviewed_leader_files = await _build_all_plan(
             resolved,
             product=product,
             message=normalized_message,
@@ -1763,34 +1785,12 @@ async def commit_and_deploy_all(  # ruff: ignore[complex-structure, too-many-bra
             push=push,
             stop_on_error=stop_on_error,
             groups=groups,
-            _leader_files=_leader_files,
-            _leader_first=_leader_first,
         )
         if dry_run:
             return {"status": "planned", "dry_run": True, "plan": plan}
 
         await _event("planned", targets=[_target_ref(target) for target in targets])
         _validate_execution_plan(plan, expected_plan_sha256)
-        if _leader_first:
-            return await manifest_git.execute_leader_first(
-                resolved,
-                plan=plan,
-                targets=targets,
-                progress_callback=progress_callback,
-                event_callback=event_callback,
-            )
-        provisioning_commit: dict[str, Any] | None = None
-        if "provisioning_leader_commit" in plan:
-            leader_plan = cast("dict[str, Any]", plan["provisioning_leader_commit"])
-            await _event("phase", phase="provisioning_leader_commit")
-            provisioning_commit = await commit_leader_config(
-                server,
-                message=normalized_message,
-                files=leader_plan["files"],
-                dry_run=False,
-                expected_plan_sha256=str(leader_plan["plan_sha256"]),
-                push=False,
-            )
         commit_results: list[dict[str, Any]] = []
         deploy_candidates: dict[tuple[ProductsCore, str], tuple[GroupTarget, str]] = {}
         errors: list[dict[str, Any]] = []
@@ -1876,7 +1876,7 @@ async def commit_and_deploy_all(  # ruff: ignore[complex-structure, too-many-bra
                     )
                     if target.product == ProductsCore.EDGE:
                         committed_edge_ids.add(target.group_id)
-                if version is not None and version != target.config_version:
+                if version is not None and not _same_version(version, target.config_version):
                     deploy_candidates[target.product, target.group_id] = (target, version)
                 execution_changes = _execution_change_counts(git_status, pending)
                 commit_results.append(
@@ -1975,7 +1975,7 @@ async def commit_and_deploy_all(  # ruff: ignore[complex-structure, too-many-bra
                             "committed_version": refreshed.committed_version,
                             "deployed_version": refreshed.config_version,
                             "rollout": _rollout_summary(refreshed),
-                            "control_plane_version_confirmed": refreshed.config_version == version,
+                            "control_plane_version_confirmed": _same_version(refreshed.config_version, version),
                         }
                     )
                 except Exception as exc:  # ruff: ignore[blind-except] - the deployment already succeeded
@@ -1991,28 +1991,34 @@ async def commit_and_deploy_all(  # ruff: ignore[complex-structure, too-many-bra
                 if deployment_result.get("verification_error") is not None and stop_on_error:
                     break
 
+        # Finalization always runs, including after a partial failure. A Leader commit
+        # and a push only record what is already live; skipping them is what leaves a
+        # Leader with uncommitted deployment metadata or unpushed commits.
         leader_commit: dict[str, Any] | None = None
-        if deploy_results and any(result.get("status") == "deployed" for result in deploy_results):
-            await _event("phase", phase="leader_commit")
-            try:
-                leader_commit = await _commit_leader_metadata(
-                    resolved,
-                    message=f"Sync deployed group/fleet versions: {normalized_message}",
-                )
-            except Exception as exc:  # ruff: ignore[blind-except] - deployments already occurred
-                errors.append({"phase": "leader_commit", "error": _error_payload(exc)})
+        await _event("phase", phase="leader_commit")
+        try:
+            leader_commit = await leader_git.commit_leader_changes(
+                resolved,
+                message=f"{normalized_message} [leader]",
+                reviewed=reviewed_leader_files,
+            )
+        except Exception as exc:  # ruff: ignore[blind-except] - group commits and deployments already occurred
+            errors.append({"phase": "leader_commit", "error": _error_payload(exc)})
 
-        push_attempted = False
-        pushed = False
-        push_readback: dict[str, Any] | None = None
-        if plan["push_action"] == "push" and not errors:
-            await _event("phase", phase="push")
-            try:
-                push_attempted = True
-                push_readback = await _push_with_readback(resolved)
-                pushed = True
-            except Exception as exc:  # ruff: ignore[blind-except] - commits/deployments already occurred
-                errors.append({"phase": "push", "error": _error_payload(exc)})
+        push_result = _push_result(requested=push)
+        if push:
+            committed = any(result.get("status") == "committed" for result in commit_results) or (
+                leader_commit is not None and leader_commit["status"] == "committed"
+            )
+            if committed or bool(cast("dict[str, Any]", plan["leader_git"])["ahead"]):
+                await _event("phase", phase="push")
+                push_result = _push_result(requested=True, attempted=True)
+                try:
+                    push_result = await _push_with_readback(resolved)
+                except Exception as exc:  # ruff: ignore[blind-except] - commits/deployments already occurred
+                    errors.append({"phase": "push", "error": _error_payload(exc)})
+            else:
+                push_result = {"requested": True, "status": "noop"}
 
         for target in targets:
             await _report_target(target, phase="workflow", status="not_started")
@@ -2035,16 +2041,17 @@ async def commit_and_deploy_all(  # ruff: ignore[complex-structure, too-many-bra
             "commit_results": commit_results,
             "deploy_results": deploy_results,
             "leader_commit": leader_commit,
-            "provisioning_leader_commit": provisioning_commit,
-            "push": push_readback
-            or _push_result(
-                requested=plan["push_action"] == "push",
-                pushed=pushed,
-                attempted=push_attempted,
-            ),
+            "push": push_result,
             "errors": errors,
         }
-        await _event("finished", status=status, summary=result["summary"], errors=errors, push=result["push"])
+        await _event(
+            "finished",
+            status=status,
+            summary=result["summary"],
+            errors=errors,
+            leader_commit=leader_commit,
+            push=result["push"],
+        )
         return result
 
 

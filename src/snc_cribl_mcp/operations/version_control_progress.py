@@ -70,7 +70,13 @@ class FleetJobProgress:
             self.progress.update(
                 running=0, phase="completed", leaders_completed=1, leaders_failed=int(event["status"] != "completed")
             )
-            self._persist(status=event["status"], summary=event["summary"], errors=event["errors"], push=event["push"])
+            self._persist(
+                status=event["status"],
+                summary=event["summary"],
+                errors=event["errors"],
+                leader_commit=event.get("leader_commit"),
+                push=event["push"],
+            )
             return
         self._persist()
 

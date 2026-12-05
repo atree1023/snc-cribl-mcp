@@ -24,6 +24,7 @@ async def collect_product_breakers(
     product: ProductsCore,
     timeout_ms: int,
     ctx: Context,
+    group_id: str | None = None,
 ) -> ProductResult:
     """Fetch all configured event breakers for all groups of a product.
 
@@ -37,6 +38,7 @@ async def collect_product_breakers(
         product: The product type (Stream or Edge).
         timeout_ms: Request timeout in milliseconds.
         ctx: FastMCP context for logging.
+        group_id: Optional exact group/fleet id (case-insensitive) to collect from; None collects every group.
 
     Returns:
         Standard result dictionary with grouped event breaker items.
@@ -48,6 +50,7 @@ async def collect_product_breakers(
         timeout_ms=timeout_ms,
         ctx=ctx,
         resource_type="breakers",
+        group_id=group_id,
     )
     http_ctx = HttpCollectionContext(
         coll_ctx=coll_ctx,

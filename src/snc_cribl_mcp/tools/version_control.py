@@ -35,6 +35,7 @@ from .params import (
     StatusGroupSelector,
     StatusProductScope,
     StopOnError,
+    WorkflowPush,
 )
 from .sync_common import parse_product
 
@@ -386,11 +387,15 @@ def register(  # ruff: ignore[complex-structure]
     @app.tool(
         name="commit_and_deploy_all",
         description=(
-            "Commit and deploy all selected Stream worker groups and/or Edge fleets. Stream groups are deterministic; "
+            "Commit and deploy all selected Stream worker groups and/or Edge fleets, then commit the Leader and push. "
+            "The order is fixed: commit each group/fleet that has pending changes, deploy each at its own commit, "
+            "commit the Leader, push. The Leader commit holds deployment metadata (local/cribl/groups.yml) plus every "
+            "pending Leader-level file reviewed in the plan, never group or fleet files. "
             "Edge fleets are committed and deployed in parent-before-descendant order, with each descendant "
             "re-evaluated after its parent commit so inherited changes are captured. Clean descendants affected by a "
-            "planned ancestor commit are reported as deploy_inherited. Leader deployment metadata is "
-            "committed once after successful deployments. push occurs only when no workflow errors remain. "
+            "planned ancestor commit are reported as deploy_inherited. The Leader commit and the push still run after "
+            "a partial failure so live changes are not left uncommitted or unpushed; Leader files that changed after "
+            "review are left pending and reported under leader_commit.left_pending. push defaults to true. "
             f"{_PLAN_GUIDANCE}"
         ),
         annotations={
@@ -407,7 +412,7 @@ def register(  # ruff: ignore[complex-structure]
         product: DeployProductScope = "all",
         *,
         effective: CommitEffective = True,
-        push: Push = False,
+        push: WorkflowPush = True,
         stop_on_error: StopOnError = True,
         dry_run: DryRun = True,
         expected_plan_sha256: ExpectedPlanSha256 = None,

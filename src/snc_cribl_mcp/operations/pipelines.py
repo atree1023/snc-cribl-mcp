@@ -24,6 +24,7 @@ async def collect_product_pipelines(
     timeout_ms: int,
     ctx: Context,
     pipeline_id: str | None = None,
+    group_id: str | None = None,
 ) -> ProductResult:
     """Fetch pipelines for all groups of a product, optionally filtered by pipeline ID.
 
@@ -33,6 +34,7 @@ async def collect_product_pipelines(
         timeout_ms: Request timeout in milliseconds.
         ctx: FastMCP context for logging.
         pipeline_id: Optional pipeline identifier to fetch a single pipeline per group.
+        group_id: Optional exact group/fleet id (case-insensitive) to collect from; None collects every group.
 
     Returns:
         Standard result dictionary with grouped pipeline items.
@@ -44,6 +46,7 @@ async def collect_product_pipelines(
         timeout_ms=timeout_ms,
         ctx=ctx,
         resource_type="pipelines",
+        group_id=group_id,
     )
     list_method = partial(collect_pipelines, client, pipeline_id=pipeline_id or None)
     return await collect_items_via_sdk(coll_ctx, list_method, single_response=bool(pipeline_id))

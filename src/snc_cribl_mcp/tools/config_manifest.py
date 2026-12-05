@@ -38,12 +38,12 @@ from .params import (
     ManifestOverwrite,
     ManifestPath,
     ManifestTarget,
-    Push,
     ReceiptTarget,
     ReplicateOnDrift,
     ResumeJobId,
     ValidationLimit,
     ValidationOffset,
+    WorkflowPush,
 )
 
 _PLAN_GUIDANCE = (
@@ -331,11 +331,13 @@ def register(  # ruff: ignore[complex-structure, too-many-statements]
     @app.tool(
         name="commit_and_deploy_manifest",
         description=(
-            "Plan or commit ALL pending changes on each target Leader, push to its configured remote, deploy the "
-            "manifest groups/fleets and affected Edge descendants in parent-before-child order, then commit and push "
-            "the resulting Leader deployment metadata. The initial global commit includes unrelated pending changes; "
-            "all are guarded by the reviewed plan. An apply receipt is required. Mappings-only manifests deploy no fleets. "
-            "push defaults to true; push=false disables both pushes. Initial push failure prevents deployment. "
+            "Plan or commit and deploy a prior manifest application on each target Leader. The order per Leader is "
+            "fixed: commit the manifest groups/fleets and affected Edge descendants, deploy them parent-before-child at "
+            "their own commits, commit the Leader, push. The Leader commit holds deployment metadata "
+            "(local/cribl/groups.yml) plus every pending Leader-level file reviewed in the plan, never group or fleet "
+            "files; groups and fleets outside the manifest are neither committed nor deployed. An apply receipt is "
+            "required. Mappings-only manifests deploy no fleets. push defaults to true; push=false skips the push. "
+            "The Leader commit and the push still run after a partial deployment failure. "
             "Readback may be cached and does not independently verify remote synchronization. "
             "The operation refuses group or Leader-file diffs that no longer match the apply receipt. "
             f"{_PLAN_GUIDANCE}"
@@ -354,7 +356,7 @@ def register(  # ruff: ignore[complex-structure, too-many-statements]
         *,
         apply_job_id: DeployApplyJobId = None,
         apply_receipt_sha256: DeployApplyReceiptSha256 = None,
-        push: Push = True,
+        push: WorkflowPush = True,
         dry_run: DryRun = True,
         expected_plan_sha256: ExpectedPlanSha256 = None,
         concurrency: ManifestConcurrency = None,

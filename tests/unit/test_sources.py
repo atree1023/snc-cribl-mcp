@@ -427,6 +427,40 @@ async def test_collect_product_sources_with_collectors_merged(mock_ctx: Context)
 
 
 @pytest.mark.asyncio
+async def test_collect_product_sources_group_scope_limits_both_source_reads(mock_ctx: Context) -> None:
+    """A group scope must restrict regular sources and collector jobs to that one group."""
+    mock_client = MagicMock()
+    groups = [MagicMock(), MagicMock(), MagicMock()]
+    for group, group_id in zip(groups, ("linux", "windows", "macos"), strict=True):
+        group.model_dump.return_value = {"id": group_id}
+    mock_client.groups.list_async = AsyncMock(return_value=MagicMock(items=groups))
+    mock_client.sdk_configuration = MagicMock(server_url="https://example/api/v1")
+
+    regular = MagicMock(items=[MagicMock()], count=1)
+    regular.items[0].model_dump.return_value = {"id": "in_winlog"}
+    mock_client.sources = MagicMock(list_async=AsyncMock(return_value=regular))
+    collectors = MagicMock(items=[MagicMock()], count=1)
+    collectors.items[0].model_dump.return_value = {"id": "s3", "type": "collection", "collector": {"type": "s3"}}
+    mock_client.collectors = MagicMock(list_async=AsyncMock(return_value=collectors))
+
+    result = await collect_product_sources(
+        mock_client,
+        product=ProductsCore.EDGE,
+        timeout_ms=10000,
+        ctx=mock_ctx,
+        group_id="windows",
+    )
+
+    scoped_url = "https://example/api/v1/m/windows"
+    mock_client.sources.list_async.assert_awaited_once()
+    assert mock_client.sources.list_async.await_args.kwargs["server_url"] == scoped_url
+    mock_client.collectors.list_async.assert_awaited_once()
+    assert mock_client.collectors.list_async.await_args.kwargs["server_url"] == scoped_url
+    assert [group["group_id"] for group in result["groups"]] == ["windows"]
+    assert result["total_count"] == 2
+
+
+@pytest.mark.asyncio
 async def test_collect_product_sources_collector_failure_returns_regular_only(mock_ctx: Context) -> None:
     """When collectors fail but regular sources succeed, return regular sources only."""
     mock_client = MagicMock()

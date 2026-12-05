@@ -260,6 +260,71 @@ async def test_mutation_tools_forward_review_and_workflow_arguments(mock_ctx: Co
 
 
 @pytest.mark.asyncio
+async def test_commit_and_deploy_all_pushes_by_default_and_records_the_leader_commit(mock_ctx: Context) -> None:
+    """The all-target workflow ends with a push unless told otherwise; its job detail keeps the Leader commit."""
+    leader_commit = {"status": "committed", "commit": "abc1234", "file_count": 1, "files": ["local/cribl/groups.yml"]}
+    pushes: list[bool] = []
+
+    async def _impl(
+        _server: str | None,
+        *,
+        push: bool,
+        dry_run: bool,
+        event_callback: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+        **_kwargs: object,
+    ) -> dict[str, Any]:
+        pushes.append(push)
+        if dry_run or event_callback is None:
+            return {"status": "planned", "plan": {"plan_sha256": "all-plan"}}
+        await event_callback({"event": "planned", "targets": [{"product": "stream", "id": "default"}]})
+        await event_callback(
+            {"event": "target_complete", "product": "stream", "group": "default", "phase": "deploy", "status": "deployed"}
+        )
+        await event_callback({"event": "phase", "phase": "leader_commit"})
+        await event_callback(
+            {
+                "event": "finished",
+                "status": "completed",
+                "summary": {"target_count": 1},
+                "errors": [],
+                "leader_commit": leader_commit,
+                "push": {"requested": True, "status": "pushed"},
+            }
+        )
+        return {"status": "completed"}
+
+    job_manager = VersionControlJobManager()
+    app = _FakeApp()
+    register(
+        app,  # ty: ignore[invalid-argument-type]
+        status_impl=AsyncMock(),
+        diff_impl=AsyncMock(),
+        leader_diff_impl=AsyncMock(),
+        leader_commit_impl=AsyncMock(),
+        commit_impl=AsyncMock(),
+        deploy_impl=AsyncMock(),
+        commit_deploy_impl=AsyncMock(),
+        commit_deploy_all_impl=_impl,
+        push_impl=AsyncMock(),
+        job_manager=job_manager,
+    )
+
+    planned = await app.tools["commit_and_deploy_all"](mock_ctx, message="All rollout", server="prod")
+    assert planned["plan"]["plan_sha256"] == "all-plan"
+    accepted = await app.tools["commit_and_deploy_all"](
+        mock_ctx, message="All rollout", server="prod", dry_run=False, expected_plan_sha256="all-plan"
+    )
+    await _wait_for_job(job_manager, str(accepted["job_id"]))
+    assert pushes == [True, True]
+
+    detail = await app.tools["get_config_deployment_job"](mock_ctx, job_id=str(accepted["job_id"]), target="prod")
+    assert detail["target_detail"]["status"] == "completed"
+    assert detail["target_detail"]["leader_commit"] == leader_commit
+    assert detail["target_detail"]["push"] == {"requested": True, "status": "pushed"}
+    assert detail["progress"]["current_phase"] == "leader_commit"
+
+
+@pytest.mark.asyncio
 async def test_mutation_dry_run_returns_plan_inline_without_creating_job(mock_ctx: Context) -> None:
     """Planning should remain synchronous so its digest is available for review."""
     commit_impl = AsyncMock(return_value={"status": "planned", "plan": {"plan_sha256": "review"}})

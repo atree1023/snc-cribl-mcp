@@ -22,6 +22,8 @@ from snc_cribl_mcp.models.config_manifest import (
 )
 from snc_cribl_mcp.operations.manifest_state import ManifestStateStore
 
+_WORKFLOW = ["commit_groups", "deploy_groups", "commit_leader", "push"]
+
 
 class _JobContext:
     """Minimal progress sink used by operation tests."""
@@ -393,7 +395,8 @@ async def test_commit_deploy_plan_and_execution_are_receipt_gated(monkeypatch: p
                     "plan_sha256": f"inner-{server}",
                     "blocked_reasons": [],
                     "push_action": "noop",
-                    "leader_blocked_paths": [],
+                    "workflow": _WORKFLOW,
+                    "leader_commit": {"scope": "leader_level_files", "action": "commit", "file_count": 0, "files": []},
                     "targets": [
                         {
                             "action": "commit_and_deploy",
@@ -411,6 +414,7 @@ async def test_commit_deploy_plan_and_execution_are_receipt_gated(monkeypatch: p
             "status": "completed",
             "summary": {"target_count": 1},
             "push": {"requested": False, "status": "not_requested"},
+            "leader_commit": {"status": "committed", "commit": f"leader-{server}", "file_count": 1},
             "errors": [],
         }
 
@@ -423,6 +427,9 @@ async def test_commit_deploy_plan_and_execution_are_receipt_gated(monkeypatch: p
         push=False,
         state_store=state,
     )
+    # The reviewed plan states the fixed order and the Leader commit that closes it.
+    assert all(target["workflow"] == _WORKFLOW for target in plan["targets"])
+    assert all(target["leader_commit"]["action"] == "commit" for target in plan["targets"])
     context = _JobContext(job_id="deploy-job")
     result = await operations.execute_manifest_commit_deploy(
         "wave.yaml",
@@ -439,6 +446,9 @@ async def test_commit_deploy_plan_and_execution_are_receipt_gated(monkeypatch: p
     assert context.progress[-1]["completed"] == 2
     assert set(context.details) == {"leader-a", "leader-b"}
     assert all(detail["status"] == "completed" for detail in context.details.values())
+    assert {detail["leader_commit"]["commit"] for detail in context.details.values()} == {"leader-leader-a", "leader-leader-b"}
+    assert result["push_summary"]["not_requested"] == 2
+    assert all(set(item) == {"server", "status"} for item in result["push_results"])
 
     with pytest.raises(ValueError, match="message or push"):
         await operations.execute_manifest_commit_deploy(
@@ -453,7 +463,7 @@ async def test_commit_deploy_plan_and_execution_are_receipt_gated(monkeypatch: p
 
 @pytest.mark.asyncio
 async def test_commit_deploy_honors_skip_for_leader_level_blockers(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A reviewed Leader groups.yml blocker should skip its leader, not fail the aggregate job."""
+    """An unreviewable Leader file should skip its leader, not fail the aggregate job."""
     loaded = _loaded_manifest(targets=["leader-a"])
     state = ManifestStateStore()
     receipt = {
@@ -489,8 +499,14 @@ async def test_commit_deploy_honors_skip_for_leader_level_blockers(monkeypatch: 
             "plan": {
                 "plan_sha256": "blocked-inner",
                 "push_action": "noop",
-                "leader_blocked_paths": ["local/cribl/groups.yml"],
-                "blocked_reasons": ["Leader groups.yml already has uncommitted changes."],
+                "workflow": _WORKFLOW,
+                "leader_commit": {
+                    "scope": "leader_level_files",
+                    "action": "commit",
+                    "file_count": 1,
+                    "files": ["local/big.yml"],
+                },
+                "blocked_reasons": ["The Leader diff is incomplete; all pending Leader changes must be reviewable."],
                 "targets": [
                     {
                         "action": "commit_and_deploy",
@@ -612,6 +628,43 @@ async def test_manifest_git_status_batches_thirty_leaders_with_partial_errors(mo
     assert [row["target"]["id"] for row in result["targets"][0]["targets"]] == ["fleet", "child"]
     with pytest.raises(ValueError, match="not present"):
         await operations.collect_manifest_git_status("wave.yaml", target="source")
+
+
+@pytest.mark.asyncio
+async def test_manifest_git_status_reads_subfleet_without_selecting_its_parent(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A manifest naming only a subfleet must not report its existing parent as an unknown fleet."""
+    from snc_cribl_mcp.operations.version_control import GroupTarget  # ruff: ignore[import-outside-top-level]
+
+    loaded = _loaded_manifest(targets=["leader-a"])
+    content = [ManifestContent.model_construct(group="appnodes", kind="destinations", items=["out"])]
+    loaded = loaded.model_copy(update={"manifest": loaded.manifest.model_copy(update={"content": content})})
+    monkeypatch.setattr(operations, "load_config_manifest", lambda _: loaded)
+
+    @asynccontextmanager
+    async def _connect(server: str) -> AsyncGenerator[Any]:
+        yield SimpleNamespace(server_name=server)
+
+    product = operations._product(loaded.manifest)
+    # Inventory order is deliberately child-before-parent, as Cribl does not sort it.
+    inventory = [
+        GroupTarget.from_payload(product, {"id": "appchild", "inherits": "appnodes"}),
+        GroupTarget.from_payload(product, {"id": "appnodes", "inherits": "linux"}),
+        GroupTarget.from_payload(product, {"id": "dbnodes", "inherits": "linux"}),
+        GroupTarget.from_payload(product, {"id": "linux"}),
+    ]
+    monkeypatch.setattr(operations, "connect_to_server", _connect)
+    monkeypatch.setattr(operations, "_list_targets", AsyncMock(return_value=inventory))
+    monkeypatch.setattr(operations, "_global_status", AsyncMock(return_value={"clean": True, "ignored_paths": []}))
+    monkeypatch.setattr(operations, "_group_status", AsyncMock(return_value={"local_changes": 0, "clean": True}))
+
+    result = await operations.collect_manifest_git_status("wave.yaml")
+
+    assert result["status"] == "ok"
+    leader = result["targets"][0]
+    assert leader["status"] == "ok"
+    assert "error" not in leader
+    # The subfleet and its own descendant are read parent-first; the parent and sibling stay out of scope.
+    assert [row["target"]["id"] for row in leader["targets"]] == ["appnodes", "appchild"]
 
 
 @pytest.mark.asyncio

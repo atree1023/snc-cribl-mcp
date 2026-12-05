@@ -68,7 +68,6 @@ class _EdgeHarness(_Harness):
         self.mappings: dict[str, dict[str, Any]] = {}
         self.destinations: dict[str, dict[str, Any]] = {}
         self.mapping_dirty = False
-        self.global_scope = True
         self.events: list[str] = []
         self.client.groups.create_async = AsyncMock(side_effect=self._create)
         self.client.destinations.get_async = AsyncMock(side_effect=self._get_destination)
@@ -124,13 +123,9 @@ class _EdgeHarness(_Harness):
             return httpx.Response(404, json={"message": "missing"})
         return httpx.Response(200, json={"count": 1, "items": [self.mappings[ruleset_id]]})
 
-    async def _status(self, *, server_url: str | None = None, **kwargs: object) -> _Counted:
-        result = await super()._status(server_url=server_url, **kwargs)
-        if server_url is None and self.mapping_dirty:
-            payload = result.items[0].payload
-            payload["modified"].append(edge.MAPPING_FILE)
-            payload["files"].append({"path": edge.MAPPING_FILE, "index": "M", "working_dir": "M"})
-        return result
+    def _global_changed_paths(self) -> list[str]:
+        """Report a pending mapping ruleset in both the Leader status and the Leader diff."""
+        return [*super()._global_changed_paths(), *([edge.MAPPING_FILE] if self.mapping_dirty else [])]
 
     async def _diff(self, *, filename: str | None = None, server_url: str | None = None, **kwargs: Any) -> _Counted:  # ruff: ignore[any-type]
         if server_url is None and filename is None:
@@ -177,16 +172,12 @@ class _EdgeHarness(_Harness):
     async def _commit(
         self, *, message: str, server_url: str | None = None, files: list[str] | None = None, **kwargs: object
     ) -> _Counted:
-        dirty = self.global_dirty
         if server_url is None:
             assert files
             self.events.append("leader:" + ",".join(files))
             if edge.MAPPING_FILE in files:
                 self.mapping_dirty = False
-        result = await super()._commit(message=message, server_url=server_url, files=files, **kwargs)
-        if server_url is None and edge.FLEET_FILE not in (files or []):
-            self.global_dirty = dirty
-        return result
+        return await super()._commit(message=message, server_url=server_url, files=files, **kwargs)
 
 
 @pytest.fixture
@@ -499,10 +490,10 @@ async def test_manifest_parent_guard_is_target_local_and_visible(
 
 
 @pytest.mark.parametrize("mappings_only", [False, True])
-async def test_manifest_provisions_then_commits_exact_leader_files(
+async def test_manifest_provisions_then_commits_leader_files_last(
     leaders: dict[str, _EdgeHarness], monkeypatch: pytest.MonkeyPatch, *, mappings_only: bool
 ) -> None:
-    """A reviewed manifest applies dependencies and carries Leader receipts through commit/deploy."""
+    """A reviewed manifest applies dependencies, deploys its fleets, then commits the Leader once."""
     loaded = _loaded(mappings_only=mappings_only)
     if mappings_only:
         leaders["target"].states = deepcopy(leaders["source"].states)
@@ -551,10 +542,18 @@ async def test_manifest_provisions_then_commits_exact_leader_files(
         job_context=cast("JobContext", context),
     )
     assert deployed["status"] == "completed", context.details
-    committed_files = target.events[loaded.manifest.item_count].removeprefix("leader:").split(",")
-    assert set(files).issubset(committed_files)
-    assert len(committed_files) == (1 if mappings_only else 4)
+    # Fleets are committed and deployed at their own scope first. The single Leader commit
+    # that follows holds exactly the Leader-level files and no fleet files.
+    assert target.mutation_order == (
+        ["leader_commit"]
+        if mappings_only
+        else ["commit:parent", "commit:child", "deploy:parent", "deploy:child", "leader_commit"]
+    )
+    assert target.events[loaded.manifest.item_count :] == ["leader:" + ",".join(sorted(files))]
     assert target.deploy_order == ([] if mappings_only else ["parent", "child"])
+    for fleet_id in target.deploy_order:
+        fleet = target.states[ProductsCore.EDGE, fleet_id]
+        assert fleet["configVersion"] == fleet["git"]["commit"]
     assert target.push_count == 0
 
 
@@ -766,29 +765,43 @@ def test_mapping_literals_and_dynamic_expressions() -> None:
         edge.mapping_payload({"id": "rollout", "conf": {"functions": "bad"}})
 
 
-async def test_leader_commit_failure_prevents_fleet_deployment(leaders: dict[str, _EdgeHarness]) -> None:
-    """Receipt-selected Leader files must be committed before any group mutation begins."""
+async def test_leader_commit_failure_is_reported_and_repaired_by_the_next_run(leaders: dict[str, _EdgeHarness]) -> None:
+    """The Leader commit closes the run: its failure cannot undo a live deployment, and a rerun repairs it."""
     target = leaders["target"]
     target.states = deepcopy(leaders["source"].states)
-    target.global_dirty = True
-    plan = await vc.commit_and_deploy_all(
-        "target", message="rollout", product="edge", groups=["parent"], _leader_files=[edge.FLEET_FILE]
+    target.states[ProductsCore.EDGE, "parent"]["git"]["localChanges"] = 1
+    kwargs: dict[str, Any] = {"message": "rollout", "product": "edge", "groups": ["parent"]}
+    plan = await vc.commit_and_deploy_all("target", **kwargs)
+    commit = target.client.versions.commits.create_async.side_effect
+
+    async def _reject_leader_commit(**call: Any) -> object:  # ruff: ignore[any-type]
+        if call.get("server_url") is None:
+            msg = "Leader commit failed"
+            raise RuntimeError(msg)
+        return await commit(**call)
+
+    target.client.versions.commits.create_async.side_effect = _reject_leader_commit
+    result = await vc.commit_and_deploy_all("target", **kwargs, dry_run=False, expected_plan_sha256=plan["plan"]["plan_sha256"])
+    assert result["status"] == "partial_failure"
+    assert result["errors"] == [
+        {"phase": "leader_commit", "error": {"type": "RuntimeError", "message": "Leader commit failed"}}
+    ]
+    assert result["leader_commit"] is None
+    assert target.commit_order == target.deploy_order == ["parent"]
+    assert target.global_dirty is True
+
+    target.client.versions.commits.create_async.side_effect = commit
+    retry = await vc.commit_and_deploy_all("target", **kwargs)
+    assert {item["action"] for item in retry["plan"]["targets"]} == {"noop"}
+    assert retry["plan"]["leader_commit"]["action"] == "commit"
+    assert retry["plan"]["leader_commit"]["deployment_metadata_pending"] is True
+    repaired = await vc.commit_and_deploy_all(
+        "target", **kwargs, dry_run=False, expected_plan_sha256=retry["plan"]["plan_sha256"]
     )
-    target.client.versions.commits.create_async.side_effect = RuntimeError("Leader commit failed")
-    with pytest.raises(RuntimeError, match="Leader commit failed"):
-        await vc.commit_and_deploy_all(
-            "target",
-            message="rollout",
-            product="edge",
-            groups=["parent"],
-            _leader_files=[edge.FLEET_FILE],
-            dry_run=False,
-            expected_plan_sha256=plan["plan"]["plan_sha256"],
-        )
-    assert not target.commit_order
-    assert not target.deploy_order
-    with pytest.raises(ValueError, match=r"only groups\.yml"):
-        await vc.commit_and_deploy_all("target", message="rollout", _leader_files=["local/cribl/unrelated.yml"])
+    assert repaired["status"] == "completed"
+    assert repaired["leader_commit"]["files"] == [edge.FLEET_FILE]
+    assert target.global_dirty is False
+    assert target.deploy_order == ["parent"]
 
 
 @pytest.mark.parametrize("operation", ["create_edge_fleet", "replicate_fleet_mapping_ruleset"])
@@ -1049,10 +1062,17 @@ async def test_cluster_manifest_fields_receipts_order_and_per_leader_push(
     assert len(deployed["push_results"]) == 22
     for name in loaded.manifest.targets:
         harness = leaders[name]
-        assert harness.deploy_order == [fleet.id for fleet in loaded.manifest.fleets]
-        assert edge.FLEET_FILE in harness.events[12]
-        assert len(harness.events[12].split(",")) == 13
-        assert harness.push_count == 2 * int(push)
+        fleet_ids = [fleet.id for fleet in loaded.manifest.fleets]
+        assert harness.commit_order == harness.deploy_order == fleet_ids
+        # Twelve fleet commits and deployments, then one Leader commit of Leader-level files only.
+        assert harness.mutation_order == [
+            *(f"commit:{fleet_id}" for fleet_id in fleet_ids),
+            *(f"deploy:{fleet_id}" for fleet_id in fleet_ids),
+            "leader_commit",
+            *(["push"] if push else []),
+        ]
+        assert harness.events[12:] == [f"leader:{edge.FLEET_FILE}"]
+        assert harness.push_count == int(push)
         if push:
             assert context.details[name]["push"]["verification"] == "api_reports_ahead"
             assert context.details[name]["push"]["remote_sync_verified"] is False
@@ -1091,12 +1111,22 @@ async def test_manifest_pushes_only_successful_leaders_and_preserves_peer_failur
         job_context=cast("JobContext", context),
     )
     assert result["status"] == "partial_failure", context.details
-    assert result["push_summary"] == {"pushed": 1, "failed": 1, "not_attempted": 0, "not_requested": 0, "noop": 1}
-    assert result["initial_push_summary"]["pushed"] == 2
-    assert leaders["target"].push_count == 2
+    # Every Leader still closes with its own Leader commit and push, including the one whose
+    # deployment failed: the fleet commits it already made must not be left unpushed.
+    assert result["push_summary"] == {"pushed": 2, "failed": 1, "not_attempted": 0, "not_requested": 0, "noop": 0}
+    assert "initial_push_summary" not in result
+    assert leaders["target"].push_count == 1
     leaders["deploy-fails"].client.versions.commits.push_async.assert_awaited_once()
     leaders["push-fails"].client.versions.commits.push_async.assert_awaited_once()
-    assert context.details["push-fails"]["errors"][0]["phase"] == "initial_push"
+    assert context.details["deploy-fails"]["errors"][0]["phase"] == "deploy"
+    assert context.details["deploy-fails"]["leader_commit"]["status"] == "committed"
+    assert leaders["deploy-fails"].mutation_order[-2:] == ["leader_commit", "push"]
+    # A failed push comes after deployment, so it never blocks or undoes one.
+    assert context.details["push-fails"]["errors"] == [
+        {"phase": "push", "error": {"type": "RuntimeError", "message": "remote rejected"}}
+    ]
+    assert leaders["push-fails"].deploy_order == ["parent", "child"]
+    assert context.details["push-fails"]["leader_commit"]["status"] == "committed"
     assert context.details["target"]["status"] == "completed"
 
 

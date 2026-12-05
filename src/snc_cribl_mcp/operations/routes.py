@@ -17,6 +17,7 @@ async def collect_product_routes(
     product: ProductsCore,
     timeout_ms: int,
     ctx: Context,
+    group_id: str | None = None,
 ) -> ProductResult:
     """Fetch all configured routes for all groups of a product.
 
@@ -25,6 +26,7 @@ async def collect_product_routes(
         product: The product type (Stream or Edge).
         timeout_ms: Request timeout in milliseconds.
         ctx: FastMCP context for logging.
+        group_id: Optional exact group/fleet id (case-insensitive) to collect from; None collects every group.
 
     Returns:
         Standard result dictionary with grouped route items.
@@ -36,6 +38,7 @@ async def collect_product_routes(
         timeout_ms=timeout_ms,
         ctx=ctx,
         resource_type="routes",
+        group_id=group_id,
     )
     return await collect_items_via_sdk(coll_ctx, client.routes.list_async)
 

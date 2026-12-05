@@ -184,3 +184,58 @@ async def test_get_config_objects_tool_passes_security_to_direct_http_collectors
     assert len(collector.await_args.args) == 2
     assert collector.await_args.args[1] is security
     assert collector.await_args.kwargs["product"] == ProductsCore.EDGE
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("kind", "collector_attr"),
+    [
+        ("sources", "collect_product_sources"),
+        ("variables", "collect_product_variables"),
+    ],
+)
+async def test_get_config_objects_tool_pushes_group_scope_down_to_collectors(
+    kind: str,
+    collector_attr: str,
+    deps: SimpleNamespace,
+    mock_ctx: Context,
+) -> None:
+    """group_id must scope what is read from Cribl, not only filter the response."""
+    collector = AsyncMock(
+        return_value={"status": "ok", "total_count": 1, "groups": [{"group_id": "Linux", "items": [{"id": "obj"}]}]}
+    )
+    setattr(deps, collector_attr, collector)
+    app = _FakeApp()
+    register_get_config_objects(app, deps=deps)  # ty: ignore[invalid-argument-type]
+
+    data = await app.tools["get_config_objects"](mock_ctx, kind=kind, product="edge", group_id="linux", limit=5)
+
+    collector.assert_awaited_once()
+    assert collector.await_args is not None
+    assert collector.await_args.kwargs["group_id"] == "linux"
+    assert collector.await_args.kwargs["product"] == ProductsCore.EDGE
+    # The response filter stays case-insensitive against the id Cribl reports.
+    assert data["returned_count"] == 1
+    assert data["objects"][0]["group_id"] == "Linux"
+
+
+@pytest.mark.asyncio
+async def test_get_config_objects_tool_omits_group_scope_when_unset_or_product_scoped(
+    deps: SimpleNamespace,
+    mock_ctx: Context,
+) -> None:
+    """Unscoped queries and the product-scoped groups kind must not receive a group scope."""
+    sources = AsyncMock(return_value={"status": "ok", "total_count": 0, "groups": []})
+    groups = AsyncMock(return_value={"status": "ok", "count": 0, "items": []})
+    deps.collect_product_sources = sources
+    deps.collect_product_groups = groups
+    app = _FakeApp()
+    register_get_config_objects(app, deps=deps)  # ty: ignore[invalid-argument-type]
+
+    await app.tools["get_config_objects"](mock_ctx, kind="sources", product="stream")
+    await app.tools["get_config_objects"](mock_ctx, kind="groups", product="stream", group_id="default")
+
+    assert sources.await_args is not None
+    assert "group_id" not in sources.await_args.kwargs
+    assert groups.await_args is not None
+    assert "group_id" not in groups.await_args.kwargs

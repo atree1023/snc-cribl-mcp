@@ -40,6 +40,7 @@ async def collect_product_sources(
     product: ProductsCore,
     timeout_ms: int,
     ctx: Context,
+    group_id: str | None = None,
 ) -> ProductResult:
     """Fetch all configured sources for all groups of a product.
 
@@ -51,6 +52,7 @@ async def collect_product_sources(
         product: The product type (Stream or Edge).
         timeout_ms: Request timeout in milliseconds.
         ctx: FastMCP context for logging.
+        group_id: Optional exact group/fleet id (case-insensitive) to collect from; None collects every group.
 
     Returns:
         Standard result dictionary with grouped source items. Each group contains
@@ -63,6 +65,7 @@ async def collect_product_sources(
         timeout_ms=timeout_ms,
         ctx=ctx,
         resource_type="sources",
+        group_id=group_id,
     )
 
     # Collect regular sources via SDK
@@ -105,6 +108,7 @@ async def _collect_collector_sources(
         timeout_ms=coll_ctx.timeout_ms,
         ctx=coll_ctx.ctx,
         resource_type="collector_sources",
+        group_id=coll_ctx.group_id,
     )
 
     result = await collect_items_via_sdk(collector_ctx, collector_list_method)
