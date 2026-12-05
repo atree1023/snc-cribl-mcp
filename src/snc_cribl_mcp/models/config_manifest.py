@@ -41,7 +41,7 @@ class _UniqueKeyLoader(yaml.SafeLoader):
 def _construct_unique_mapping(
     loader: _UniqueKeyLoader,
     node: MappingNode,
-    deep: bool = False,  # noqa: FBT001, FBT002 - PyYAML callback signature
+    deep: bool = False,  # ruff: ignore[boolean-type-hint-positional-argument, boolean-default-value-positional-argument] - PyYAML callback signature
 ) -> dict[object, object]:
     """Construct a mapping while rejecting keys that would otherwise be overwritten."""
     loader.flatten_mapping(node)
@@ -298,7 +298,7 @@ def _parse_manifest_bytes(raw: bytes) -> ConfigManifest:
         if any(isinstance(event, AliasEvent) for event in events):
             msg = "YAML aliases are not allowed in configuration manifests."
             raise ValueError(msg)
-        parsed = cast("object", yaml.load(text, Loader=_UniqueKeyLoader))  # noqa: S506 - custom SafeLoader subclass
+        parsed = cast("object", yaml.load(text, Loader=_UniqueKeyLoader))  # ruff: ignore[unsafe-yaml-load] - custom SafeLoader subclass
     except yaml.YAMLError as exc:
         msg = f"Invalid YAML manifest: {exc}."
         raise ValueError(msg) from exc

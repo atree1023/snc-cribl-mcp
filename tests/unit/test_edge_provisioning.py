@@ -84,7 +84,7 @@ class _EdgeHarness(_Harness):
             return _Counted(*({key: value for key, value in item.payload.items() if key != "git"} for item in result.items))
         return result
 
-    async def _create(self, *, id: str, **kwargs: Any) -> _Counted:  # noqa: A002, ANN401
+    async def _create(self, *, id: str, **kwargs: Any) -> _Counted:  # ruff: ignore[builtin-argument-shadowing, any-type]
         assert kwargs["product"] == ProductsCore.EDGE
         assert kwargs["type_"] == "edge"
         self.events.append(f"fleet:{id}")
@@ -97,7 +97,7 @@ class _EdgeHarness(_Harness):
         self.global_dirty = True
         return _Counted(item)
 
-    async def _get_destination(self, *, id: str, server_url: str, **_: object) -> _Counted:  # noqa: A002
+    async def _get_destination(self, *, id: str, server_url: str, **_: object) -> _Counted:  # ruff: ignore[builtin-argument-shadowing]
         key = f"{self._scope_group(server_url)}/{id}"
         if key not in self.destinations:
             response = httpx.Response(404, request=httpx.Request("GET", server_url))
@@ -132,7 +132,7 @@ class _EdgeHarness(_Harness):
             payload["files"].append({"path": edge.MAPPING_FILE, "index": "M", "working_dir": "M"})
         return result
 
-    async def _diff(self, *, filename: str | None = None, server_url: str | None = None, **kwargs: Any) -> _Counted:  # noqa: ANN401
+    async def _diff(self, *, filename: str | None = None, server_url: str | None = None, **kwargs: Any) -> _Counted:  # ruff: ignore[any-type]
         if server_url is None and filename == edge.FLEET_FILE:
             groups = {
                 fleet_id: {key: value for key, value in state.items() if key not in {"git", "workerCount"}}
@@ -326,7 +326,7 @@ async def test_parent_block_names_signal_and_values(leaders: dict[str, _EdgeHarn
         parent["git"]["commit"] = "61f03ed"
     else:
 
-        async def _status(**kwargs: Any) -> _Counted:  # noqa: ANN401
+        async def _status(**kwargs: Any) -> _Counted:  # ruff: ignore[any-type]
             result = await target._status(**kwargs)
             if kwargs.get("server_url"):
                 result.items[0].payload.update({"behind": 2} if signal == "behind" else {"conflicted": ["conflict.yml"]})
@@ -578,7 +578,7 @@ async def test_manifest_blocks_unowned_and_changed_leader_files(
 async def test_mapping_rejects_unknown_responses(payload: dict[str, Any]) -> None:
     """Malformed responses must not be interpreted as missing and overwritten."""
     async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _request: httpx.Response(200, json=payload))) as http:
-        from cribl_control_plane import CriblControlPlane  # noqa: PLC0415
+        from cribl_control_plane import CriblControlPlane  # ruff: ignore[import-outside-top-level]
 
         client = CriblControlPlane(server_url="https://cribl.test/api/v1", async_client=http)
         resolved = ResolvedControlPlane(
@@ -723,7 +723,7 @@ async def test_mapping_absence_and_http_errors(
 ) -> None:
     """Only an empty counted response or a 404 denotes absence; authorization failures propagate."""
 
-    async def _request(*_args: Any, **_kwargs: Any) -> dict[str, Any]:  # noqa: ANN401
+    async def _request(*_args: Any, **_kwargs: Any) -> dict[str, Any]:  # ruff: ignore[any-type]
         response = httpx.Response(
             response_status, json={"count": 0, "items": []}, request=httpx.Request("GET", "https://cribl.test")
         )
@@ -782,14 +782,14 @@ async def test_leader_commit_failure_prevents_fleet_deployment(leaders: dict[str
 @pytest.mark.parametrize("operation", ["create_edge_fleet", "replicate_fleet_mapping_ruleset"])
 async def test_provisioning_tools_submit_reviewed_background_jobs(monkeypatch: pytest.MonkeyPatch, operation: str) -> None:
     """The exposed tools pass identical reviewed intent into the durable job runner."""
-    from unittest.mock import MagicMock  # noqa: PLC0415
+    from unittest.mock import MagicMock  # ruff: ignore[import-outside-top-level]
 
-    from fastmcp import Context, FastMCP  # noqa: PLC0415
+    from fastmcp import Context, FastMCP  # ruff: ignore[import-outside-top-level]
 
-    from snc_cribl_mcp.operations.version_control_jobs import VersionControlJobManager  # noqa: PLC0415
-    from snc_cribl_mcp.tools import edge_provisioning as tool_module  # noqa: PLC0415
+    from snc_cribl_mcp.operations.version_control_jobs import VersionControlJobManager  # ruff: ignore[import-outside-top-level]
+    from snc_cribl_mcp.tools import edge_provisioning as tool_module  # ruff: ignore[import-outside-top-level]
 
-    from .test_config_manifest_tools import _FakeApp  # noqa: PLC0415
+    from .test_config_manifest_tools import _FakeApp  # ruff: ignore[import-outside-top-level]
 
     fake_app = _FakeApp()
     manager = MagicMock(spec=VersionControlJobManager)
@@ -868,7 +868,7 @@ async def _partial_manifest_apply(
     plan = await manifests.plan_config_manifest_replication("edge.yaml", state_store=state)
     target = leaders["target"]
 
-    async def _fail_child(*, id: str, **kwargs: Any) -> _Counted:  # noqa: A002, ANN401
+    async def _fail_child(*, id: str, **kwargs: Any) -> _Counted:  # ruff: ignore[builtin-argument-shadowing, any-type]
         if id == "child":
             message = "temporary create failure"
             raise RuntimeError(message)
@@ -1112,7 +1112,7 @@ async def test_manifest_retry_does_not_own_external_parent(
         target.states[ProductsCore.EDGE, "parent"]["git"]["localChanges"] = 1
     else:
 
-        async def _status(**kwargs: Any) -> _Counted:  # noqa: ANN401
+        async def _status(**kwargs: Any) -> _Counted:  # ruff: ignore[any-type]
             result = await target._status(**kwargs)
             if str(kwargs.get("server_url", "")).endswith("/parent"):
                 result.items[0].payload.update({"behind": 1} if drift == "behind" else {"conflicted": ["conflict"]})
@@ -1167,7 +1167,7 @@ async def test_receipt_owned_existing_parent_changes_are_retryable(
 
     monkeypatch.setattr(manifests, "load_config_manifest", _load)
 
-    async def _create_destination(**kwargs: Any) -> _Counted:  # noqa: ANN401
+    async def _create_destination(**kwargs: Any) -> _Counted:  # ruff: ignore[any-type]
         result = await target._create_destination(**kwargs)
         target.states[ProductsCore.EDGE, "parent"]["git"]["localChanges"] = 1
         return result

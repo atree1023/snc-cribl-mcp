@@ -322,7 +322,7 @@ def _manifest_deploy_options(manifest: ConfigManifest) -> dict[str, Any]:
     return {"_leader_files": files} if files else {}
 
 
-async def _target_replication_plan(  # noqa: C901, PLR0912
+async def _target_replication_plan(  # ruff: ignore[complex-structure, too-many-branches]
     target_server: str,
     *,
     loaded: LoadedConfigManifest,
@@ -398,7 +398,7 @@ async def _target_replication_plan(  # noqa: C901, PLR0912
                 if action == "update" and target_item is not None:
                     plan_item["semantic_changes"] = _semantic_change_summary(kind, source_item, target_item)
                 plan_items.append(plan_item)
-            except Exception as exc:  # noqa: BLE001 - retain per-item planning failures
+            except Exception as exc:  # ruff: ignore[blind-except] - retain per-item planning failures
                 blocked.append(f"Could not inspect {group_id}/{kind}/{item_id}: {exc}")
                 plan_items.append(
                     {
@@ -431,7 +431,7 @@ async def _bounded_map(
                 await progress_callback("started", value, None)
             try:
                 result = await operation(value)
-            except Exception as exc:  # noqa: BLE001 - aggregate operations preserve partial target results
+            except Exception as exc:  # ruff: ignore[blind-except] - aggregate operations preserve partial target results
                 body = {"server": value, "blocked_reasons": [str(exc)], "error": _error(exc)}
                 result = {**body, "target_plan_sha256": _digest(body)}
             if progress_callback is not None:
@@ -637,7 +637,7 @@ async def _fleet_receipt_snapshot(target_server: str, manifest: ConfigManifest) 
     return states
 
 
-async def _write_target(  # noqa: C901, PLR0912, PLR0915
+async def _write_target(  # ruff: ignore[complex-structure, too-many-branches, too-many-statements]
     target_server: str,
     *,
     loaded: LoadedConfigManifest,
@@ -674,7 +674,7 @@ async def _write_target(  # noqa: C901, PLR0912, PLR0915
                 if target_item is None:
                     if not get_resource_spec(kind).supports("create"):
                         msg = f"Missing target item cannot be created for kind '{kind}'."
-                        raise ValueError(msg)  # noqa: TRY301
+                        raise ValueError(msg)  # ruff: ignore[raise-within-try]
                     await create_resource(
                         target.client,
                         kind,
@@ -722,11 +722,11 @@ async def _write_target(  # noqa: C901, PLR0912, PLR0915
                 )
                 if not in_sync:
                     msg = "Post-write validation did not match the reviewed source snapshot."
-                    raise RuntimeError(msg)  # noqa: TRY301
+                    raise RuntimeError(msg)  # ruff: ignore[raise-within-try]
                 results.append({"group_id": group_id, "kind": kind, "item_id": item_id, "action": action})
                 if progress_callback is not None:
                     await progress_callback(action, 1)
-            except Exception as exc:  # noqa: BLE001 - stop this target at the first dependency failure
+            except Exception as exc:  # ruff: ignore[blind-except] - stop this target at the first dependency failure
                 results.append(
                     {
                         "group_id": group_id,
@@ -747,7 +747,7 @@ async def _write_target(  # noqa: C901, PLR0912, PLR0915
     receipt_groups: dict[str, Any] = {}
     try:
         receipt_fleets = await _fleet_receipt_snapshot(target_server, manifest)
-    except Exception as exc:  # noqa: BLE001 - fail closed if ownership cannot be recorded
+    except Exception as exc:  # ruff: ignore[blind-except] - fail closed if ownership cannot be recorded
         receipt_fleets = {"error": _error(exc)}
     for group_id in sorted(set(cast("dict[str, str]", source_snapshot["groups"]).values())):
         if receipt_fleets.get(group_id, {}).get("missing"):
@@ -766,13 +766,13 @@ async def _write_target(  # noqa: C901, PLR0912, PLR0915
                 "changed_paths_sha256": diff["summary"]["paths_sha256"],
                 "file_count": diff["summary"]["file_count"],
             }
-        except Exception as exc:  # noqa: BLE001 - a missing receipt guard makes this target unusable for deployment
+        except Exception as exc:  # ruff: ignore[blind-except] - a missing receipt guard makes this target unusable for deployment
             receipt_groups[group_id] = {"error": _error(exc)}
 
     receipt_leader: dict[str, Any] = {}
     try:
         receipt_leader = await edge.leader_file_snapshot(target_server, _manifest_leader_files(manifest))
-    except Exception as exc:  # noqa: BLE001 - an incomplete receipt must never authorize commits
+    except Exception as exc:  # ruff: ignore[blind-except] - an incomplete receipt must never authorize commits
         receipt_leader = {"error": _error(exc)}
     failed = sum(result["action"] == "failed" for result in results) + int("error" in receipt_leader)
     receipt_failed = sum("error" in value for value in receipt_groups.values()) + int("error" in receipt_fleets)
@@ -813,7 +813,7 @@ def _detail_receipt(detail: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-async def execute_config_manifest_replication(  # noqa: C901, PLR0915
+async def execute_config_manifest_replication(  # ruff: ignore[complex-structure, too-many-statements]
     manifest_path: str,
     *,
     expected_plan_sha256: str,
@@ -1188,7 +1188,7 @@ async def validate_config_manifest(
     }
 
 
-async def _receipt_drift(  # noqa: C901
+async def _receipt_drift(  # ruff: ignore[complex-structure]
     target_server: str,
     *,
     loaded: LoadedConfigManifest,
@@ -1423,7 +1423,7 @@ async def plan_manifest_commit_deploy(
     }
 
 
-async def execute_manifest_commit_deploy(  # noqa: C901, PLR0915
+async def execute_manifest_commit_deploy(  # ruff: ignore[complex-structure, too-many-statements]
     manifest_path: str,
     *,
     expected_plan_sha256: str,
@@ -1548,7 +1548,7 @@ async def execute_manifest_commit_deploy(  # noqa: C901, PLR0915
                         )
                         if not push and cast("dict[str, Any]", result.get("push", {})).get("requested") is True:
                             msg = "The inner workflow attempted a Git push even though push=false."
-                            raise RuntimeError(msg)  # noqa: TRY301
+                            raise RuntimeError(msg)  # ruff: ignore[raise-within-try]
                         detail = {
                             "server": target,
                             "status": "completed" if result["status"] == "completed" else result["status"],
@@ -1557,7 +1557,7 @@ async def execute_manifest_commit_deploy(  # noqa: C901, PLR0915
                             "errors": result["errors"],
                             "provisioning_leader_commit": result.get("provisioning_leader_commit"),
                         }
-                except Exception as exc:  # noqa: BLE001 - preserve one leader failure without aborting peer leaders
+                except Exception as exc:  # ruff: ignore[blind-except] - preserve one leader failure without aborting peer leaders
                     detail = {"server": target, "status": "failed", "error": _error(exc)}
                     remaining = max(fleet_counts[target] - fleet_completed, 0)
                     await _update_progress(completed=remaining, failed=remaining)

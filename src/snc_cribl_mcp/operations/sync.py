@@ -32,7 +32,7 @@ _MAX_DIFF_PATHS = 25
 _MAX_VALIDATE_RESPONSE_BYTES = 900_000
 _SELECTOR_TOKEN_RE = re.compile(r"\(|\)|\bAND\b|\bOR\b|\bNOT\b|[^\s()]+", re.IGNORECASE)
 type GroupMatchField = Literal["description", "id", "name", "passthrough"]
-type JsonValue = dict[str, "JsonValue"] | list["JsonValue"] | str | int | float | bool | None
+type JsonValue = dict[str, JsonValue] | list[JsonValue] | str | int | float | bool | None
 type CompareKind = ResourceKind | Literal["raw"]
 type ItemPredicate = Callable[[str], bool]
 
@@ -306,7 +306,7 @@ def _join_path(prefix: str, suffix: str) -> str:
     return suffix if not prefix else f"{prefix}.{suffix}"
 
 
-def _diff_paths(source: JsonValue, target: JsonValue, *, prefix: str = "") -> list[str]:  # noqa: C901
+def _diff_paths(source: JsonValue, target: JsonValue, *, prefix: str = "") -> list[str]:  # ruff: ignore[complex-structure]
     """Return a bounded list of differing paths between two payloads."""
     if source == target:
         return []
@@ -342,7 +342,7 @@ def _diff_paths(source: JsonValue, target: JsonValue, *, prefix: str = "") -> li
     return [prefix or "$"]
 
 
-def _semantic_change_summary(  # noqa: C901
+def _semantic_change_summary(  # ruff: ignore[complex-structure]
     kind: CompareKind,
     source_item: dict[str, Any],
     target_item: dict[str, Any],
@@ -897,7 +897,7 @@ async def validate_resource_sync(
         return _apply_validate_response_limit(response)
 
 
-async def copy_resource_config(  # noqa: C901, PLR0912, PLR0915
+async def copy_resource_config(  # ruff: ignore[complex-structure, too-many-branches, too-many-statements]
     kind: ResourceKind,
     source_server: str,
     target_server: str,
@@ -1022,7 +1022,7 @@ async def copy_resource_config(  # noqa: C901, PLR0912, PLR0915
                             "action": "would_update",
                             "semantic_changes": _semantic_change_summary(kind, source_item, target_item),
                         }
-            except Exception as exc:  # noqa: BLE001 - include target read failures in the reviewed plan
+            except Exception as exc:  # ruff: ignore[blind-except] - include target read failures in the reviewed plan
                 plan_result = _build_failed_copy_result(
                     current_item_id,
                     attempted_action="inspect_target",
@@ -1139,7 +1139,7 @@ async def copy_resource_config(  # noqa: C901, PLR0912, PLR0915
                         security=await _resolved_security(target),
                     )
                     action = "updated"
-            except Exception as exc:  # noqa: BLE001 - accumulate per-item failures in batch copy results
+            except Exception as exc:  # ruff: ignore[blind-except] - accumulate per-item failures in batch copy results
                 item_results.append(_build_failed_copy_result(current_item_id, attempted_action=attempted_action, exc=exc))
                 continue
 
@@ -1174,7 +1174,7 @@ async def copy_resource_config(  # noqa: C901, PLR0912, PLR0915
                             hydrate_lookup_content=kind == "lookups",
                         )
                     )
-            except Exception as exc:  # noqa: BLE001 - preserve successful writes even if validation lookup fails
+            except Exception as exc:  # ruff: ignore[blind-except] - preserve successful writes even if validation lookup fails
                 validation_error = _serialize_copy_error(exc)
                 for result in successful_results:
                     result["validation_error"] = validation_error

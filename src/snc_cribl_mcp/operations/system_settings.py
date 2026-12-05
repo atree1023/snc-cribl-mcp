@@ -180,7 +180,7 @@ async def replicate_system_settings(
             try:
                 target_after = await _get_system_settings(target)
                 result["validation"] = _compare_system_settings("system_settings", source_settings, target_after)
-            except Exception as exc:  # noqa: BLE001 - keep mutation result visible
+            except Exception as exc:  # ruff: ignore[blind-except] - keep mutation result visible
                 result["validation_error"] = _serialize_copy_error(exc)
         return result
 

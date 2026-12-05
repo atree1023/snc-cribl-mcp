@@ -17,7 +17,7 @@ from fastmcp import Context, FastMCP
 from .tools.common import resolve_tool_deps
 
 
-def register(app: FastMCP, *, deps: SimpleNamespace) -> None:  # noqa: C901 (many nested resource definitions)
+def register(app: FastMCP, *, deps: SimpleNamespace) -> None:  # ruff: ignore[complex-structure] (many nested resource definitions)
     """Register resources on the provided app instance.
 
     Args:
@@ -81,7 +81,7 @@ def register(app: FastMCP, *, deps: SimpleNamespace) -> None:  # noqa: C901 (man
                     client,
                     timeout_ms=resolved_deps.config.timeout_ms,
                 )
-            except Exception as exc:  # noqa: BLE001 - propagated as JSON error payload
+            except Exception as exc:  # ruff: ignore[blind-except] - propagated as JSON error payload
                 return {
                     "status": "error",
                     "error": str(exc),
@@ -135,7 +135,7 @@ def register(app: FastMCP, *, deps: SimpleNamespace) -> None:  # noqa: C901 (man
                 timeout_ms=timeout_ms,
                 ctx=ctx,
             )
-        except Exception as exc:  # noqa: BLE001 - propagated as JSON error payload
+        except Exception as exc:  # ruff: ignore[blind-except] - propagated as JSON error payload
             return {
                 "status": "error",
                 "error": str(exc),

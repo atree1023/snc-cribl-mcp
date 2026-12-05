@@ -242,7 +242,7 @@ def _runtime_status_response(items: list[dict[str, Any]], reported_count: int | 
     return result
 
 
-async def _collect_group_statuses(  # noqa: C901, PLR0911
+async def _collect_group_statuses(  # ruff: ignore[complex-structure, too-many-return-statements]
     overview_ctx: ProductOverviewContext,
     *,
     group_id: str,

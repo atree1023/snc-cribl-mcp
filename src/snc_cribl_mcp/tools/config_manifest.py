@@ -62,7 +62,7 @@ def _require_plan_hash(expected_plan_sha256: str | None) -> str:
     return expected_plan_sha256.strip()
 
 
-def register(  # noqa: C901, PLR0915
+def register(  # ruff: ignore[complex-structure, too-many-statements]
     app: FastMCP,
     *,
     job_manager: VersionControlJobManager,

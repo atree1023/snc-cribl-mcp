@@ -18,7 +18,7 @@ from ..config import CriblConfig
 
 logger = logging.getLogger("snc_cribl_mcp.token_manager")
 
-DEFAULT_OAUTH_TOKEN_URL = "https://login.cribl.cloud/oauth/token"  # noqa: S105
+DEFAULT_OAUTH_TOKEN_URL = "https://login.cribl.cloud/oauth/token"  # ruff: ignore[hardcoded-password-string]
 DEFAULT_OAUTH_AUDIENCE = "https://api.cribl.cloud"
 
 
@@ -78,7 +78,7 @@ class TokenManager:
         signatures.
         """
         parts = token.split(".")
-        if len(parts) != 3:  # noqa: PLR2004
+        if len(parts) != 3:  # ruff: ignore[magic-value-comparison]
             msg = "Invalid JWT format"
             raise ValueError(msg)
         payload_b64 = parts[1]

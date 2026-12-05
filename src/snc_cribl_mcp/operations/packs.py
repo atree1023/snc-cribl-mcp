@@ -921,7 +921,7 @@ async def collect_packs(
     )
 
 
-async def get_pack(  # noqa: PLR0911
+async def get_pack(  # ruff: ignore[too-many-return-statements]
     client: CriblControlPlane,
     *,
     timeout_ms: int,

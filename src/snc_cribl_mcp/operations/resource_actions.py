@@ -30,7 +30,7 @@ from .common import (
 )
 
 type CrudAction = Literal["append", "create", "delete", "deploy", "get", "list", "update"]
-type JsonValue = dict[str, "JsonValue"] | list["JsonValue"] | str | int | float | bool | None
+type JsonValue = dict[str, JsonValue] | list[JsonValue] | str | int | float | bool | None
 type ResourceKind = Literal[
     "breakers",
     "destinations",
@@ -263,7 +263,7 @@ def _build_append_kwargs(item_id: str, item: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def canonicalize_resource_item(kind: ResourceKind, item: dict[str, Any]) -> dict[str, Any]:  # noqa: PLR0911
+def canonicalize_resource_item(kind: ResourceKind, item: dict[str, Any]) -> dict[str, Any]:  # ruff: ignore[too-many-return-statements]
     """Project a resource into a stable, comparable config payload."""
     clean_item = cast("dict[str, Any]", _strip_none_and_copy(item))
     if kind in {"breakers", "variables"}:

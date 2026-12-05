@@ -55,7 +55,7 @@ async def test_all_tool_reports_running_fleets_and_restores_terminal_detail(
     plan = await app.tools["commit_and_deploy_all"](ctx, server="test", product="edge", message="Rollout")
     started, release = threading.Event(), threading.Event()
 
-    async def _slow_commit(**kwargs: Any) -> _Counted:  # noqa: ANN401 - forwards SDK keyword arguments
+    async def _slow_commit(**kwargs: Any) -> _Counted:  # ruff: ignore[any-type] - forwards SDK keyword arguments
         started.set()
         if not release.wait(timeout=5):
             msg = "Test commit was not released"

@@ -48,7 +48,7 @@ _PLAN_GUIDANCE = (
 )
 
 
-def register(  # noqa: C901
+def register(  # ruff: ignore[complex-structure]
     app: FastMCP,
     *,
     status_impl: VersionControlFunc,

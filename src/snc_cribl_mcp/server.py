@@ -264,7 +264,7 @@ def _register_capabilities() -> None:
 _register_capabilities()
 
 
-def handle_interrupt(signum: int, frame: object) -> None:  # noqa: ARG001
+def handle_interrupt(signum: int, frame: object) -> None:  # ruff: ignore[unused-function-argument]
     """Handle keyboard interrupt gracefully."""
     logger.info("Received interrupt signal, shutting down...")
     sys.exit(0)

@@ -28,7 +28,7 @@ def _json_size(value: object) -> int:
     return len(json.dumps(value).encode())
 
 
-def bounded_diff(  # noqa: C901, PLR0912, PLR0915 - one shared budget across nested files, hunks and lines
+def bounded_diff(  # ruff: ignore[complex-structure, too-many-branches, too-many-statements] - one shared budget across nested files, hunks and lines
     files: list[dict[str, Any]], *, line_limit: int, line_offset: int
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Return a bounded diff page and explicit truncation/continuation metadata.

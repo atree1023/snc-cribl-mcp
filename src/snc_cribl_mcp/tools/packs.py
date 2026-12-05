@@ -145,7 +145,7 @@ async def _run_pack_operation(
     )
 
 
-def register(app: FastMCP, *, deps: SimpleNamespace) -> None:  # noqa: C901
+def register(app: FastMCP, *, deps: SimpleNamespace) -> None:  # ruff: ignore[complex-structure]
     """Register Pack management MCP tools."""
 
     @app.tool(
@@ -172,7 +172,7 @@ def register(app: FastMCP, *, deps: SimpleNamespace) -> None:  # noqa: C901
             client: CriblControlPlane,
             timeout_ms: int,
             server_url: str | None,
-            security: Security,  # noqa: ARG001
+            security: Security,  # ruff: ignore[unused-function-argument]
         ) -> dict[str, Any]:
             return await collect_packs(client, timeout_ms=timeout_ms, with_=with_, server_url=server_url)
 
@@ -273,7 +273,7 @@ def register(app: FastMCP, *, deps: SimpleNamespace) -> None:  # noqa: C901
             client: CriblControlPlane,
             timeout_ms: int,
             server_url: str | None,
-            security: Security,  # noqa: ARG001
+            security: Security,  # ruff: ignore[unused-function-argument]
         ) -> dict[str, Any]:
             return await install_pack(client, timeout_ms=timeout_ms, request=request, server_url=server_url)
 
@@ -315,7 +315,7 @@ def register(app: FastMCP, *, deps: SimpleNamespace) -> None:  # noqa: C901
             client: CriblControlPlane,
             timeout_ms: int,
             server_url: str | None,
-            security: Security,  # noqa: ARG001
+            security: Security,  # ruff: ignore[unused-function-argument]
         ) -> dict[str, Any]:
             return await upload_pack(client, timeout_ms=timeout_ms, file_path=file_path, server_url=server_url)
 
@@ -357,7 +357,7 @@ def register(app: FastMCP, *, deps: SimpleNamespace) -> None:  # noqa: C901
             client: CriblControlPlane,
             timeout_ms: int,
             server_url: str | None,
-            security: Security,  # noqa: ARG001
+            security: Security,  # ruff: ignore[unused-function-argument]
         ) -> dict[str, Any]:
             return await update_pack(
                 client,
@@ -408,7 +408,7 @@ def register(app: FastMCP, *, deps: SimpleNamespace) -> None:  # noqa: C901
             client: CriblControlPlane,
             timeout_ms: int,
             server_url: str | None,
-            security: Security,  # noqa: ARG001
+            security: Security,  # ruff: ignore[unused-function-argument]
         ) -> dict[str, Any]:
             return await delete_pack(client, timeout_ms=timeout_ms, pack_id=pack_id, server_url=server_url)
 

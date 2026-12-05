@@ -359,7 +359,7 @@ async def _sync_user_to_target(
                 expected,
                 target_payload,
             )
-        except Exception as exc:  # noqa: BLE001 - preserve successful writes even when validation fails
+        except Exception as exc:  # ruff: ignore[blind-except] - preserve successful writes even when validation fails
             result["validation_error"] = _serialize_copy_error(exc)
     return result
 

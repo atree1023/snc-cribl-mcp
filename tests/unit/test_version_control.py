@@ -139,8 +139,8 @@ class _Harness:
     async def _list_groups(self, *, product: ProductsCore, **_: object) -> _Counted:
         return _Counted(*(payload for (candidate, _), payload in self.states.items() if candidate == product))
 
-    async def _get_group(self, *, product: ProductsCore, id: str, **_: object) -> _Counted:  # noqa: A002
-        return _Counted(self.states[(product, id)])
+    async def _get_group(self, *, product: ProductsCore, id: str, **_: object) -> _Counted:  # ruff: ignore[builtin-argument-shadowing]
+        return _Counted(self.states[product, id])
 
     async def _status(self, *, server_url: str | None = None, **_: object) -> _Counted:
         group_id = self._scope_group(server_url)
@@ -308,14 +308,14 @@ class _Harness:
         self,
         *,
         product: ProductsCore,
-        id: str,  # noqa: A002
+        id: str,  # ruff: ignore[builtin-argument-shadowing]
         version: str,
         **_: object,
     ) -> _Counted:
         if id == self.deploy_error_for:
             msg = f"deploy failed for {id}"
             raise RuntimeError(msg)
-        state = self.states[(product, id)]
+        state = self.states[product, id]
         state["configVersion"] = version
         self.deploy_order.append(id)
         self.global_dirty = True
@@ -367,7 +367,7 @@ def test_group_target_helpers_and_serialization() -> None:
     assert vc._group_server_url("https://example/api/v1/", "edge child") == "https://example/api/v1/m/edge%20child"
     assert vc._serialize_counted_response(_Counted({"id": "one"}, count=None))["count"] == 1
     assert vc._first_counted_item(_Counted()) is None
-    assert vc._optional_int(True) is None  # noqa: FBT003
+    assert vc._optional_int(True) is None  # ruff: ignore[boolean-positional-value-in-call]
     assert vc._optional_int("12") == 12
     assert vc._optional_int(object()) is None
     with pytest.raises(TypeError, match="Expected an SDK model"):
@@ -993,7 +993,7 @@ async def test_manifest_scope_rejects_invalid_full_hierarchy(monkeypatch: pytest
         ("none", "failed"),
     ],
 )
-async def test_manifest_child_only_receipt_uses_full_hierarchy(  # noqa: PLR0915 - end-to-end receipt, deploy, and push outcomes
+async def test_manifest_child_only_receipt_uses_full_hierarchy(  # ruff: ignore[too-many-statements] - end-to-end receipt, deploy, and push outcomes
     monkeypatch: pytest.MonkeyPatch, ancestor_drift: str, push_outcome: str
 ) -> None:
     """Child-only manifests must preserve hierarchy guards and report actual push outcomes (#25/#26)."""
@@ -1260,7 +1260,7 @@ async def test_push_accepts_real_sdk_string_response(httpx_mock: HTTPXMock, mess
     assert len(httpx_mock.get_requests()) == 1
 
 
-async def _sdk_workflow_response(  # noqa: C901 - model each HTTP route in the SDK contract test
+async def _sdk_workflow_response(  # ruff: ignore[complex-structure] - model each HTTP route in the SDK contract test
     request: httpx.Request, *, harness: _Harness, mutations: list[tuple[str, str, dict[str, Any]]]
 ) -> httpx.Response:
     """Serve stateful Cribl responses while recording real SDK mutation requests."""
@@ -1674,7 +1674,7 @@ async def test_leader_commit_rejects_broad_or_nonleader_selection(monkeypatch: p
     harness = _Harness()
     harness.global_dirty = True
     _install_harness(monkeypatch, harness)
-    with pytest.raises(ValueError, match=r"Leader|directory"):  # noqa: PT012 - invalid syntax fails during planning
+    with pytest.raises(ValueError, match=r"Leader|directory"):  # ruff: ignore[pytest-raises-with-multiple-statements] - invalid syntax fails during planning
         planned = await vc.commit_leader_config("test", message="Review", files=files)
         await vc.commit_leader_config(
             "test", message="Review", files=files, dry_run=False, expected_plan_sha256=planned["plan"]["plan_sha256"]

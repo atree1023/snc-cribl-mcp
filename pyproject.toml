@@ -10,12 +10,12 @@ classifiers = [
   "Programming Language :: Python :: 3",
 ]
 dependencies = [
-  "pydantic>=2.12.5",
-  "fastmcp>=4.2.0",
-  "python-dotenv>=1.1.1",
+  "pydantic>=2.14.4",
+  "fastmcp>=4.2.7",
+  "python-dotenv>=1.2.4",
   "cribl-control-plane>=0.14.0",
   "keyring>=25.7.0",
-  "pyyaml>=6.0.3",
+  "pyyaml>=6.0.4",
 ]
 
 [project.scripts]
@@ -27,13 +27,13 @@ build-backend = "hatchling.build"
 
 [dependency-groups]
 dev = [
-  "pyright>=1.1.409",
-  "pytest>=9.0.3",
-  "pytest-asyncio>=1.2.0",
-  "pytest-cov>=7.0.0",
-  "pytest-httpx>=0.35.0",
-  "pytest-xdist>=3.6.1",
-  "ruff>=0.15.13",
+  "pytest>=9.2.0",
+  "pytest-asyncio>=1.5.0",
+  "pytest-cov>=7.1.0",
+  "pytest-httpx>=0.36.2",
+  "pytest-xdist>=3.8.0",
+  "ruff>=0.17.6",
+  "ty>=1.2.0",
 ]
 
 [tool.hatch.build.targets.wheel]
@@ -51,37 +51,36 @@ convention = "google"
 [tool.ruff.lint]
 select = ["ALL"]
 ignore = [
-  "CPY001", # copyright notice
-  "D203", # one-blank-line-before-class
-  "D213", # multi-line-summary-second-line
-  "TC001", # typing-only-first-party-import
-  "TC002", # typing-only-third-party-import
-  "TC003", # typing-only-standard-library-import
-  "COM812", # missing-trailing-comma (conflicts with formatter)
-  "ISC001", # single-line-implicit-string-concatenation (conflicts with formatter)
-  "TID252", # relative-imports - allowed within package
-  "PLR0913",
-  "PLR0917",
+  "missing-copyright-notice", # copyright notice
+  "incorrect-blank-line-before-class", # one-blank-line-before-class
+  "multi-line-summary-second-line", # multi-line-summary-second-line
+  "typing-only-first-party-import", # typing-only-first-party-import
+  "typing-only-third-party-import", # typing-only-third-party-import
+  "typing-only-standard-library-import", # typing-only-standard-library-import
+  "missing-trailing-comma", # missing-trailing-comma (conflicts with formatter)
+  "single-line-implicit-string-concatenation", # single-line-implicit-string-concatenation (conflicts with formatter)
+  "relative-imports", # relative-imports - allowed within package
+  "too-many-arguments",
+  "too-many-positional-arguments",
 ]
+preview = true
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**/*.py" = [
-  "S101", # assert allowed in tests
-  "PLR2004", # magic values allowed in tests
-  "S105", # hardcoded passwords ok in tests
-  "S106", # hardcoded passwords ok in tests
-  "SLF001", # private member access allowed in tests
-  "ARG001", # unused function arguments allowed in tests (fixtures)
-  "ARG002", # unused method arguments allowed in tests (fixtures)
+  "assert", # assert allowed in tests
+  "magic-value-comparison", # magic values allowed in tests
+  "hardcoded-password-string", # hardcoded passwords ok in tests
+  "hardcoded-password-func-arg", # hardcoded passwords ok in tests
+  "private-member-access", # private member access allowed in tests
+  "unused-function-argument", # unused function arguments allowed in tests (fixtures)
+  "unused-method-argument", # unused method arguments allowed in tests (fixtures)
 ]
 
-[tool.pyright]
-pythonVersion = "3.15"
-typeCheckingMode = "strict"
-include = ["src/snc_cribl_mcp", "tests"]
-extraPaths = ["src"]
-exclude = ["docs/", ".venv/", "build/", "dist/"]
-reportMissingTypeStubs = false
+[tool.ty.rules]
+dynamic-function-decorator-return = "error"
+missing-type-argument = "error"
+possibly-unresolved-reference = "warn"
+unsound-return = "error"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

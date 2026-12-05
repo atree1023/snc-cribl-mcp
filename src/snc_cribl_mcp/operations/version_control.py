@@ -303,7 +303,7 @@ async def _get_target(
     return selected if payload is None else GroupTarget.from_payload(product, payload)
 
 
-def _status_changed_paths(status: dict[str, Any]) -> list[str]:  # noqa: C901
+def _status_changed_paths(status: dict[str, Any]) -> list[str]:  # ruff: ignore[complex-structure]
     """Return every changed path represented by a Cribl Git status response."""
     paths: set[str] = set()
     for field in ("conflicted", "created", "deleted", "modified", "not_added", "notAdded", "staged"):
@@ -695,7 +695,7 @@ async def _edge_ancestor_preflight(
             break
         try:
             git_status = await _group_status(resolved, parent)
-        except Exception as exc:  # noqa: BLE001 - return a reviewable blocked plan
+        except Exception as exc:  # ruff: ignore[blind-except] - return a reviewable blocked plan
             ancestors.append({"target": _target_ref(parent), "status": "error", "error": _error_payload(exc)})
             blocked_reasons.append(
                 f"Cannot verify Edge ancestor '{parent_id}'; deploy the parent chain before targeting '{target.group_id}'."
@@ -926,7 +926,7 @@ async def _push_with_readback(resolved: ResolvedControlPlane) -> dict[str, Any]:
         else:
             result["verification"] = "api_reports_synced"
         result["note"] = "The push API succeeded. Leader Git status may be cached; it does not independently verify the remote."
-    except Exception as exc:  # noqa: BLE001 - failed observation must not turn a successful push into a failed mutation
+    except Exception as exc:  # ruff: ignore[blind-except] - failed observation must not turn a successful push into a failed mutation
         result["verification"] = "unavailable"
         result["verification_error"] = _error_payload(exc)
     return result
@@ -969,7 +969,7 @@ async def collect_group_git_status(
             try:
                 status = await _group_status(resolved, target)
                 results.append({"target": _target_status_snapshot(target, status), "status": "ok", "git": status})
-            except Exception as exc:  # noqa: BLE001 - preserve partial inventory results
+            except Exception as exc:  # ruff: ignore[blind-except] - preserve partial inventory results
                 results.append({"target": target.as_dict(), "status": "error", "error": _error_payload(exc)})
 
         return {
@@ -1273,7 +1273,7 @@ async def commit_leader_config(
                 await _push(resolved)
                 result["completed_steps"].append("push")
             result["push"] = _push_result(requested=push, pushed=push)
-        except Exception as exc:  # noqa: BLE001 - the Leader commit already succeeded
+        except Exception as exc:  # ruff: ignore[blind-except] - the Leader commit already succeeded
             result.update(
                 status="partial_failure", error=_error_payload(exc), push=_push_result(requested=True, attempted=True)
             )
@@ -1345,7 +1345,7 @@ async def commit_group_config(
         try:
             if push:
                 await _push(resolved)
-        except Exception as exc:  # noqa: BLE001 - the commit already succeeded
+        except Exception as exc:  # ruff: ignore[blind-except] - the commit already succeeded
             return {
                 "status": "partial_failure",
                 "dry_run": False,
@@ -1397,7 +1397,7 @@ async def _deploy_and_finalize(
             push_attempted = True
             await _push(resolved)
             completed_steps.append("push")
-    except Exception as exc:  # noqa: BLE001 - return recovery details after irreversible steps
+    except Exception as exc:  # ruff: ignore[blind-except] - return recovery details after irreversible steps
         return {
             "status": "partial_failure" if completed_steps else "failed",
             "version": version,
@@ -1409,7 +1409,7 @@ async def _deploy_and_finalize(
 
     try:
         refreshed = await _get_target(resolved, product=target.product, selector=target.group_id)
-    except Exception as exc:  # noqa: BLE001 - deployment and finalization already succeeded
+    except Exception as exc:  # ruff: ignore[blind-except] - deployment and finalization already succeeded
         return {
             "status": "partial_failure",
             "version": version,
@@ -1558,7 +1558,7 @@ async def commit_and_deploy_group(
                     files=files,
                 )
                 completed_steps.append("group_commit")
-            except Exception as exc:  # noqa: BLE001 - return a stable workflow failure payload
+            except Exception as exc:  # ruff: ignore[blind-except] - return a stable workflow failure payload
                 return {
                     "status": "failed",
                     "dry_run": False,
@@ -1630,7 +1630,7 @@ def _all_target_plan_action(
     return ("deploy_inherited", ancestor) if ancestor is not None else ("noop", None)
 
 
-async def _build_all_plan(  # noqa: C901
+async def _build_all_plan(  # ruff: ignore[complex-structure]
     resolved: ResolvedControlPlane,
     *,
     product: ProductScope,
@@ -1731,7 +1731,7 @@ async def _build_all_plan(  # noqa: C901
     return {**plan_body, "plan_sha256": _canonical_digest(plan_body)}, targets
 
 
-async def commit_and_deploy_all(  # noqa: C901, PLR0912, PLR0915
+async def commit_and_deploy_all(  # ruff: ignore[complex-structure, too-many-branches, too-many-statements]
     server: str | None,
     *,
     message: str,
@@ -1836,7 +1836,7 @@ async def commit_and_deploy_all(  # noqa: C901, PLR0912, PLR0915
                 )
                 git_status = await _group_status(resolved, target)
                 pending = await _fetch_diff(resolved, target, diff_line_limit=0)
-                initial_target_plan = initial_target_plans[(target.product, target.group_id)]
+                initial_target_plan = initial_target_plans[target.product, target.group_id]
                 initial_changes = cast("dict[str, Any]", initial_target_plan["changes"])
                 changed_ancestor = _blocked_edge_ancestor(
                     target,
@@ -1867,7 +1867,7 @@ async def commit_and_deploy_all(  # noqa: C901, PLR0912, PLR0915
                     if target.product == ProductsCore.EDGE:
                         committed_edge_ids.add(target.group_id)
                 if version is not None and version != target.config_version:
-                    deploy_candidates[(target.product, target.group_id)] = (target, version)
+                    deploy_candidates[target.product, target.group_id] = (target, version)
                 execution_changes = _execution_change_counts(git_status, pending)
                 commit_results.append(
                     {
@@ -1891,7 +1891,7 @@ async def commit_and_deploy_all(  # noqa: C901, PLR0912, PLR0915
                     await _event(
                         "running", product=target.product.value, group=target.group_id, phase="commit", status="awaiting_deploy"
                     )
-            except Exception as exc:  # noqa: BLE001 - all-target workflow reports per-target failures
+            except Exception as exc:  # ruff: ignore[blind-except] - all-target workflow reports per-target failures
                 error = {
                     "phase": "commit",
                     "target": _target_ref(planned_target),
@@ -1911,7 +1911,7 @@ async def commit_and_deploy_all(  # noqa: C901, PLR0912, PLR0915
         if deploy_allowed and deploy_candidates:
             try:
                 await _guard_predeploy_leader_state(resolved)
-            except Exception as exc:  # noqa: BLE001 - no deployment has started
+            except Exception as exc:  # ruff: ignore[blind-except] - no deployment has started
                 errors.append({"phase": "predeploy", "error": _error_payload(exc)})
                 deploy_allowed = False
         if deploy_allowed:
@@ -1940,7 +1940,7 @@ async def commit_and_deploy_all(  # noqa: C901, PLR0912, PLR0915
                     continue
                 try:
                     await _deploy_version(resolved, target, version)
-                except Exception as exc:  # noqa: BLE001 - preserve earlier successful deployments
+                except Exception as exc:  # ruff: ignore[blind-except] - preserve earlier successful deployments
                     error = {"phase": "deploy", "target": _target_ref(target), "error": _error_payload(exc)}
                     errors.append(error)
                     deploy_results.append({"status": "failed", "version": version, **error})
@@ -1968,7 +1968,7 @@ async def commit_and_deploy_all(  # noqa: C901, PLR0912, PLR0915
                             "control_plane_version_confirmed": refreshed.config_version == version,
                         }
                     )
-                except Exception as exc:  # noqa: BLE001 - the deployment already succeeded
+                except Exception as exc:  # ruff: ignore[blind-except] - the deployment already succeeded
                     error = {"phase": "verify", "target": _target_ref(target), "error": _error_payload(exc)}
                     errors.append(error)
                     deployment_result["verification_error"] = error["error"]
@@ -1989,7 +1989,7 @@ async def commit_and_deploy_all(  # noqa: C901, PLR0912, PLR0915
                     resolved,
                     message=f"Sync deployed group/fleet versions: {normalized_message}",
                 )
-            except Exception as exc:  # noqa: BLE001 - deployments already occurred
+            except Exception as exc:  # ruff: ignore[blind-except] - deployments already occurred
                 errors.append({"phase": "leader_commit", "error": _error_payload(exc)})
 
         push_attempted = False
@@ -2001,7 +2001,7 @@ async def commit_and_deploy_all(  # noqa: C901, PLR0912, PLR0915
                 push_attempted = True
                 push_readback = await _push_with_readback(resolved)
                 pushed = True
-            except Exception as exc:  # noqa: BLE001 - commits/deployments already occurred
+            except Exception as exc:  # ruff: ignore[blind-except] - commits/deployments already occurred
                 errors.append({"phase": "push", "error": _error_payload(exc)})
 
         for target in targets:

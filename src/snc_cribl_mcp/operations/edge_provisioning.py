@@ -102,7 +102,7 @@ def mapping_payload(item: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(conf.get("functions"), list):
         msg = "Mapping ruleset conf.functions must be an array."
         raise TypeError(msg)
-    return {"id": item["id"], "conf": deepcopy(conf), "active": bool(item.get("active", False))}
+    return {"id": item["id"], "conf": deepcopy(conf), "active": bool(item.get("active"))}
 
 
 def desired_mapping(source: dict[str, Any], target: dict[str, Any] | None) -> dict[str, Any]:

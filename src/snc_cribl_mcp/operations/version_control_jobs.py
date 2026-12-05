@@ -16,7 +16,7 @@ from typing import Any, Literal, cast
 from uuid import uuid4
 
 type JobRunner = Callable[[], Awaitable[dict[str, Any]]]
-type ContextJobRunner = Callable[["JobContext"], Awaitable[dict[str, Any]]]
+type ContextJobRunner = Callable[[JobContext], Awaitable[dict[str, Any]]]
 type JobStatus = Literal["queued", "running", "completed", "failed", "interrupted"]
 
 _DEFAULT_JOB_LIMIT = 20
@@ -126,11 +126,11 @@ class JobContext:
 
     def update_progress(self, progress: dict[str, Any]) -> None:
         """Persist a bounded aggregate progress snapshot."""
-        self._manager._update_progress(self.job_id, progress)  # pyright: ignore[reportPrivateUsage] # noqa: SLF001
+        self._manager._update_progress(self.job_id, progress)  # pyright: ignore[reportPrivateUsage] # ruff: ignore[private-member-access]
 
     def set_target_detail(self, target: str, detail: dict[str, Any]) -> None:
         """Persist detail for one target without expanding the aggregate result."""
-        self._manager._set_target_detail(  # pyright: ignore[reportPrivateUsage] # noqa: SLF001
+        self._manager._set_target_detail(  # pyright: ignore[reportPrivateUsage] # ruff: ignore[private-member-access]
             self.job_id,
             target,
             detail,
@@ -471,7 +471,7 @@ class VersionControlJobManager:
 
             try:
                 result = await asyncio.to_thread(_run_in_worker_loop, _runner)
-            except Exception as exc:  # noqa: BLE001 - jobs report bounded failures for polling
+            except Exception as exc:  # ruff: ignore[blind-except] - jobs report bounded failures for polling
                 with self._state_lock:
                     record.status = "failed"
                     record.error = _job_error(exc)

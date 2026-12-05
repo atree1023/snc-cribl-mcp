@@ -95,7 +95,7 @@ def extract_datacenter_from_edge_host(edge_host: str, *, datacenter: str | None 
 
     host = normalize_edge_hostname(edge_host)
     labels = host.split(".")
-    if len(labels) < 2:  # noqa: PLR2004
+    if len(labels) < 2:  # ruff: ignore[magic-value-comparison]
         msg = "Edge host must include a datacenter label such as 'cribl01.fra0' or pass datacenter explicitly."
         raise ValueError(msg)
 
@@ -232,7 +232,7 @@ def _normalize_file_search_query(query: str | None) -> str:
     cleaned = _clean_str(query)
     if cleaned is None:
         return ""
-    if len(cleaned) >= 2 and cleaned.startswith('"') and cleaned.endswith('"'):  # noqa: PLR2004
+    if len(cleaned) >= 2 and cleaned.startswith('"') and cleaned.endswith('"'):  # ruff: ignore[magic-value-comparison]
         return cleaned
     if any(char in SEARCH_QUOTE_TRIGGER_CHARS for char in cleaned):
         escaped = cleaned.replace('"', '\\"')
