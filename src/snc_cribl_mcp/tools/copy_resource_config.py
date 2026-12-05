@@ -1,7 +1,5 @@
 """MCP tool: copy_resource_config."""
 
-# pyright: reportUnusedFunction=false
-
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable

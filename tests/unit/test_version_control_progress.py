@@ -1,7 +1,5 @@
 """Regression tests for durable progress through the actual tool/job/workflow path."""
 
-# pyright: reportPrivateUsage=false
-
 from __future__ import annotations
 
 import asyncio
@@ -26,7 +24,7 @@ def _registered_tools(manager: VersionControlJobManager) -> _FakeApp:
     """Register production operations behind a test MCP surface."""
     app = _FakeApp()
     register(
-        app,  # type: ignore[arg-type]
+        app,  # ty: ignore[invalid-argument-type]
         status_impl=vc.collect_group_git_status,
         diff_impl=vc.collect_group_git_diff,
         leader_diff_impl=vc.collect_leader_git_diff,
@@ -75,7 +73,7 @@ async def test_all_tool_reports_running_fleets_and_restores_terminal_detail(
     job_id = accepted["job_id"]
     try:
         assert await asyncio.to_thread(started.wait, 2)
-        running = await app.tools["get_config_deployment_job"](ctx, job_id=job_id, target="test")
+        running = await app.tools["get_config_deployment_job"](ctx, job_id=job_id, target="test", wait_seconds=0)
         assert running["progress"]["total"] == 2
         assert running["progress"]["current_group"] == "a"
         assert running["target_detail"]["status"] == "running"

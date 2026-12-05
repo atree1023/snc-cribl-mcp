@@ -29,6 +29,7 @@ from .common import (
     unwrap_sdk_response,
 )
 from .config_objects import ConfigObjectKind, extract_config_object_refs
+from .pipeline_api import request_pipelines
 from .validation_errors import format_validation_error_response, parse_validation_error
 
 type GroupMatchField = Literal["description", "id", "name"]
@@ -577,13 +578,27 @@ async def _collect_pack_http_objects(
 async def _collect_pack_sdk_objects(
     client: CriblControlPlane,
     *,
+    security: Security | None = None,
     section_kind: Literal["sources", "destinations", "pipelines", "routes"],
     timeout_ms: int,
     pack_id: str,
     server_url: str | None,
     object_id: str | None = None,
 ) -> dict[str, Any]:
-    """Collect Pack objects through an SDK Pack subresource."""
+    """Collect Pack objects, preserving pipeline JSON outside generated schemas."""
+    if section_kind == "pipelines":
+        return await _run_pack_api_call(
+            lambda: request_pipelines(
+                client,
+                collection_url=_pack_direct_url(client, pack_id=pack_id, endpoint_path="pipelines", server_url=server_url),
+                timeout_ms=timeout_ms,
+                security=security,
+                item_id=object_id,
+            ),
+            serializer=_serialize_counted_response,
+            resource_type="packs.pipelines",
+            server_url=server_url,
+        )
     sdk = getattr(client.packs, section_kind)
     kwargs = {
         "pack": pack_id,
@@ -607,6 +622,7 @@ async def _collect_pack_sdk_objects(
 async def _collect_shaped_sdk_section(
     client: CriblControlPlane,
     *,
+    security: Security | None = None,
     section_kind: Literal["sources", "destinations", "pipelines", "routes"],
     timeout_ms: int,
     pack_id: str,
@@ -619,6 +635,7 @@ async def _collect_shaped_sdk_section(
     """Collect and shape an SDK-backed Pack section."""
     raw = await _collect_pack_sdk_objects(
         client,
+        security=security,
         section_kind=section_kind,
         timeout_ms=timeout_ms,
         pack_id=pack_id,
@@ -712,7 +729,7 @@ def _require_security(security: Security | None) -> Security:
 
 def _aggregate_kind(kind: PackObjectKind | None) -> bool:
     """Return whether a Pack kind targets a multi-section aggregate."""
-    return kind in (None, "knowledge", "settings")
+    return kind in {None, "knowledge", "settings"}
 
 
 def _validate_pack_detail_request(
@@ -942,7 +959,7 @@ async def get_pack(  # ruff: ignore[too-many-return-statements]
         msg = "Use a concrete settings kind such as 'settings.conf' when object_id is provided."
         raise ValueError(msg)
     if (
-        kind not in (None, "knowledge", "settings")
+        kind not in {None, "knowledge", "settings"}
         and kind not in _SDK_SECTION_TO_CONFIG_KIND
         and kind not in _KNOWLEDGE_ENDPOINTS
         and kind not in _SETTINGS_ENDPOINTS
@@ -954,6 +971,7 @@ async def get_pack(  # ruff: ignore[too-many-return-statements]
     if kind in _SDK_SECTION_TO_CONFIG_KIND:
         objects = await _collect_shaped_sdk_section(
             client,
+            security=security,
             section_kind=cast("Literal['sources', 'destinations', 'pipelines', 'routes']", kind),
             timeout_ms=timeout_ms,
             pack_id=pack_id,
@@ -1076,6 +1094,7 @@ async def get_pack(  # ruff: ignore[too-many-return-statements]
     sources, destinations, pipelines, routes, knowledge_categories, settings_categories = await asyncio.gather(
         _collect_shaped_sdk_section(
             client,
+            security=security,
             section_kind="sources",
             timeout_ms=timeout_ms,
             pack_id=pack_id,
@@ -1087,6 +1106,7 @@ async def get_pack(  # ruff: ignore[too-many-return-statements]
         ),
         _collect_shaped_sdk_section(
             client,
+            security=security,
             section_kind="destinations",
             timeout_ms=timeout_ms,
             pack_id=pack_id,
@@ -1098,6 +1118,7 @@ async def get_pack(  # ruff: ignore[too-many-return-statements]
         ),
         _collect_shaped_sdk_section(
             client,
+            security=security,
             section_kind="pipelines",
             timeout_ms=timeout_ms,
             pack_id=pack_id,
@@ -1109,6 +1130,7 @@ async def get_pack(  # ruff: ignore[too-many-return-statements]
         ),
         _collect_shaped_sdk_section(
             client,
+            security=security,
             section_kind="routes",
             timeout_ms=timeout_ms,
             pack_id=pack_id,
@@ -1153,8 +1175,8 @@ async def get_pack(  # ruff: ignore[too-many-return-statements]
         "settings": _group_pack_categories(settings_categories, detail=detail),
     }
     section_statuses = [section.get("status") for section in sections.values()]
-    has_error = any(status not in ("ok", "unavailable", "partial_unavailable") for status in section_statuses)
-    has_unavailable = any(status in ("unavailable", "partial_unavailable") for status in section_statuses)
+    has_error = any(status not in {"ok", "unavailable", "partial_unavailable"} for status in section_statuses)
+    has_unavailable = any(status in {"unavailable", "partial_unavailable"} for status in section_statuses)
     return {
         "status": "partial_error" if has_error else "partial_unavailable" if has_unavailable else "ok",
         "pack_id": pack_id,

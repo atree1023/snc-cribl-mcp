@@ -46,7 +46,7 @@ def mock_ctx() -> Context:
     ctx = MagicMock(spec=Context)
     ctx.info = AsyncMock()
     ctx.warning = AsyncMock()
-    return ctx
+    return cast("Context", ctx)
 
 
 @pytest.mark.asyncio
@@ -81,7 +81,7 @@ async def test_list_variables_tool_aggregates_direct_http_results(mock_ctx: Cont
     )
 
     app = _FakeApp()
-    register_list_variables(app, deps=deps)  # type: ignore[arg-type]
+    register_list_variables(app, deps=deps)  # ty: ignore[invalid-argument-type]
 
     result = await app.tools["list_variables"](mock_ctx, server="prod")
     variables = cast("dict[str, Any]", result["variables"])

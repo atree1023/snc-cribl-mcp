@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-# pyright: reportPrivateUsage=false
 import json
 from types import SimpleNamespace
 from typing import Any, cast
@@ -353,17 +352,15 @@ async def test_delete_resource_groups_calls_sdk_delete() -> None:
 
 
 @pytest.mark.asyncio
-async def test_update_resource_sources_destinations_and_pipelines() -> None:
+async def test_update_resource_sources_and_destinations() -> None:
     """Update helpers should build SDK-specific payload names for each kind."""
     client = MagicMock()
     client.sdk_configuration = MagicMock(server_url="https://cribl.example.com/api/v1")
     client.sources.update_async = AsyncMock(return_value=_make_response({"id": "in_http"}))
     client.destinations.update_async = AsyncMock(return_value=_make_response({"id": "splunk:hec"}))
-    client.pipelines.update_async = AsyncMock(return_value=_make_response({"id": "parse_firewall"}))
 
     source = {"id": "in_http", "type": "http", "port": 10080}
     destination = {"id": "splunk:hec", "type": "splunk_hec", "endpoint": "https://example.com"}
-    pipeline: dict[str, Any] = {"id": "parse_firewall", "conf": {"functions": []}}
 
     await update_resource(client, "sources", item_id="in_http", item=source, timeout_ms=1000, group_id="default")
     await update_resource(
@@ -374,22 +371,11 @@ async def test_update_resource_sources_destinations_and_pipelines() -> None:
         timeout_ms=1000,
         group_id="default",
     )
-    await update_resource(
-        client,
-        "pipelines",
-        item_id="parse_firewall",
-        item=pipeline,
-        timeout_ms=1000,
-        group_id="default",
-    )
 
     assert client.sources.update_async.await_args is not None
     assert client.destinations.update_async.await_args is not None
-    assert client.pipelines.update_async.await_args is not None
     assert client.sources.update_async.await_args.kwargs["input_"] == source
     assert client.destinations.update_async.await_args.kwargs["output"] == destination
-    assert client.pipelines.update_async.await_args.kwargs["id_param"] == "parse_firewall"
-    assert client.pipelines.update_async.await_args.kwargs["conf"] == {"functions": []}
 
 
 def test_canonicalize_resource_item_covers_all_supported_payload_shapes() -> None:

@@ -1,7 +1,5 @@
 """MCP tools for whole group/fleet replication and validation."""
 
-# pyright: reportUnusedFunction=false
-
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable

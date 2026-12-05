@@ -3,8 +3,6 @@
 Exposes common Cribl workflows as prompts.
 """
 
-# pyright: reportUnusedFunction=false
-
 from fastmcp import FastMCP
 from fastmcp.prompts import Message
 

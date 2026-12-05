@@ -3,8 +3,6 @@
 Exposes Cribl configuration as read-only resources.
 """
 
-# pyright: reportUnusedFunction=false
-
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from types import SimpleNamespace

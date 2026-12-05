@@ -1,6 +1,5 @@
 """Review-gated Edge fleet creation and Leader mapping-ruleset replication."""
 
-# pyright: reportPrivateUsage=false
 from __future__ import annotations
 
 import re
@@ -117,7 +116,9 @@ def leader_item_matches(kind: str, source: dict[str, Any], target: dict[str, Any
     if kind == "fleet_mappings":
         return desired_mapping(source, target) == mapping_payload(target)
     # Omitted optional fleet fields are unconstrained, but an omitted parent means root.
-    return all(target.get(key) == value for key, value in source.items()) and target.get("inherits") == source.get("inherits")
+    return all(target.get(key) == value for key, value in source.items()) and bool(
+        target.get("inherits") == source.get("inherits")
+    )
 
 
 def leader_item_digest(kind: str, source: dict[str, Any], target: dict[str, Any] | None) -> str:

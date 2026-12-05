@@ -4,7 +4,6 @@ Registers the tool with the FastMCP app. The implementation is delegated to
 ``server.list_groups_impl`` to avoid duplication and preserve testability.
 """
 
-# pyright: reportUnusedFunction=false
 from collections.abc import Awaitable, Callable
 from typing import Any
 

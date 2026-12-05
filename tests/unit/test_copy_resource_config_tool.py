@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -46,7 +46,7 @@ def mock_ctx() -> Context:
     """Return a Context-like AsyncMock for tool logging."""
     ctx = MagicMock(spec=Context)
     ctx.info = AsyncMock()
-    return ctx
+    return cast("Context", ctx)
 
 
 @pytest.mark.asyncio
@@ -55,7 +55,7 @@ async def test_copy_resource_config_tool_forwards_arguments(mock_ctx: Context) -
     impl = AsyncMock(return_value={"copied_count": 1})
 
     app = _FakeApp()
-    register_copy_resource_config(app, impl=impl)  # type: ignore[arg-type]
+    register_copy_resource_config(app, impl=impl)  # ty: ignore[invalid-argument-type]
 
     result = await app.tools["copy_resource_config"](
         mock_ctx,
@@ -97,7 +97,7 @@ async def test_copy_resource_config_tool_requires_source_group_for_group_scoped_
     impl = AsyncMock(return_value={})
 
     app = _FakeApp()
-    register_copy_resource_config(app, impl=impl)  # type: ignore[arg-type]
+    register_copy_resource_config(app, impl=impl)  # ty: ignore[invalid-argument-type]
 
     with pytest.raises(ValueError, match="source_group is required"):
         await app.tools["copy_resource_config"](
@@ -116,7 +116,7 @@ async def test_copy_resource_config_tool_rejects_group_selectors_for_groups(
     impl = AsyncMock(return_value={})
 
     app = _FakeApp()
-    register_copy_resource_config(app, impl=impl)  # type: ignore[arg-type]
+    register_copy_resource_config(app, impl=impl)  # ty: ignore[invalid-argument-type]
 
     with pytest.raises(ValueError, match="only apply to sources, destinations, pipelines, and routes"):
         await app.tools["copy_resource_config"](
@@ -134,7 +134,7 @@ async def test_copy_resource_config_tool_forwards_product_scoped_groups(mock_ctx
     impl = AsyncMock(return_value={"updated_count": 1})
 
     app = _FakeApp()
-    register_copy_resource_config(app, impl=impl)  # type: ignore[arg-type]
+    register_copy_resource_config(app, impl=impl)  # ty: ignore[invalid-argument-type]
 
     result = await app.tools["copy_resource_config"](
         mock_ctx,
@@ -172,7 +172,7 @@ async def test_copy_resource_config_tool_forwards_filters_and_dry_run(mock_ctx: 
     impl = AsyncMock(return_value={"dry_run": True, "planned_count": 2})
 
     app = _FakeApp()
-    register_copy_resource_config(app, impl=impl)  # type: ignore[arg-type]
+    register_copy_resource_config(app, impl=impl)  # ty: ignore[invalid-argument-type]
 
     result = await app.tools["copy_resource_config"](
         mock_ctx,
@@ -213,7 +213,7 @@ async def test_copy_resource_config_tool_requires_and_forwards_reviewed_plan(moc
     """Execution should require and forward the exact dry-run plan digest."""
     impl = AsyncMock(return_value={"copied_count": 1})
     app = _FakeApp()
-    register_copy_resource_config(app, impl=impl)  # type: ignore[arg-type]
+    register_copy_resource_config(app, impl=impl)  # ty: ignore[invalid-argument-type]
 
     with pytest.raises(ValueError, match="expected_plan_sha256 is required"):
         await app.tools["copy_resource_config"](

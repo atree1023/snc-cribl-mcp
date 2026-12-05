@@ -248,8 +248,8 @@ class TestTokenManager:
             password="pass",
         )
         manager = TokenManager(config)
-        manager._cached_token = "cached-token"  # type: ignore[reportPrivateUsage]
-        manager._token_expires_at = datetime.now(UTC) + timedelta(hours=1)  # type: ignore[reportPrivateUsage]
+        manager._cached_token = "cached-token"
+        manager._token_expires_at = datetime.now(UTC) + timedelta(hours=1)
         security = await manager.get_security()
         assert security.bearer_auth == "cached-token"
 
@@ -271,7 +271,7 @@ class TestTokenManager:
         ):
             security = await manager.get_security()
             assert security.bearer_auth == "new-token-456"
-            assert manager._cached_token == "new-token-456"  # type: ignore[reportPrivateUsage]
+            assert manager._cached_token == "new-token-456"
 
         mock_request.assert_awaited_once()
 
@@ -306,9 +306,9 @@ class TestTokenManager:
             password="testpass",
         )
         manager = TokenManager(config)
-        manager._config.username = None  # type: ignore[reportPrivateUsage]
-        manager._config.password = None  # type: ignore[reportPrivateUsage]
-        manager._cached_token = None  # type: ignore[reportPrivateUsage]
+        manager._config.username = None
+        manager._config.password = None
+        manager._cached_token = None
 
         with pytest.raises(RuntimeError, match="Username/password or client_id/client_secret"):
             await manager.get_security()

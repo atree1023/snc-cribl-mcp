@@ -19,6 +19,7 @@ from cribl_control_plane.errors import CriblControlPlaneError
 from cribl_control_plane.models.productscore import ProductsCore
 
 from ..client.cribl_client import ResolvedControlPlane, connect_to_server
+from . import manifest_git
 from .common import (
     HTTP_NOT_FOUND,
     collect_paginated_sdk_response_items,
@@ -333,11 +334,14 @@ def _status_changed_paths(status: dict[str, Any]) -> list[str]:  # ruff: ignore[
     return sorted(paths)
 
 
-def _status_summary(status: dict[str, Any]) -> dict[str, Any]:
+def _status_summary(status: dict[str, Any], *, ignore_groups_yml: bool = False) -> dict[str, Any]:
     """Build a compact, stable summary from a Git status item."""
     changed_paths = _status_changed_paths(status)
     conflicts = status.get("conflicted")
     conflicted = sorted(str(item) for item in cast("list[object]", conflicts)) if isinstance(conflicts, list) else []
+    ignored = [_LEADER_METADATA_PATH] if ignore_groups_yml and _LEADER_METADATA_PATH in changed_paths else []
+    # A conflict still needs resolution even when ordinary metadata edits are ignored.
+    changed_paths = [path for path in changed_paths if path not in ignored or path in conflicted]
     return {
         "branch": _optional_text(status.get("current")),
         "ahead": _optional_int(status.get("ahead")) or 0,
@@ -351,6 +355,7 @@ def _status_summary(status: dict[str, Any]) -> dict[str, Any]:
         "conflict_count": len(conflicted),
         "conflicts_truncated": len(conflicted) > _MAX_STATUS_PATHS,
         "conflicts_sha256": _canonical_digest(conflicted),
+        "ignored_paths": ignored,
     }
 
 
@@ -433,7 +438,7 @@ async def _group_status(resolved: ResolvedControlPlane, target: GroupTarget) -> 
         timeout_ms=resolved.config.timeout_ms,
     )
     status = _first_counted_item(response) or {}
-    summary = _status_summary(status)
+    summary = _status_summary(status, ignore_groups_yml=True)
     committed_version = target.committed_version
     if committed_version is None:
         history = await resolved.client.versions.commits.list_async(
@@ -540,7 +545,7 @@ async def _global_status(resolved: ResolvedControlPlane) -> dict[str, Any]:
     """Return the Leader repository Git status summary."""
     response = await resolved.client.versions.statuses.get_async(timeout_ms=resolved.config.timeout_ms)
     raw_status = _first_counted_item(response) or {}
-    summary = _status_summary(raw_status)
+    summary = _status_summary(raw_status, ignore_groups_yml=True)
     summary["deployment_metadata_changed"] = _LEADER_METADATA_PATH in _status_changed_paths(raw_status)
     return summary
 
@@ -583,7 +588,7 @@ def _leader_metadata_paths(status: dict[str, Any]) -> list[str]:
 
 def _target_sort_key(target: GroupTarget) -> tuple[str, str]:
     """Return a deterministic target ordering key."""
-    return target.product.value, target.group_id
+    return str(target.product.value), target.group_id
 
 
 def _deployment_order(targets: list[GroupTarget]) -> list[GroupTarget]:
@@ -936,8 +941,6 @@ async def _guard_predeploy_leader_state(resolved: ResolvedControlPlane) -> dict[
     """Recheck Leader state immediately before deployment begins."""
     status = await _global_status(resolved)
     reasons: list[str] = []
-    if _leader_metadata_paths(status):
-        reasons.append("Leader groups.yml changed after planning.")
     if status["conflicted"]:
         reasons.append("The Leader Git working tree contains conflicts.")
     if reasons:
@@ -1099,8 +1102,6 @@ async def _build_group_plan(
     if git_status["conflicted"]:
         blocked_reasons.append("The group/fleet Git working tree contains conflicts.")
     leader_status = await _global_status(resolved)
-    if deploy and action != "noop" and _leader_metadata_paths(leader_status):
-        blocked_reasons.append("Leader groups.yml already has uncommitted changes; resolve them before automated deployment.")
     if action != "noop" and leader_status["conflicted"]:
         blocked_reasons.append("The Leader Git working tree contains conflicts.")
     git_info = await _git_info(resolved) if push and action != "noop" else None
@@ -1125,7 +1126,7 @@ async def _build_group_plan(
         "git": _compact_git_status(git_status, include_change_metadata=False),
         "changes": _plan_change_summary(git_status, pending_diff, files=files),
         "leader_git": _compact_git_status(leader_status),
-        "leader_blocked_paths": _leader_metadata_paths(leader_status),
+        "leader_blocked_paths": [],
         "git_integration": git_info,
         "edge_ancestors": edge_ancestors,
         "blocked_reasons": blocked_reasons,
@@ -1455,8 +1456,6 @@ async def deploy_group_config(
         action = "noop" if target.config_version == normalized_version else "deploy"
         git_info = await _git_info(resolved) if push and action == "deploy" else None
         blocked_reasons: list[str] = []
-        if action == "deploy" and _leader_metadata_paths(leader_status):
-            blocked_reasons.append("Leader groups.yml already has uncommitted changes; resolve them before deployment.")
         if action == "deploy" and leader_status["conflicted"]:
             blocked_reasons.append("The Leader Git working tree contains conflicts.")
         if push and action == "deploy" and git_info is not None and not git_info["versioning"]:
@@ -1640,6 +1639,7 @@ async def _build_all_plan(  # ruff: ignore[complex-structure]
     stop_on_error: bool,
     groups: list[str] | None = None,
     _leader_files: list[str] | None = None,
+    _leader_first: bool = False,
 ) -> tuple[dict[str, Any], list[GroupTarget]]:
     """Build a deterministic plan for every selected deployment target."""
     # Validate and order the complete hierarchy before restricting mutation scope.
@@ -1650,7 +1650,7 @@ async def _build_all_plan(  # ruff: ignore[complex-structure]
     if set(selected_leader_files) - {"local/cribl/groups.yml", "local/cribl/fleet-mappings.yml"}:
         msg = "Manifest provisioning may commit only groups.yml and fleet-mappings.yml."
         raise ValueError(msg)
-    targets = [] if groups == [] and selected_leader_files else _manifest_target_closure(all_targets, groups)
+    targets = [] if groups == [] else _manifest_target_closure(all_targets, groups)
     leader_status = await _global_status(resolved)
     git_info = await _git_info(resolved) if push else None
     edge_ancestors, blocked_reasons = await _manifest_ancestor_preflight(resolved, targets=targets, inventory=all_targets)
@@ -1690,7 +1690,7 @@ async def _build_all_plan(  # ruff: ignore[complex-structure]
 
     leader_plan = (
         await _build_leader_commit_plan(resolved, message=message, files=selected_leader_files, push=False)
-        if selected_leader_files
+        if selected_leader_files and not _leader_first
         else None
     )
     if leader_plan is not None:
@@ -1699,8 +1699,6 @@ async def _build_all_plan(  # ruff: ignore[complex-structure]
         leader_plan and leader_plan["action"] == "commit"
     )
     push_action = "push" if push and (has_actions or bool(leader_status["ahead"])) else "noop"
-    if has_actions and _leader_metadata_paths(leader_status) and _LEADER_METADATA_PATH not in selected_leader_files:
-        blocked_reasons.append("Leader groups.yml already has uncommitted changes; resolve them before deployment.")
     if has_actions and leader_status["conflicted"]:
         blocked_reasons.append("The Leader Git working tree contains conflicts.")
     if push_action == "push" and git_info is not None and not git_info["versioning"]:
@@ -1728,6 +1726,8 @@ async def _build_all_plan(  # ruff: ignore[complex-structure]
     }
     if leader_plan is not None:
         plan_body["provisioning_leader_commit"] = leader_plan
+    if _leader_first:
+        await manifest_git.add_leader_first_plan(resolved, plan_body)
     return {**plan_body, "plan_sha256": _canonical_digest(plan_body)}, targets
 
 
@@ -1743,6 +1743,7 @@ async def commit_and_deploy_all(  # ruff: ignore[complex-structure, too-many-bra
     expected_plan_sha256: str | None = None,
     groups: list[str] | None = None,
     _leader_files: list[str] | None = None,
+    _leader_first: bool = False,
     progress_callback: FleetProgressCallback | None = None,
     event_callback: FleetProgressCallback | None = None,
 ) -> dict[str, Any]:
@@ -1763,12 +1764,21 @@ async def commit_and_deploy_all(  # ruff: ignore[complex-structure, too-many-bra
             stop_on_error=stop_on_error,
             groups=groups,
             _leader_files=_leader_files,
+            _leader_first=_leader_first,
         )
         if dry_run:
             return {"status": "planned", "dry_run": True, "plan": plan}
 
         await _event("planned", targets=[_target_ref(target) for target in targets])
         _validate_execution_plan(plan, expected_plan_sha256)
+        if _leader_first:
+            return await manifest_git.execute_leader_first(
+                resolved,
+                plan=plan,
+                targets=targets,
+                progress_callback=progress_callback,
+                event_callback=event_callback,
+            )
         provisioning_commit: dict[str, Any] | None = None
         if "provisioning_leader_commit" in plan:
             leader_plan = cast("dict[str, Any]", plan["provisioning_leader_commit"])

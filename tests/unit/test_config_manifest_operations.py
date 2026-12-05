@@ -86,7 +86,7 @@ def test_manifest_content_orders_edge_parents_and_resource_dependencies_first() 
             ]
         }
     )
-    ordered = operations._ordered_content(  # pyright: ignore[reportPrivateUsage]
+    ordered = operations._ordered_content(
         manifest,
         group_order={"parent": 0, "fleet": 1, "child": 2},
     )
@@ -160,7 +160,7 @@ async def test_replication_plan_and_execution_emit_durable_receipt(monkeypatch: 
         "wave.yaml",
         expected_plan_sha256=str(plan["plan_sha256"]),
         state_store=state,
-        job_context=context,  # type: ignore[arg-type]
+        job_context=context,  # ty: ignore[invalid-argument-type]
     )
 
     assert result["status"] == "completed"
@@ -225,7 +225,7 @@ async def test_replication_drift_can_skip_or_abort(monkeypatch: pytest.MonkeyPat
         "wave.yaml",
         expected_plan_sha256=str(plan["plan_sha256"]),
         state_store=state,
-        job_context=context,  # type: ignore[arg-type]
+        job_context=context,  # ty: ignore[invalid-argument-type]
         on_drift="skip",
     )
     assert skipped["status"] == "partial_skip"
@@ -238,7 +238,7 @@ async def test_replication_drift_can_skip_or_abort(monkeypatch: pytest.MonkeyPat
             "wave.yaml",
             expected_plan_sha256=str(plan["plan_sha256"]),
             state_store=state,
-            job_context=_JobContext(),  # type: ignore[arg-type]
+            job_context=_JobContext(),  # ty: ignore[invalid-argument-type]
             on_drift="abort",
         )
 
@@ -430,7 +430,7 @@ async def test_commit_deploy_plan_and_execution_are_receipt_gated(monkeypatch: p
         message="wave test",
         push=False,
         state_store=state,
-        job_context=context,  # type: ignore[arg-type]
+        job_context=context,  # ty: ignore[invalid-argument-type]
     )
 
     assert result["status"] == "completed"
@@ -447,7 +447,7 @@ async def test_commit_deploy_plan_and_execution_are_receipt_gated(monkeypatch: p
             message="changed",
             push=False,
             state_store=state,
-            job_context=_JobContext(),  # type: ignore[arg-type]
+            job_context=_JobContext(),  # ty: ignore[invalid-argument-type]
         )
 
 
@@ -516,7 +516,7 @@ async def test_commit_deploy_honors_skip_for_leader_level_blockers(monkeypatch: 
         message="blocked rollout",
         push=False,
         state_store=state,
-        job_context=context,  # type: ignore[arg-type]
+        job_context=context,  # ty: ignore[invalid-argument-type]
         on_drift="skip",
     )
 
@@ -569,3 +569,71 @@ async def test_check_manifest_receipt_validity_reports_stale_targets(monkeypatch
     assert result["status"] == "stale"
     assert result["summary"] == {"target_count": 1, "valid": 0, "stale": 1, "error": 0}
     assert result["targets"][0]["status"] == "stale"
+
+
+@pytest.mark.asyncio
+async def test_manifest_git_status_batches_thirty_leaders_with_partial_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    """One bounded fan-out returns each Leader, selected fleet and descendant despite failures."""
+    from snc_cribl_mcp.operations.version_control import GroupTarget  # ruff: ignore[import-outside-top-level]
+
+    servers = [f"leader-{i:02d}" for i in range(30)]
+    loaded = _loaded_manifest(targets=servers)
+    monkeypatch.setattr(operations, "load_config_manifest", lambda _: loaded)
+    active = peak = 0
+
+    @asynccontextmanager
+    async def _connect(server: str) -> AsyncGenerator[Any]:
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        try:
+            await asyncio.sleep(0.001)
+            if server == "leader-04":
+                msg = "Leader unavailable"
+                raise RuntimeError(msg)
+            yield SimpleNamespace(server_name=server)
+        finally:
+            active -= 1
+
+    inventory = [
+        GroupTarget.from_payload(operations._product(loaded.manifest), {"id": "fleet"}),
+        GroupTarget.from_payload(operations._product(loaded.manifest), {"id": "child", "inherits": "fleet"}),
+        GroupTarget.from_payload(operations._product(loaded.manifest), {"id": "unrelated"}),
+    ]
+    monkeypatch.setattr(operations, "connect_to_server", _connect)
+    monkeypatch.setattr(operations, "_list_targets", AsyncMock(return_value=inventory))
+    monkeypatch.setattr(operations, "_global_status", AsyncMock(return_value={"clean": True, "ignored_paths": []}))
+    monkeypatch.setattr(operations, "_group_status", AsyncMock(return_value={"local_changes": 0, "clean": True}))
+    result = await operations.collect_manifest_git_status("wave.yaml", concurrency=3)
+    assert result["summary"] == {"leader_count": 30, "leaders_ok": 29, "leaders_failed": 1}
+    assert 1 < peak <= 3
+    assert [row["server"] for row in result["targets"]] == servers
+    assert result["targets"][4]["status"] == "error"
+    assert [row["target"]["id"] for row in result["targets"][0]["targets"]] == ["fleet", "child"]
+    with pytest.raises(ValueError, match="not present"):
+        await operations.collect_manifest_git_status("wave.yaml", target="source")
+
+
+@pytest.mark.asyncio
+async def test_manifest_git_status_empty_scope_reports_only_leader(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Mappings-only manifests never expand to unrelated groups, and target filters narrow reads."""
+    loaded = _loaded_manifest()
+    loaded = loaded.model_copy(
+        update={"manifest": loaded.manifest.model_copy(update={"content": [], "fleet_mappings": ["rule"]})}
+    )
+    monkeypatch.setattr(operations, "load_config_manifest", lambda _: loaded)
+
+    @asynccontextmanager
+    async def _connect(server: str) -> AsyncGenerator[Any]:
+        yield SimpleNamespace(server_name=server)
+
+    monkeypatch.setattr(operations, "connect_to_server", _connect)
+    monkeypatch.setattr(operations, "_global_status", AsyncMock(return_value={"clean": True}))
+    monkeypatch.setattr(operations, "_list_targets", AsyncMock(return_value=[]))
+    groups = AsyncMock()
+    monkeypatch.setattr(operations, "_group_status", groups)
+    result = await operations.collect_manifest_git_status("wave.yaml", target="leader-b")
+    assert result["summary"]["leader_count"] == 1
+    assert result["targets"][0]["server"] == "leader-b"
+    assert result["targets"][0]["targets"] == []
+    groups.assert_not_awaited()

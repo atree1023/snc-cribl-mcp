@@ -4,8 +4,6 @@ Lists all configured Stream and Edge event breakers across all groups in the
 configured Cribl deployment.
 """
 
-# pyright: reportUnusedFunction=false
-
 from types import SimpleNamespace
 from typing import Any
 

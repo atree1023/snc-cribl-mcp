@@ -8,7 +8,7 @@ MCP server exposing Cribl deployment metadata through tools. Uses FastMCP 4 and 
 
 **Key components:**
 
-- Forty-three tools: get_leader_overview, get_edge_info, create_edge_fleet, replicate_fleet_mapping_ruleset, list_groups, list_sources, list_destinations, list_pipelines, list_routes, list_breakers, list_lookups, list_variables, list_packs, get_pack, install_pack, upload_pack, update_pack, delete_pack, get_config_objects, validate_config_objects, copy_resource_config, validate_resource_sync, sync_user, replicate_group_config, validate_group_config, replicate_system_settings, validate_system_settings, write_manifest, delete_manifest, replicate_config_manifest, validate_config_manifest, check_manifest_receipt_validity, commit_and_deploy_manifest, get_group_git_status, get_group_git_diff, get_leader_git_diff, get_config_deployment_job, commit_group_config, commit_leader_config, deploy_group_config, commit_and_deploy_group, commit_and_deploy_all, push_config_git
+- Forty-four tools: get_leader_overview, get_edge_info, create_edge_fleet, replicate_fleet_mapping_ruleset, list_groups, list_sources, list_destinations, list_pipelines, list_routes, list_breakers, list_lookups, list_variables, list_packs, get_pack, install_pack, upload_pack, update_pack, delete_pack, get_config_objects, validate_config_objects, copy_resource_config, validate_resource_sync, sync_user, replicate_group_config, validate_group_config, replicate_system_settings, validate_system_settings, write_manifest, delete_manifest, replicate_config_manifest, validate_config_manifest, check_manifest_receipt_validity, commit_and_deploy_manifest, get_manifest_git_status, get_group_git_status, get_group_git_diff, get_leader_git_diff, get_config_deployment_job, commit_group_config, commit_leader_config, deploy_group_config, commit_and_deploy_group, commit_and_deploy_all, push_config_git
 - Nine resources mirroring read-oriented tools (cribl://groups, cribl://sources, cribl://destinations, cribl://pipelines, cribl://routes, cribl://breakers, cribl://lookups, cribl://variables, cribl://packs)
 - Four prompts for common Cribl workflows
 - Token-based authentication with automatic refresh
@@ -18,7 +18,7 @@ MCP server exposing Cribl deployment metadata through tools. Uses FastMCP 4 and 
 **Always do these first:**
 
 1. Run `uv run ruff check` to see current lint status
-2. Run `uv run pyright` to see current type errors
+2. Run `uv run ty check` to see current type errors
 3. Run `uv run pytest` to establish baseline test status
 4. Read the specific module you're modifying and its tests
 
@@ -43,7 +43,7 @@ uv run pytest --cov=src/snc_cribl_mcp     # with coverage report
 # Quality (run all three before committing)
 uv run ruff format                         # format first
 uv run ruff check --fix                    # then fix lint issues
-uv run pyright                             # then type check
+uv run ty check                             # then type check
 ```
 
 ## Architecture Decisions
@@ -70,11 +70,12 @@ uv run pyright                             # then type check
 - Always pass `server_url=f"{base}/m/{group_id}"` to SDK client factory
 - Pack tools support both leader-level and distributed use. When `group` is provided, resolve it against the requested `product` (`stream` or `edge`) and pass `server_url=f"{base}/m/{resolved_group_id}"` to the SDK Pack methods.
 - `get_pack` is the single Pack inspection surface: without `kind`, it returns a bounded summary of Pack metadata, sources, destinations, pipelines, routes, settings, and knowledge; with a concrete `kind`, `object_id`, and `detail`, it drills into a Pack section or object. Use `cursor` and `limit` only with concrete section/category kinds.
-- Prefer SDK Pack subresources for `sources`, `destinations`, `pipelines`, and `routes`; use read-only direct HTTP against `/p/{pack}/...` for Pack knowledge/settings categories that are missing from the installed SDK.
-- SDK 0.11 list responses can wrap counted payloads under `result`; exhaust `next()` through the shared pagination helper for top-level Packs, Pack subresources, nodes, groups, and version-control target discovery.
+- Prefer SDK Pack subresources for `sources`, `destinations`, and `routes`; use read-only direct HTTP against `/p/{pack}/...` for Pack knowledge/settings categories that are missing from the installed SDK.
+- SDK 0.14 list responses can wrap counted payloads under `result`; exhaust `next()` through the shared pagination helper for top-level Packs, Pack subresources, nodes, groups, and version-control target discovery.
+- SDK 0.14 has incomplete pipeline function schemas that can discard nested config (for example, `local_search_datatype_schema_mapper`). Keep group and Pack pipeline reads and pipeline writes on the lossless `operations/pipeline_api.py` HTTP path, using the SDK-owned client and bearer security. Preserve every page, arbitrary fields, and explicit null values; do not restore generated pipeline serialization without round-trip contract tests.
 - SDK `versions.commits.push_async` returns `CountedString` with string items. Successful completion of the SDK call signals push success; preserve raised errors and discard the unused raw output without model-item serialization.
 - Manifest/all-target and standalone pushes return one post-push API status observation separately from mutation success. Cached ahead counts or failed observations do not trigger retries or imply push failure. `remote_sync_verified=false` reflects that this is not an independent remote check.
-- The `cribl-control-plane` SDK is a Preview feature, and generated minor releases can contain breaking model and response changes. `pyproject.toml` allows `>=0.11.0`; when `uv.lock` moves to a new SDK minor line, give it the same contract and live-tool validation pass before relying on it.
+- The `cribl-control-plane` SDK is a Preview feature, and generated minor releases can contain breaking model and response changes. `pyproject.toml` allows `>=0.14.0`; when `uv.lock` moves to a new SDK minor line, give it the same contract and live-tool validation pass before relying on it.
 
 **Consolidated config object tooling:**
 
@@ -91,9 +92,9 @@ uv run pyright                             # then type check
 - `copy_resource_config`, `validate_resource_sync`, and `validate_config_objects` support item ID subset selection with `item_pattern` wildcard boolean expressions such as `oodp-* but not oodp-source-*`, `item_regex`, explicit exclude filters, and `case_sensitive`. Copy calls default to `dry_run=true`; execute only by returning the exact `plan_sha256` as `expected_plan_sha256` with `dry_run=false`. Semantically identical targets are skipped, and real copy updates report bounded added/changed/removed config paths so SDK key-order normalization does not obscure review.
 - `replicate_group_config` and `validate_group_config` are the high-level group/fleet workflows. They cover group/fleet settings plus variables, breakers, lookups, destinations, pipelines, sources, and routes.
 - `replicate_system_settings` and `validate_system_settings` operate on global Cribl system settings from the Global Settings page. They intentionally use direct `/system/settings/conf` HTTP because the installed SDK can reject valid live payloads where disabled SSL settings omit certificate fields.
-- `create_edge_fleet` creates Edge fleets/subfleets using typed creation fields; `inherits` is an exact parent ID. `replicate_fleet_mapping_ruleset` uses Leader `/fleet-mappings` (GET, POST create, PATCH update), preserves rule order and target activation, and creates inactive copies. Both default to dry-run, require the reviewed hash, and execute in durable jobs. Schema-1 manifests support `fleets` declarations and `fleet_mappings` IDs; apply fleets before content and mappings last. Guard complete Leader-file diffs in receipts; commit only receipt-selected `local/cribl/groups.yml` and `local/cribl/fleet-mappings.yml` before fleet commits. Mappings-only manifests must never deploy unrelated fleets.
+- `create_edge_fleet` creates Edge fleets/subfleets using typed creation fields; `inherits` is an exact parent ID. `replicate_fleet_mapping_ruleset` uses Leader `/fleet-mappings` (GET, POST create, PATCH update), preserves rule order and target activation, and creates inactive copies. Both default to dry-run, require the reviewed hash, and execute in durable jobs. Schema-1 manifests support `fleets` declarations and `fleet_mappings` IDs; apply fleets before content and mappings last. Guard complete Leader-file diffs in receipts. Manifest commit/deploy additionally reviews all pending Leader changes, commits/pushes globally, deploys the selected immutable versions, then commits/pushes deployment metadata. Mappings-only manifests must never deploy unrelated fleets.
 - Fleet declarations support `isSearch` and `streamtags`; preserve false/empty values and reject deployment state such as `configVersion` and `lookupDeployments`. For same-intent manifest retries, pin the prior receipt in the reviewed plan and revalidate full diffs, missing fleets, and target-local versions. Only receipt-created parents may bypass undeployed-state blockers. External ancestors and unsafe Git state remain blockers even when receipt diffs match.
-- Schema-1 YAML manifests live beneath the configured `manifest_root`, contain only configured leader names and explicit group/kind/item IDs, and reject aliases, duplicate keys, unknown fields, path escapes, and arbitrary inline resource payloads (typed fleet declarations are supported). `write_manifest` closes the sandboxed-agent authoring loop with validate-before-write and explicit overwrite protection; `delete_manifest` provides digest-guarded cleanup. Replication plans include bounded item identities per action and dependency-aware order. `replicate_config_manifest` snapshots the source once, uses manifest concurrency unless explicitly overridden, reports item-level work and revalidation counters, distinguishes skips from failures, and emits a durable apply receipt. `check_manifest_receipt_validity` detects stale receipts without mutation. `validate_config_manifest` ignores identity-only drift, splits create/update/noop counts, and pages difference or all-item detail. `commit_and_deploy_manifest` requires the receipt, commits only manifest groups plus affected Edge descendants, applies drift skip policy to Leader blockers, and reports fleet-level progress.
+- Schema-1 YAML manifests live beneath the configured `manifest_root`, contain only configured leader names and explicit group/kind/item IDs, and reject aliases, duplicate keys, unknown fields, path escapes, and arbitrary inline resource payloads (typed fleet declarations are supported). `write_manifest` closes the sandboxed-agent authoring loop with validate-before-write and explicit overwrite protection; `delete_manifest` provides digest-guarded cleanup. Replication plans include bounded item identities per action and dependency-aware order. `replicate_config_manifest` snapshots the source once, uses manifest concurrency unless explicitly overridden, reports item-level work and revalidation counters, distinguishes skips from failures, and emits a durable apply receipt. `check_manifest_receipt_validity` detects stale receipts without mutation. `validate_config_manifest` ignores identity-only drift, splits create/update/noop counts, and pages difference or all-item detail. `commit_and_deploy_manifest` requires the receipt, commits all pending Leader changes, but deploys only manifest groups plus affected Edge descendants, applies drift skip policy to Leader blockers, and reports fleet-level progress.
 - Git diff reads enforce a local total line budget plus a 256 KB/100-file response cap; `line_offset` follows `diff_page.next_line_offset`. Full hashes and summaries are computed before clipping. `get_leader_git_diff` accepts an explicit Leader `filename`.
 - `commit_leader_config` requires explicit individual Leader `files`, defaults to dry-run and no push, and guards complete selected-file diffs plus Git state. Never pass an empty or omitted file list to a Leader commit.
 - Standalone `commit_and_deploy_all` jobs report durable fleet progress and Leader/fleet detail. Terminal `completed` includes success, noop, failed and skipped fleets; check outcome counters and `leaders_failed`. Preserve the manifest callback contract of one terminal report per fleet.
@@ -134,7 +135,7 @@ Follow this checklist:
 5. **Verify before committing:**
 
    ```bash
-   uv run ruff format && uv run ruff check --fix && uv run pyright && uv run pytest
+   uv run ruff format && uv run ruff check --fix && uv run ty check && uv run pytest
    ```
 
 ## Error Handling Patterns
@@ -203,3 +204,10 @@ When you need to find something:
 - **API logic**: `src/snc_cribl_mcp/operations/*.py`
 - **Pydantic models**: `src/snc_cribl_mcp/models/`
 - **Tests**: `tests/unit/test_*.py`
+
+## Manifest operational controls
+
+- `get_config_deployment_job` long-polls active jobs using `[defaults].job_poll_interval_seconds` (60 by default), overridden by `SNC_CRIBL_JOB_POLL_INTERVAL_SECONDS` or per-call `wait_seconds` (0-300). Completion returns early; 0 is immediate. Set the client tool timeout above the wait and avoid ten-second polling loops.
+- `get_manifest_git_status` reads all target Leaders and selected groups/fleets (including affected descendants) with bounded concurrency and partial errors. It excludes the source and never expands a mappings-only manifest to unrelated fleets.
+- Ordinary `local/cribl/groups.yml` changes are ignored for clean/dirty status and uncommitted-change blockers. Conflicts remain visible. Complete receipt and mutation-diff guards are preserved.
+- `commit_and_deploy_manifest` defaults to `push=true`: review all pending Leader files, commit and push globally, deploy only selected groups/fleets and affected descendants, then commit/push Leader deployment metadata. `push=false` disables both pushes. Initial push failure prevents deployment; partial deployment success still finalizes its metadata. Return both initial and final outcomes, never claim node convergence or independently verified remote sync.

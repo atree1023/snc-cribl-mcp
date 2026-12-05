@@ -15,12 +15,12 @@ from snc_cribl_mcp.operations.validation_errors import (
     ErrorMessageContext,
     SDKValidationError,
     ValidationErrorDetails,
-    _build_user_friendly_message,  # pyright: ignore[reportPrivateUsage]
-    _extract_field_value,  # pyright: ignore[reportPrivateUsage]
-    _extract_object_info,  # pyright: ignore[reportPrivateUsage]
-    _format_json_value,  # pyright: ignore[reportPrivateUsage]
-    _parse_error_location,  # pyright: ignore[reportPrivateUsage]
-    _redact_sensitive_values,  # pyright: ignore[reportPrivateUsage]
+    _build_user_friendly_message,
+    _extract_field_value,
+    _extract_object_info,
+    _format_json_value,
+    _parse_error_location,
+    _redact_sensitive_values,
     format_validation_error_response,
     parse_validation_error,
 )
@@ -505,7 +505,7 @@ class TestParseValidationError:
             value: int
 
         with pytest.raises(ValidationError) as exc_info:
-            TestModel(name="test")  # type: ignore[call-arg]
+            TestModel.model_validate({"name": "test"})
 
         details = parse_validation_error(exc_info.value)
 
@@ -522,7 +522,7 @@ class TestParseValidationError:
             count: int
 
         with pytest.raises(ValidationError) as exc_info:
-            TestModel()  # type: ignore[call-arg]
+            TestModel.model_validate({})
 
         details = parse_validation_error(exc_info.value)
 
@@ -540,7 +540,7 @@ class TestParseValidationError:
             inner: Inner
 
         with pytest.raises(ValidationError) as exc_info:
-            Outer(inner={"port": "not-an-int"})  # type: ignore[arg-type]
+            Outer(inner={"port": "not-an-int"})
 
         details = parse_validation_error(exc_info.value)
 
@@ -615,7 +615,7 @@ class TestParseValidationError:
 
         assert len(details) == 1
         # When no type field exists, field_path should be empty
-        assert details[0].field_path == ""
+        assert not details[0].field_path
         assert details[0].object_type is None
 
 

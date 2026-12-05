@@ -1,7 +1,5 @@
 """MCP tool: get_leader_overview."""
 
-# pyright: reportUnusedFunction=false
-
 from types import SimpleNamespace
 from typing import Any
 

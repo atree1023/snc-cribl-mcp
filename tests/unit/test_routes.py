@@ -3,8 +3,7 @@
 Covers success paths, 404 handling per-group, and error propagation.
 """
 
-# pyright: reportPrivateUsage=false
-
+from typing import cast
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
@@ -23,7 +22,7 @@ def mock_ctx() -> Context:
     ctx = MagicMock(spec=Context)
     ctx.info = AsyncMock()
     ctx.warning = AsyncMock()
-    return ctx
+    return cast("Context", ctx)
 
 
 class TestSerializeModel:
@@ -79,9 +78,10 @@ async def test_collect_product_routes_success(mock_ctx: Context) -> None:
 
     async def list_async_side_effect(*_args: object, **kwargs: object) -> MagicMock:
         assert "server_url" in kwargs
-        assert kwargs["server_url"].endswith("/m/g1") or kwargs["server_url"].endswith("/m/g2")  # type: ignore[index]
+        assert isinstance(kwargs["server_url"], str)
+        assert kwargs["server_url"].endswith("/m/g1") or kwargs["server_url"].endswith("/m/g2")
         assert "timeout_ms" in kwargs
-        if kwargs["server_url"].endswith("/m/g1"):  # type: ignore[index]
+        if kwargs["server_url"].endswith("/m/g1"):
             return resp_g1
         return resp_g2
 

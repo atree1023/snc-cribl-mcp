@@ -65,7 +65,7 @@ from fastmcp import Context, FastMCP
 from . import prompts, resources
 from .client.cribl_client import create_control_plane
 from .client.token_manager import TokenManager, get_token_manager
-from .config import CriblConfig, state_database_path
+from .config import CriblConfig, job_poll_interval_seconds, state_database_path
 from .operations.breakers import collect_product_breakers
 from .operations.destinations import collect_product_destinations
 from .operations.edge_teleport import collect_edge_info
@@ -143,7 +143,7 @@ app = FastMCP(
     ),
 )
 _STATE_DATABASE_PATH = state_database_path()
-version_control_jobs = VersionControlJobManager(database_path=_STATE_DATABASE_PATH)
+version_control_jobs = VersionControlJobManager(database_path=_STATE_DATABASE_PATH, poll_interval=job_poll_interval_seconds)
 manifest_state = ManifestStateStore(_STATE_DATABASE_PATH)
 atexit.register(version_control_jobs.close)
 atexit.register(manifest_state.close)

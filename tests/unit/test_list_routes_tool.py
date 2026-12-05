@@ -62,7 +62,7 @@ def mock_ctx() -> Context:
     ctx = MagicMock(spec=Context)
     ctx.info = AsyncMock()
     ctx.warning = AsyncMock()
-    return ctx
+    return cast("Context", ctx)
 
 
 @pytest.mark.asyncio
@@ -108,7 +108,7 @@ async def test_list_routes_tool_success(deps_base: SimpleNamespace, mock_ctx: Co
     )
 
     app = _FakeApp()
-    register_list_routes(app, deps=deps)  # type: ignore[arg-type]
+    register_list_routes(app, deps=deps)  # ty: ignore[invalid-argument-type]
     assert "list_routes" in app.tools
 
     raw = await app.tools["list_routes"](mock_ctx)
@@ -162,7 +162,7 @@ async def test_list_routes_tool_handles_unavailable_product(
     )
 
     app = _FakeApp()
-    register_list_routes(app, deps=deps)  # type: ignore[arg-type]
+    register_list_routes(app, deps=deps)  # ty: ignore[invalid-argument-type]
 
     raw = await app.tools["list_routes"](mock_ctx)
     data = raw

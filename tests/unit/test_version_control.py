@@ -1,7 +1,5 @@
 """Unit tests for Cribl version-control and deployment operations."""
 
-# pyright: reportPrivateUsage=false
-
 from __future__ import annotations
 
 import json
@@ -93,6 +91,9 @@ class _Harness:
         self.states = {(product, str(payload["id"])): payload for product, payload in groups}
         self.client = MagicMock()
         self.global_dirty = False
+        self.global_scope = False
+        self.global_extra_paths: list[str] = []
+        self.mutation_order: list[str] = []
         self.global_ahead = 0
         self.global_behind = 0
         self.global_conflicts: list[str] = []
@@ -146,6 +147,13 @@ class _Harness:
         group_id = self._scope_group(server_url)
         if group_id is None:
             changed = [vc._LEADER_METADATA_PATH] if self.global_dirty else []
+            if self.global_scope:
+                changed += self.global_extra_paths
+                changed += [
+                    f"groups/{group_id}/local/cribl/{group_id}.yml"
+                    for (_, group_id), payload in self.states.items()
+                    if payload["git"]["localChanges"]
+                ]
             return _Counted(
                 {
                     "ahead": self.global_ahead,
@@ -214,6 +222,16 @@ class _Harness:
     ) -> _Counted:
         group_id = self._scope_group(server_url)
         if group_id is None:
+            if self.global_scope and filename is None:
+                status = await self._status()
+                return _Counted(
+                    {
+                        "diffJson": [
+                            {**self._diff_file("global"), "newName": path, "oldName": path}
+                            for path in status.items[0].payload["modified"]
+                        ]
+                    }
+                )
             if filename != "local/cribl/groups.yml":
                 msg = "Expected a group-scoped diff call or the guarded Leader metadata file."
                 raise AssertionError(msg)
@@ -263,6 +281,12 @@ class _Harness:
     ) -> _Counted:
         group_id = self._scope_group(server_url)
         if group_id is None:
+            self.mutation_order.append("leader_commit")
+            if self.global_scope and files != [vc._LEADER_METADATA_PATH]:
+                self.global_extra_paths.clear()
+                for payload in self.states.values():
+                    payload["git"]["localChanges"] = 0
+                    payload["git"]["commit"] = "leader-sync"
             self.global_dirty = False
             self.global_ahead += 1
             return _Counted(
@@ -312,6 +336,7 @@ class _Harness:
         version: str,
         **_: object,
     ) -> _Counted:
+        self.mutation_order.append(f"deploy:{id}")
         if id == self.deploy_error_for:
             msg = f"deploy failed for {id}"
             raise RuntimeError(msg)
@@ -325,6 +350,7 @@ class _Harness:
         return _Counted({"remote": self.remote, "versioning": self.versioning})
 
     async def _push(self, **_: object) -> CountedString:
+        self.mutation_order.append("push")
         if self.push_error is not None:
             raise self.push_error
         self.push_count += 1
@@ -750,8 +776,8 @@ async def test_commit_and_deploy_group_runs_complete_workflow(monkeypatch: pytes
 
 
 @pytest.mark.asyncio
-async def test_commit_and_deploy_group_rechecks_leader_before_deploy(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Leader metadata drift after a group commit should stop before deployment."""
+async def test_commit_and_deploy_group_ignores_leader_metadata_before_deploy(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ordinary Leader deployment metadata must not block group deployment."""
     state = _group_payload("default", product=ProductsCore.STREAM)
     harness = _Harness((ProductsCore.STREAM, state))
     harness.dirty_leader_on_group_commit = True
@@ -772,10 +798,9 @@ async def test_commit_and_deploy_group_rechecks_leader_before_deploy(monkeypatch
         expected_plan_sha256=planned["plan"]["plan_sha256"],
     )
 
-    assert result["status"] == "failed"
-    assert result["completed_steps"] == ["group_commit"]
-    assert "changed after planning" in result["error"]["message"]
-    assert harness.deploy_order == []
+    assert result["status"] == "deployed"
+    assert harness.deploy_order == ["default"]
+    assert not harness.global_dirty
 
 
 @pytest.mark.asyncio
@@ -1005,6 +1030,7 @@ async def test_manifest_child_only_receipt_uses_full_hierarchy(  # ruff: ignore[
     )
     unrelated = _group_payload("unrelated", product=ProductsCore.EDGE, inherits="linux")
     harness = _Harness(*((ProductsCore.EDGE, item) for item in (descendant, dbnodes, appnodes, unrelated, parent)))
+    harness.global_scope = True
     harness.inherit_versions_on_commit = {"appnodes": ["appchild"]}
     push_requested = push_outcome != "not_requested"
     if push_outcome == "failed":
@@ -1061,9 +1087,9 @@ async def test_manifest_child_only_receipt_uses_full_hierarchy(  # ruff: ignore[
     assert planned["blocked_target_count"] == 0
     target_plan = planned["targets"][0]
     assert [(item["group"], item["action"]) for item in target_plan["ordered_actions"]] == [
-        ("appnodes", "commit_and_deploy"),
+        ("appnodes", "deploy"),
         ("appchild", "deploy_inherited"),
-        ("dbnodes", "commit_and_deploy"),
+        ("dbnodes", "deploy"),
     ]
     assert target_plan["summary"]["target_count"] == 3
     assert harness.commit_order == harness.deploy_order == []
@@ -1086,8 +1112,10 @@ async def test_manifest_child_only_receipt_uses_full_hierarchy(  # ruff: ignore[
     if ancestor_drift == "none":
         assert result["status"] == ("partial_failure" if push_outcome == "failed" else "completed")
         assert result["failed_targets"] == (["test"] if push_outcome == "failed" else [])
-        assert harness.commit_order == ["appnodes", "dbnodes"]
-        assert harness.deploy_order == ["appnodes", "appchild", "dbnodes"]
+        assert harness.commit_order == []
+        assert harness.deploy_order == ([] if push_outcome == "failed" else ["appnodes", "appchild", "dbnodes"])
+        assert unrelated["git"]["localChanges"] == 0
+        assert unrelated["configVersion"] == "commit-0"
         assert context.update_progress.call_args.args[0]["completed"] == 3
         detail = context.set_target_detail.call_args.args[1]
         assert detail["push"]["requested"] is push_requested
@@ -1096,9 +1124,13 @@ async def test_manifest_child_only_receipt_uses_full_hierarchy(  # ruff: ignore[
             assert detail["push"]["verification"] == "api_reports_synced"
             assert detail["push"]["remote_sync_verified"] is False
         assert "raw remote push output" not in json.dumps(detail)
-        assert harness.client.versions.commits.push_async.await_count == int(push_requested)
+        assert harness.client.versions.commits.push_async.await_count == (
+            2 if push_outcome == "pushed" else int(push_requested)
+        )
         if push_outcome == "failed":
-            assert detail["errors"] == [{"phase": "push", "error": {"type": "RuntimeError", "message": "remote rejected"}}]
+            assert detail["errors"] == [
+                {"phase": "initial_push", "error": {"type": "RuntimeError", "message": "remote rejected"}}
+            ]
             assert harness.global_ahead > 0
         else:
             assert detail["errors"] == []
@@ -1800,3 +1832,124 @@ async def test_push_success_is_separate_from_cached_or_failed_readback(monkeypat
     assert result["push"]["remote_sync_verified"] is False
     assert harness.push_count == 1
     assert "private push output" not in json.dumps(result)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [None, "initial_commit", "initial_push", "deploy", "final_commit", "final_push"])
+async def test_manifest_global_sequence_and_partial_failures(  # ruff: ignore[too-many-statements]
+    monkeypatch: pytest.MonkeyPatch, failure: str | None
+) -> None:
+    """Global commits include unrelated files; deployments stay scoped and pushes bracket deployment."""
+    parent = _group_payload("parent", product=ProductsCore.EDGE)
+    child = _group_payload("child", product=ProductsCore.EDGE, inherits="parent", local_changes=0, deployed="commit-1")
+    unrelated = _group_payload("unrelated", product=ProductsCore.EDGE)
+    harness = _Harness(*((ProductsCore.EDGE, item) for item in (child, unrelated, parent)))
+    harness.global_scope = True
+    harness.global_dirty = True
+    harness.global_extra_paths = ["local/cribl/settings.yml"]
+    _install_harness(monkeypatch, harness)
+    commit_count = push_count = 0
+
+    async def _commit(**kwargs: object) -> _Counted:
+        nonlocal commit_count
+        commit_count += 1
+        if (failure == "initial_commit" and commit_count == 1) or (failure == "final_commit" and commit_count == 2):
+            msg = "commit rejected"
+            raise RuntimeError(msg)
+        return await harness._commit(message=str(kwargs["message"]), files=cast("list[str] | None", kwargs.get("files")))
+
+    async def _push(**_kwargs: object) -> CountedString:
+        nonlocal push_count
+        push_count += 1
+        if (failure == "initial_push" and push_count == 1) or (failure == "final_push" and push_count == 2):
+            msg = "push rejected"
+            raise RuntimeError(msg)
+        return await harness._push()
+
+    harness.client.versions.commits.create_async.side_effect = _commit
+    harness.client.versions.commits.push_async.side_effect = _push
+    if failure == "deploy":
+        harness.deploy_error_for = "child"
+    kwargs: dict[str, Any] = {
+        "message": "Global wave",
+        "product": "edge",
+        "groups": ["parent"],
+        "push": True,
+        "_leader_first": True,
+    }
+    plan = (await vc.commit_and_deploy_all("test", **kwargs))["plan"]
+    assert plan["blocked_reasons"] == []
+    assert plan["initial_leader_commit"]["scope"] == "all_pending_leader_changes"
+    assert "local/cribl/settings.yml" in plan["initial_leader_commit"]["files"]
+    assert "groups/unrelated/local/cribl/unrelated.yml" in plan["initial_leader_commit"]["files"]
+    progress = AsyncMock()
+    result = await vc.commit_and_deploy_all(
+        "test", **kwargs, dry_run=False, expected_plan_sha256=plan["plan_sha256"], progress_callback=progress
+    )
+    assert result["status"] == ("completed" if failure is None else "partial_failure")
+    assert progress.await_count == 2
+    assert len({call.args[0]["group"] for call in progress.await_args_list}) == 2
+    assert harness.commit_order == []
+    assert "unrelated" not in harness.deploy_order
+    assert all(call.kwargs.get("files") for call in harness.client.versions.commits.create_async.await_args_list)
+    assert all("server_url" not in call.kwargs for call in harness.client.versions.commits.create_async.await_args_list)
+    if failure in {"initial_commit", "initial_push"}:
+        assert harness.deploy_order == []
+        assert result["errors"][0]["phase"] == ("initial_leader_commit" if failure == "initial_commit" else "initial_push")
+    else:
+        assert harness.deploy_order == (["parent"] if failure == "deploy" else ["parent", "child"])
+        assert all(call.kwargs["version"] == "leader-sync" for call in harness.client.groups.deploy_async.await_args_list)
+        assert harness.client.versions.commits.create_async.await_args_list[-1].kwargs["files"] == [vc._LEADER_METADATA_PATH]
+    if failure is None:
+        assert harness.mutation_order == ["leader_commit", "push", "deploy:parent", "deploy:child", "leader_commit", "push"]
+        assert "files" not in result["initial_leader_commit"]["commit"]
+    if failure == "deploy":
+        assert result["push"]["status"] == "pushed"
+
+
+@pytest.mark.asyncio
+async def test_manifest_global_plan_guards_paths_beyond_preview(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An unrelated edit beyond the public preview invalidates the full global commit plan."""
+    harness = _Harness((ProductsCore.STREAM, _group_payload("default", product=ProductsCore.STREAM)))
+    harness.global_scope = True
+    harness.global_extra_paths = [f"local/cribl/file-{i:03d}.yml" for i in range(50)]
+    _install_harness(monkeypatch, harness)
+    kwargs: dict[str, Any] = {"message": "Review all", "product": "stream", "groups": ["default"], "_leader_first": True}
+    plan = (await vc.commit_and_deploy_all("test", **kwargs))["plan"]
+    assert plan["initial_leader_commit"]["changes"]["changed_paths_truncated"]
+    harness.global_extra_paths[-1] = "local/cribl/file-999.yml"
+    with pytest.raises(ValueError, match="stale"):
+        await vc.commit_and_deploy_all("test", **kwargs, dry_run=False, expected_plan_sha256=plan["plan_sha256"])
+    harness.client.versions.commits.create_async.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_manifest_mappings_only_global_commit_does_not_deploy_fleets(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An empty manifest deployment selection remains empty during the global commit workflow."""
+    harness = _Harness((ProductsCore.EDGE, _group_payload("unrelated", product=ProductsCore.EDGE)))
+    harness.global_scope = True
+    harness.global_extra_paths = ["local/cribl/fleet-mappings.yml"]
+    _install_harness(monkeypatch, harness)
+    kwargs: dict[str, Any] = {"message": "Mappings", "product": "edge", "groups": [], "_leader_first": True, "push": True}
+    plan = (await vc.commit_and_deploy_all("test", **kwargs))["plan"]
+    assert plan["targets"] == []
+    result = await vc.commit_and_deploy_all("test", **kwargs, dry_run=False, expected_plan_sha256=plan["plan_sha256"])
+    assert result["status"] == "completed"
+    assert result["initial_push"]["status"] == "pushed"
+    assert harness.deploy_order == []
+    assert harness.push_count == 1
+
+
+def test_status_ignores_only_exact_groups_metadata_and_keeps_conflicts() -> None:
+    """Only the ordinary Leader metadata path is excluded, including from the digest."""
+    path = vc._LEADER_METADATA_PATH
+    clean = vc._status_summary({"modified": [path]}, ignore_groups_yml=True)
+    assert clean["clean"]
+    assert clean["changed_count"] == 0
+    assert clean["ignored_paths"] == [path]
+    assert clean["changed_paths_sha256"] == vc._status_summary({})["changed_paths_sha256"]
+    changed = vc._status_summary({"modified": [path, "groups/one/local/cribl/groups.yml"]}, ignore_groups_yml=True)
+    assert changed["changed_count"] == 1
+    conflict = vc._status_summary({"conflicted": [path]}, ignore_groups_yml=True)
+    assert not conflict["clean"]
+    assert conflict["conflict_count"] == 1

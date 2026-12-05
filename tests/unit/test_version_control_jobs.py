@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from snc_cribl_mcp.operations.version_control_jobs import VersionControlJobManager
+from snc_cribl_mcp.operations.version_control_jobs import JobContext, VersionControlJobManager
 
 
 async def _wait_for_terminal(manager: VersionControlJobManager, job_id: str) -> dict[str, Any]:
@@ -169,16 +169,16 @@ async def test_durable_jobs_restore_progress_details_and_interrupted_request(tmp
     database = tmp_path / "jobs.sqlite3"
     manager = VersionControlJobManager(database_path=database)
 
-    async def _runner(context: object) -> dict[str, Any]:
-        context.update_progress({"total": 2, "completed": 1, "failed": 0, "running": 1})  # type: ignore[attr-defined]
-        context.set_target_detail("leader-a", {"status": "applied"})  # type: ignore[attr-defined]
+    async def _runner(context: JobContext) -> dict[str, Any]:
+        context.update_progress({"total": 2, "completed": 1, "failed": 0, "running": 1})
+        context.set_target_detail("leader-a", {"status": "applied"})
         return {"status": "partial_failure"}
 
     accepted = await manager.submit_aggregate(
         operation="replicate_config_manifest",
         servers=("leader-a", "leader-b"),
         expected_plan_sha256="plan",
-        runner=_runner,  # type: ignore[arg-type]
+        runner=_runner,
         request={"manifest_path": "wave.yaml"},
     )
     completed = await _wait_for_terminal(manager, str(accepted["job_id"]))
@@ -207,3 +207,59 @@ async def test_durable_jobs_restore_progress_details_and_interrupted_request(tmp
 
     manager.close()
     restored.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail", [False, True])
+async def test_long_poll_returns_early_on_terminal_without_blocking_reads(*, fail: bool) -> None:
+    """A single call waits for completion/failure while immediate reads remain responsive."""
+    manager = VersionControlJobManager(poll_interval=lambda: 120)
+    release = threading.Event()
+
+    async def _runner() -> dict[str, Any]:
+        await asyncio.to_thread(release.wait, 2)
+        if fail:
+            msg = "expected worker failure"
+            raise RuntimeError(msg)
+        return {"status": "done"}
+
+    accepted = await manager.submit(operation="test", server="one", expected_plan_sha256=None, runner=_runner)
+    assert accepted["poll_interval_seconds"] == 120
+    poll = asyncio.create_task(manager.get(job_id=accepted["job_id"], wait_seconds=120))
+    try:
+        await asyncio.sleep(0.02)
+        assert not poll.done()
+        immediate = await asyncio.wait_for(manager.get(job_id=accepted["job_id"]), timeout=0.2)
+        assert immediate["status"] == "running"
+    finally:
+        release.set()
+    result = await asyncio.wait_for(poll, timeout=1)
+    assert result["status"] == ("failed" if fail else "completed")
+    assert await asyncio.wait_for(manager.get(job_id=accepted["job_id"], wait_seconds=120), timeout=0.2) == result
+
+
+@pytest.mark.asyncio
+async def test_long_poll_timeout_and_cancellation_leave_job_running() -> None:
+    """Waiting can time out or be cancelled without cancelling the durable mutation."""
+    manager = VersionControlJobManager()
+    release = threading.Event()
+
+    async def _runner() -> dict[str, Any]:
+        await asyncio.to_thread(release.wait, 5)
+        return {"status": "done"}
+
+    accepted = await manager.submit(operation="test", server="one", expected_plan_sha256=None, runner=_runner)
+    try:
+        result = await manager.get(job_id=accepted["job_id"], wait_seconds=1)
+        assert result["status"] == "running"
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(manager.get(job_id=accepted["job_id"], wait_seconds=60), timeout=0.02)
+        assert (await manager.get(job_id=accepted["job_id"]))["status"] == "running"
+        with pytest.raises(ValueError, match="requires job_id"):
+            await manager.get(wait_seconds=1)
+        for invalid in (-1, 301):
+            with pytest.raises(ValueError, match="wait_seconds"):
+                await manager.get(job_id=accepted["job_id"], wait_seconds=invalid)
+    finally:
+        release.set()
+    assert (await asyncio.wait_for(manager.get(job_id=accepted["job_id"], wait_seconds=60), 1))["status"] == "completed"

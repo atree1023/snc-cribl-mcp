@@ -1,7 +1,7 @@
 """Unit tests for semantic config validation tool wiring."""
 
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -42,7 +42,7 @@ def mock_ctx() -> Context:
     """Return a Context-like AsyncMock for tool logging."""
     ctx = MagicMock(spec=Context)
     ctx.info = AsyncMock()
-    return ctx
+    return cast("Context", ctx)
 
 
 @pytest.mark.asyncio
@@ -64,7 +64,7 @@ async def test_validate_config_objects_tool_returns_semantic_results(mock_ctx: C
     )
 
     app = _FakeApp()
-    register_validate_config_objects(app, impl=impl)  # type: ignore[arg-type]
+    register_validate_config_objects(app, impl=impl)  # ty: ignore[invalid-argument-type]
 
     result = await app.tools["validate_config_objects"](
         mock_ctx,
@@ -110,7 +110,7 @@ async def test_validate_config_objects_tool_rejects_missing_group(mock_ctx: Cont
     impl = AsyncMock(return_value={})
 
     app = _FakeApp()
-    register_validate_config_objects(app, impl=impl)  # type: ignore[arg-type]
+    register_validate_config_objects(app, impl=impl)  # ty: ignore[invalid-argument-type]
 
     with pytest.raises(ValueError, match="source_group is required"):
         await app.tools["validate_config_objects"](
@@ -127,7 +127,7 @@ async def test_validate_config_objects_tool_rejects_group_selectors_for_groups(m
     impl = AsyncMock(return_value={})
 
     app = _FakeApp()
-    register_validate_config_objects(app, impl=impl)  # type: ignore[arg-type]
+    register_validate_config_objects(app, impl=impl)  # ty: ignore[invalid-argument-type]
 
     with pytest.raises(ValueError, match="only apply to sources, destinations, pipelines, and routes"):
         await app.tools["validate_config_objects"](
@@ -145,7 +145,7 @@ async def test_validate_config_objects_tool_forwards_product_scoped_groups(mock_
     impl = AsyncMock(return_value={"items": [{"item_id": "default", "status": "in_sync"}]})
 
     app = _FakeApp()
-    register_validate_config_objects(app, impl=impl)  # type: ignore[arg-type]
+    register_validate_config_objects(app, impl=impl)  # ty: ignore[invalid-argument-type]
 
     result = await app.tools["validate_config_objects"](
         mock_ctx,
@@ -179,7 +179,7 @@ async def test_validate_config_objects_tool_forwards_item_filters(mock_ctx: Cont
     impl = AsyncMock(return_value={"items": []})
 
     app = _FakeApp()
-    register_validate_config_objects(app, impl=impl)  # type: ignore[arg-type]
+    register_validate_config_objects(app, impl=impl)  # ty: ignore[invalid-argument-type]
 
     result = await app.tools["validate_config_objects"](
         mock_ctx,

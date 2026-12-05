@@ -28,6 +28,7 @@ from .common import (
     get_group_url,
     serialize_model,
 )
+from .pipeline_api import request_pipelines
 
 type CrudAction = Literal["append", "create", "delete", "deploy", "get", "list", "update"]
 type JsonValue = dict[str, JsonValue] | list[JsonValue] | str | int | float | bool | None
@@ -102,9 +103,11 @@ RESOURCE_SPECS: dict[ResourceKind, ResourceSpec] = {
     ),
     "pipelines": ResourceSpec(
         kind="pipelines",
-        client_attr="pipelines",
+        client_attr=None,
         scope="group",
         supported_actions=frozenset({"create", "delete", "get", "list", "update"}),
+        transport="http",
+        endpoint_path="pipelines",
     ),
     "routes": ResourceSpec(
         kind="routes",
@@ -188,13 +191,13 @@ def _strip_none_and_copy(value: JsonValue) -> JsonValue:
     """Deep-copy a structure while removing keys with ``None`` values."""
     if isinstance(value, dict):
         result: dict[str, JsonValue] = {}
-        typed_value = cast("dict[str, JsonValue]", value)
+        typed_value = value
         for key, val in typed_value.items():
             if val is not None:
                 result[key] = _strip_none_and_copy(val)
         return result
     if isinstance(value, list):
-        typed_value = cast("list[JsonValue]", value)
+        typed_value = value
         return [_strip_none_and_copy(item) for item in typed_value]
     return deepcopy(value)
 
@@ -215,11 +218,6 @@ def _build_create_kwargs(kind: ResourceKind, item: dict[str, Any]) -> dict[str, 
         return {"request": clean_item}
     if kind == "destinations":
         return {"request": clean_item}
-    if kind == "pipelines":
-        return {
-            "id": str(clean_item["id"]),
-            "conf": cast("dict[str, Any]", clean_item["conf"]),
-        }
     msg = f"Create is not supported for resource kind '{kind}'."
     raise ValueError(msg)
 
@@ -236,12 +234,6 @@ def _build_update_kwargs(kind: ResourceKind, item_id: str, item: dict[str, Any])
         return {"id": item_id, "input_": clean_item}
     if kind == "destinations":
         return {"id": item_id, "output": clean_item}
-    if kind == "pipelines":
-        return {
-            "id_param": item_id,
-            "id": str(clean_item.get("id", item_id)),
-            "conf": cast("dict[str, Any]", clean_item["conf"]),
-        }
     if kind == "routes":
         return {
             "id_param": item_id,
@@ -265,6 +257,10 @@ def _build_append_kwargs(item_id: str, item: dict[str, Any]) -> dict[str, Any]:
 
 def canonicalize_resource_item(kind: ResourceKind, item: dict[str, Any]) -> dict[str, Any]:  # ruff: ignore[too-many-return-statements]
     """Project a resource into a stable, comparable config payload."""
+    if kind == "pipelines":
+        # The raw pipeline write path preserves explicit nulls inside function config.
+        # Review and drift digests must include the same state that will be written.
+        return {"id": str(item["id"]), "conf": deepcopy(item["conf"])}
     clean_item = cast("dict[str, Any]", _strip_none_and_copy(item))
     if kind in {"breakers", "variables"}:
         return clean_item
@@ -281,8 +277,6 @@ def canonicalize_resource_item(kind: ResourceKind, item: dict[str, Any]) -> dict
         return cast("dict[str, Any]", _build_create_kwargs(kind, clean_item)["request"])
     if kind == "destinations":
         return cast("dict[str, Any]", _build_create_kwargs(kind, clean_item)["request"])
-    if kind == "pipelines":
-        return _build_create_kwargs(kind, clean_item)
     msg = f"Unsupported resource kind '{kind}'."
     raise ValueError(msg)
 
@@ -437,6 +431,14 @@ async def _direct_list_resource(
 ) -> list[dict[str, Any]]:
     """List a direct-HTTP resource in a group scope."""
     spec = _require_http_spec(kind)
+    if kind == "pipelines":
+        response = await request_pipelines(
+            client,
+            collection_url=_direct_collection_url(client, spec, group_id),
+            timeout_ms=timeout_ms,
+            security=security,
+        )
+        return _serialize_items(response)
     payload = await _direct_request_json(
         client,
         method="GET",
@@ -475,14 +477,24 @@ async def _direct_get_resource(
 ) -> dict[str, Any]:
     """Fetch one direct-HTTP resource item."""
     spec = _require_http_spec(kind)
-    payload = await _direct_request_json(
-        client,
-        method="GET",
-        url=_direct_item_url(client, spec, group_id, item_id),
-        security=security,
-        timeout_ms=timeout_ms,
-    )
-    items = _response_items(payload)
+    if kind == "pipelines":
+        response = await request_pipelines(
+            client,
+            collection_url=_direct_collection_url(client, spec, group_id),
+            item_id=item_id,
+            timeout_ms=timeout_ms,
+            security=security,
+        )
+        items = _serialize_items(response)
+    else:
+        payload = await _direct_request_json(
+            client,
+            method="GET",
+            url=_direct_item_url(client, spec, group_id, item_id),
+            security=security,
+            timeout_ms=timeout_ms,
+        )
+        items = _response_items(payload)
     if not items:
         msg = f"Resource '{kind}' with id '{item_id}' returned no items."
         raise RuntimeError(msg)
@@ -553,6 +565,17 @@ async def _direct_write_resource(
 ) -> list[dict[str, Any]]:
     """Create or update one direct-HTTP resource."""
     spec = _require_http_spec(kind)
+    if kind == "pipelines":
+        response = await request_pipelines(
+            client,
+            collection_url=_direct_collection_url(client, spec, group_id),
+            method="POST" if action == "create" else "PATCH",
+            item_id=None if action == "create" else item_id or str(item["id"]),
+            item=canonicalize_resource_item("pipelines", item),
+            timeout_ms=timeout_ms,
+            security=security,
+        )
+        return _serialize_items(response)
     if kind == "lookups":
         uploaded_filename = await _upload_lookup_content(
             client,

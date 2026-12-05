@@ -1,7 +1,5 @@
 """MCP tool: list_variables."""
 
-# pyright: reportUnusedFunction=false
-
 from types import SimpleNamespace
 from typing import Any
 

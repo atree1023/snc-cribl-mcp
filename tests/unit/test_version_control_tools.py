@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import Any, cast
 from unittest.mock import ANY, AsyncMock, MagicMock
 
 import pytest
@@ -45,7 +45,7 @@ def mock_ctx() -> Context:
     """Return a Context-like mock with async logging."""
     ctx = MagicMock(spec=Context)
     ctx.info = AsyncMock()
-    return ctx
+    return cast("Context", ctx)
 
 
 async def _wait_for_job(manager: VersionControlJobManager, job_id: str) -> dict[str, Any]:
@@ -67,7 +67,7 @@ async def test_read_tools_forward_status_and_diff_arguments(mock_ctx: Context) -
     leader_diff_impl = AsyncMock(return_value={"scope": "leader"})
     app = _FakeApp()
     register(
-        app,  # type: ignore[arg-type]
+        app,  # ty: ignore[invalid-argument-type]
         status_impl=status_impl,
         diff_impl=diff_impl,
         leader_diff_impl=leader_diff_impl,
@@ -124,7 +124,7 @@ async def test_mutation_tools_forward_review_and_workflow_arguments(mock_ctx: Co
     app = _FakeApp()
     job_manager = VersionControlJobManager()
     register(
-        app,  # type: ignore[arg-type]
+        app,  # ty: ignore[invalid-argument-type]
         status_impl=AsyncMock(),
         diff_impl=AsyncMock(),
         leader_diff_impl=AsyncMock(),
@@ -266,7 +266,7 @@ async def test_mutation_dry_run_returns_plan_inline_without_creating_job(mock_ct
     job_manager = VersionControlJobManager()
     app = _FakeApp()
     register(
-        app,  # type: ignore[arg-type]
+        app,  # ty: ignore[invalid-argument-type]
         status_impl=AsyncMock(),
         diff_impl=AsyncMock(),
         leader_diff_impl=AsyncMock(),

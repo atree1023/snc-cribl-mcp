@@ -132,7 +132,7 @@ def _selector_tokens(expression: str) -> list[str]:
     if not normalized:
         msg = "item_pattern must not be blank."
         raise ValueError(msg)
-    return _SELECTOR_TOKEN_RE.findall(normalized)
+    return [match.group(0) for match in _SELECTOR_TOKEN_RE.finditer(normalized)]
 
 
 def _operator(token: str) -> str | None:
@@ -312,8 +312,8 @@ def _diff_paths(source: JsonValue, target: JsonValue, *, prefix: str = "") -> li
         return []
 
     if isinstance(source, dict) and isinstance(target, dict):
-        source_dict = cast("dict[str, JsonValue]", source)
-        target_dict = cast("dict[str, JsonValue]", target)
+        source_dict = source
+        target_dict = target
         diffs: list[str] = []
         for key in sorted(set(source_dict) | set(target_dict)):
             if len(diffs) >= _MAX_DIFF_PATHS:
@@ -328,8 +328,8 @@ def _diff_paths(source: JsonValue, target: JsonValue, *, prefix: str = "") -> li
         return diffs[:_MAX_DIFF_PATHS]
 
     if isinstance(source, list) and isinstance(target, list):
-        source_list = cast("list[JsonValue]", source)
-        target_list = cast("list[JsonValue]", target)
+        source_list = source
+        target_list = target
         if len(source_list) != len(target_list):
             return [_join_path(prefix, "length")]
         diffs: list[str] = []
@@ -511,7 +511,8 @@ async def _resolved_security(resolved: ResolvedControlPlane) -> Security | None:
     get_security = cast("Callable[[], Awaitable[Security]] | None", getattr(resolved, "get_security", None))
     if get_security is not None:
         return await get_security()
-    return getattr(resolved, "security", None)
+    security = getattr(resolved, "security", None)
+    return security if isinstance(security, Security) else None
 
 
 def _canonical_compare_payload(kind: CompareKind, item: dict[str, Any]) -> dict[str, Any]:

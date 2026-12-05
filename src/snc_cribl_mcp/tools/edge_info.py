@@ -3,8 +3,6 @@
 Fetches data from Cribl Edge nodes through the leader-proxied teleport API.
 """
 
-# pyright: reportUnusedFunction=false
-
 from types import SimpleNamespace
 from typing import Any
 

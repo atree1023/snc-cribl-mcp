@@ -2,7 +2,7 @@
 
 from collections.abc import Awaitable, Callable
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -45,7 +45,7 @@ def mock_ctx() -> Context:
     """Return a Context-like AsyncMock for tool logging."""
     ctx = MagicMock(spec=Context)
     ctx.info = AsyncMock()
-    return ctx
+    return cast("Context", ctx)
 
 
 @pytest.fixture
@@ -99,7 +99,7 @@ async def test_get_config_objects_tool_returns_shaped_pipelines(
 ) -> None:
     """The tool should collect and shape config objects for the requested product."""
     app = _FakeApp()
-    register_get_config_objects(app, deps=deps)  # type: ignore[arg-type]
+    register_get_config_objects(app, deps=deps)  # ty: ignore[invalid-argument-type]
 
     data = await app.tools["get_config_objects"](
         mock_ctx,
@@ -121,12 +121,12 @@ async def test_get_config_objects_tool_rejects_unknown_kind(
 ) -> None:
     """Unknown object kinds should fail before any collector is invoked."""
     app = _FakeApp()
-    register_get_config_objects(app, deps=deps)  # type: ignore[arg-type]
+    register_get_config_objects(app, deps=deps)  # ty: ignore[invalid-argument-type]
 
     with pytest.raises(ValueError, match="Unsupported config object kind"):
         await app.tools["get_config_objects"](
             mock_ctx,
-            kind="widgets",  # type: ignore[arg-type]
+            kind="widgets",
         )
 
 
@@ -137,7 +137,7 @@ async def test_get_config_objects_tool_rejects_unregistered_kind(
 ) -> None:
     """Supported kinds should fail clearly when their collector is not registered."""
     app = _FakeApp()
-    register_get_config_objects(app, deps=deps)  # type: ignore[arg-type]
+    register_get_config_objects(app, deps=deps)  # ty: ignore[invalid-argument-type]
 
     with pytest.raises(TypeError, match="not registered"):
         await app.tools["get_config_objects"](
@@ -168,7 +168,7 @@ async def test_get_config_objects_tool_passes_security_to_direct_http_collectors
     setattr(deps, collector_attr, collector)
 
     app = _FakeApp()
-    register_get_config_objects(app, deps=deps)  # type: ignore[arg-type]
+    register_get_config_objects(app, deps=deps)  # ty: ignore[invalid-argument-type]
 
     data = await app.tools["get_config_objects"](
         mock_ctx,

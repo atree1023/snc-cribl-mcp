@@ -221,6 +221,12 @@ class TestExtractGroupId:
         group = {"id": "", "groupId": "fallback"}
         assert extract_group_id(group) == "fallback"
 
+    @pytest.mark.parametrize("invalid_id", [True, 123, ["group"], {"id": "group"}])
+    def test_extract_rejects_non_string_ids(self, invalid_id: object) -> None:
+        """Malformed IDs must not become group scope URL components."""
+        assert extract_group_id({"id": invalid_id, "groupId": invalid_id}) is None
+        assert extract_group_id({"id": invalid_id, "groupId": "fallback"}) == "fallback"
+
 
 class TestGetGroupUrl:
     """Tests for get_group_url helper."""
@@ -316,7 +322,7 @@ class TestCollectionContext:
         )
 
         with pytest.raises(AttributeError):
-            coll_ctx.timeout_ms = 20000  # type: ignore[misc]
+            coll_ctx.timeout_ms = 20000  # ty: ignore[invalid-assignment]
 
 
 class TestHttpCollectionContext:
@@ -367,7 +373,7 @@ class TestHttpCollectionContext:
         )
 
         with pytest.raises(AttributeError):
-            http_ctx.endpoint_path = "new/path"  # type: ignore[misc]
+            http_ctx.endpoint_path = "new/path"  # ty: ignore[invalid-assignment]
 
 
 class TestListGroupsMinimal:

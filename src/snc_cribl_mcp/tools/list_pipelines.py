@@ -4,8 +4,6 @@ Lists configured Stream and Edge pipelines across all groups in the
 configured Cribl deployment, optionally filtered by pipeline ID.
 """
 
-# pyright: reportUnusedFunction=false
-
 from types import SimpleNamespace
 from typing import Any
 

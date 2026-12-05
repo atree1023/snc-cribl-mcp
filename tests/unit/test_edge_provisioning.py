@@ -1,6 +1,5 @@
 """Regression tests for reviewed fleet creation and mapping replication."""
 
-# pyright: reportPrivateUsage=false
 from __future__ import annotations
 
 import json
@@ -69,6 +68,7 @@ class _EdgeHarness(_Harness):
         self.mappings: dict[str, dict[str, Any]] = {}
         self.destinations: dict[str, dict[str, Any]] = {}
         self.mapping_dirty = False
+        self.global_scope = True
         self.events: list[str] = []
         self.client.groups.create_async = AsyncMock(side_effect=self._create)
         self.client.destinations.get_async = AsyncMock(side_effect=self._get_destination)
@@ -133,6 +133,16 @@ class _EdgeHarness(_Harness):
         return result
 
     async def _diff(self, *, filename: str | None = None, server_url: str | None = None, **kwargs: Any) -> _Counted:  # ruff: ignore[any-type]
+        if server_url is None and filename is None:
+            result = await super()._diff(**kwargs)
+            files = []
+            for item in result.items[0].payload["diffJson"]:
+                if item["newName"] in {edge.FLEET_FILE, edge.MAPPING_FILE}:
+                    specific = await self._diff(filename=item["newName"])
+                    files.extend(specific.items[0].payload["diffJson"])
+                else:
+                    files.append(item)
+            return _Counted({"diffJson": files})
         if server_url is None and filename == edge.FLEET_FILE:
             groups = {
                 fleet_id: {key: value for key, value in state.items() if key not in {"git", "workerCount"}}
@@ -541,7 +551,9 @@ async def test_manifest_provisions_then_commits_exact_leader_files(
         job_context=cast("JobContext", context),
     )
     assert deployed["status"] == "completed", context.details
-    assert target.events[loaded.manifest.item_count] == "leader:" + ",".join(sorted(files))
+    committed_files = target.events[loaded.manifest.item_count].removeprefix("leader:").split(",")
+    assert set(files).issubset(committed_files)
+    assert len(committed_files) == (1 if mappings_only else 4)
     assert target.deploy_order == ([] if mappings_only else ["parent", "child"])
     assert target.push_count == 0
 
@@ -1038,8 +1050,9 @@ async def test_cluster_manifest_fields_receipts_order_and_per_leader_push(
     for name in loaded.manifest.targets:
         harness = leaders[name]
         assert harness.deploy_order == [fleet.id for fleet in loaded.manifest.fleets]
-        assert harness.events[12] == f"leader:{edge.FLEET_FILE}"
-        assert harness.push_count == int(push)
+        assert edge.FLEET_FILE in harness.events[12]
+        assert len(harness.events[12].split(",")) == 13
+        assert harness.push_count == 2 * int(push)
         if push:
             assert context.details[name]["push"]["verification"] == "api_reports_ahead"
             assert context.details[name]["push"]["remote_sync_verified"] is False
@@ -1078,11 +1091,12 @@ async def test_manifest_pushes_only_successful_leaders_and_preserves_peer_failur
         job_context=cast("JobContext", context),
     )
     assert result["status"] == "partial_failure", context.details
-    assert result["push_summary"] == {"pushed": 1, "failed": 1, "not_attempted": 1, "not_requested": 0}
-    assert leaders["target"].push_count == 1
-    leaders["deploy-fails"].client.versions.commits.push_async.assert_not_awaited()
+    assert result["push_summary"] == {"pushed": 1, "failed": 1, "not_attempted": 0, "not_requested": 0, "noop": 1}
+    assert result["initial_push_summary"]["pushed"] == 2
+    assert leaders["target"].push_count == 2
+    leaders["deploy-fails"].client.versions.commits.push_async.assert_awaited_once()
     leaders["push-fails"].client.versions.commits.push_async.assert_awaited_once()
-    assert context.details["push-fails"]["errors"][0]["phase"] == "push"
+    assert context.details["push-fails"]["errors"][0]["phase"] == "initial_push"
     assert context.details["target"]["status"] == "completed"
 
 

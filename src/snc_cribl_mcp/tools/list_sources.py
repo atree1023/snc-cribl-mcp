@@ -8,8 +8,6 @@ This tool returns both:
 - Collector sources (from /lib/jobs via the SDK, filtered to type='collection')
 """
 
-# pyright: reportUnusedFunction=false
-
 from types import SimpleNamespace
 from typing import Any
 

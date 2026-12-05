@@ -1,7 +1,5 @@
 """MCP tools for managing Cribl Packs."""
 
-# pyright: reportUnusedFunction=false
-
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime

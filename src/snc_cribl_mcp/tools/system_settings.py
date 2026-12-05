@@ -1,7 +1,5 @@
 """MCP tools for Cribl global system settings sync."""
 
-# pyright: reportUnusedFunction=false
-
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable

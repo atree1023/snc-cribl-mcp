@@ -1,7 +1,5 @@
 """Parallel, review-gated configuration-manifest workflows."""
 
-# pyright: reportPrivateUsage=false
-
 from __future__ import annotations
 
 import asyncio
@@ -41,7 +39,9 @@ from .version_control import (
     _global_status,
     _group_status,
     _list_targets,
+    _manifest_target_closure,
     _resolve_target_from_list,
+    _target_status_snapshot,
     collect_group_git_diff,
     commit_and_deploy_all,
 )
@@ -319,7 +319,7 @@ def _leader_plan_item(snapshot_item: SnapshotItem, target_item: dict[str, Any] |
 
 def _manifest_deploy_options(manifest: ConfigManifest) -> dict[str, Any]:
     files = _manifest_leader_files(manifest)
-    return {"_leader_files": files} if files else {}
+    return {"_leader_first": True, **({"_leader_files": files} if files else {})}
 
 
 async def _target_replication_plan(  # ruff: ignore[complex-structure, too-many-branches]
@@ -439,6 +439,62 @@ async def _bounded_map(
             return result
 
     return list(await asyncio.gather(*(_one(value) for value in values)))
+
+
+async def collect_manifest_git_status(
+    manifest_path: str, *, concurrency: int | None = None, target: str | None = None
+) -> dict[str, Any]:
+    """Read Leader and selected group/fleet Git status across a manifest in one call."""
+    loaded = load_config_manifest(manifest_path)
+    manifest = loaded.manifest
+    servers = sorted(manifest.targets)
+    if target is not None:
+        if target not in servers:
+            msg = f"Target '{target}' is not present in the manifest."
+            raise ValueError(msg)
+        servers = [target]
+
+    async def _collect(server: str) -> dict[str, Any]:
+        async with connect_to_server(server) as resolved:
+            leader = await _global_status(resolved)
+            inventory = await _list_targets(resolved, (_product(manifest),))
+            selectors = manifest.deployment_groups
+            selected = []
+            results: list[dict[str, Any]] = []
+            for selector in selectors:
+                try:
+                    selected.append(_resolve_target_from_list(inventory, selector))
+                except ValueError as exc:
+                    results.append({"group": selector, "status": "error", "error": _error(exc)})
+            # Include descendants affected by inherited configuration; a mappings-only
+            # manifest has no group scope and must not expand to the entire inventory.
+            targets = _manifest_target_closure(inventory, [item.group_id for item in selected]) if selected else []
+            for item in _deployment_order(targets):
+                try:
+                    status = await _group_status(resolved, item)
+                    results.append({"target": _target_status_snapshot(item, status), "status": "ok", "git": status})
+                except Exception as exc:  # ruff: ignore[blind-except] - preserve other groups and Leaders
+                    results.append({"target": item.as_dict(), "status": "error", "error": _error(exc)})
+            return {
+                "server": server,
+                "status": "partial_failure" if any(row["status"] == "error" for row in results) else "ok",
+                "leader_git": leader,
+                "count": len(results),
+                "targets": results,
+            }
+
+    results = await _bounded_map(servers, concurrency=resolve_manifest_concurrency(manifest, concurrency), operation=_collect)
+    for result in results:
+        if "error" in result:
+            result["status"] = "error"
+    failed = sum(result["status"] != "ok" for result in results)
+    return {
+        "operation": "get_manifest_git_status",
+        "manifest_path": loaded.relative_path,
+        "status": "ok" if not failed else "partial_failure",
+        "summary": {"leader_count": len(results), "leaders_ok": len(results) - failed, "leaders_failed": failed},
+        "targets": results,
+    }
 
 
 def _public_action_items(items: list[dict[str, Any]], actions: set[str]) -> dict[str, Any]:
@@ -1377,6 +1433,11 @@ async def plan_manifest_commit_deploy(
             body["leader_commit_before_fleets"] = {
                 key: leader_commit[key] for key in ("action", "files", "pending_files", "changes", "plan_sha256")
             }
+        if "initial_leader_commit" in inner_plan:
+            initial = inner_plan["initial_leader_commit"]
+            body["initial_leader_commit"] = {key: initial[key] for key in ("scope", "action", "changes")}
+            body["initial_push_action"] = inner_plan["initial_push_action"]
+            body["workflow"] = inner_plan["workflow"]
         return {**body, "target_plan_sha256": _digest(body)}
 
     target_plans = await _bounded_map(list(receipt_targets), concurrency=effective_concurrency, operation=_plan)
@@ -1556,6 +1617,10 @@ async def execute_manifest_commit_deploy(  # ruff: ignore[complex-structure, too
                             "push": result["push"],
                             "errors": result["errors"],
                             "provisioning_leader_commit": result.get("provisioning_leader_commit"),
+                            "initial_leader_commit": result.get("initial_leader_commit"),
+                            "initial_push": result.get("initial_push"),
+                            "final_leader_commit": result.get("leader_commit"),
+                            "final_push": result.get("final_push"),
                         }
                 except Exception as exc:  # ruff: ignore[blind-except] - preserve one leader failure without aborting peer leaders
                     detail = {"server": target, "status": "failed", "error": _error(exc)}
@@ -1647,6 +1712,7 @@ async def execute_manifest_commit_deploy(  # ruff: ignore[complex-structure, too
         {
             "server": target,
             "status": detail.get("push", {}).get("status", "not_attempted" if push else "not_requested"),
+            "initial_status": (detail.get("initial_push") or {}).get("status", "not_attempted" if push else "not_requested"),
             **{key: detail["push"][key] for key in ("verification", "remote_sync_verified") if key in detail.get("push", {})},
         }
         for target, detail in sorted(results.items())
@@ -1662,7 +1728,11 @@ async def execute_manifest_commit_deploy(  # ruff: ignore[complex-structure, too
         "push_results_truncated": len(pushes) > _MAX_RESPONSE_DETAILS,
         "push_summary": {
             status: sum(item["status"] == status for item in pushes)
-            for status in ("pushed", "failed", "not_attempted", "not_requested")
+            for status in ("pushed", "failed", "not_attempted", "not_requested", "noop")
+        },
+        "initial_push_summary": {
+            status: sum(item["initial_status"] == status for item in pushes)
+            for status in ("pushed", "failed", "not_attempted", "not_requested", "noop")
         },
         "summary": {
             "target_count": len(results),
@@ -1679,6 +1749,7 @@ async def execute_manifest_commit_deploy(  # ruff: ignore[complex-structure, too
 __all__ = [
     "ValidationDetailScope",
     "check_manifest_receipt_validity",
+    "collect_manifest_git_status",
     "execute_config_manifest_replication",
     "execute_manifest_commit_deploy",
     "plan_config_manifest_replication",

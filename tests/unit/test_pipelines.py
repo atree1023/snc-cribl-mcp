@@ -3,27 +3,40 @@
 Covers success paths, 404 handling per-group, and error propagation.
 """
 
-# pyright: reportPrivateUsage=false
-
+from typing import cast
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
+from cribl_control_plane import CriblControlPlane
 from cribl_control_plane.errors import CriblControlPlaneError
 from cribl_control_plane.models.productscore import ProductsCore
 from fastmcp import Context
 
+import snc_cribl_mcp.operations.pipelines as pipelines_module
 from snc_cribl_mcp.operations.common import serialize_model
 from snc_cribl_mcp.operations.pipelines import collect_product_pipelines
 
 
 @pytest.fixture
-def mock_ctx() -> Context:
+def pipeline_transport(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep aggregation tests independent of transport; test_pipeline_api covers real HTTP."""
+
+    async def collect(client: CriblControlPlane, *, server_url: str, timeout_ms: int, pipeline_id: str | None = None) -> object:
+        if pipeline_id:
+            return await client.pipelines.get_async(id=pipeline_id, server_url=server_url, timeout_ms=timeout_ms)
+        return await client.pipelines.list_async(server_url=server_url, timeout_ms=timeout_ms)
+
+    monkeypatch.setattr(pipelines_module, "collect_pipelines", collect)
+
+
+@pytest.fixture
+def mock_ctx(pipeline_transport: None) -> Context:
     """Provide a Context-like AsyncMock for tool logging."""
     ctx = MagicMock(spec=Context)
     ctx.info = AsyncMock()
     ctx.warning = AsyncMock()
-    return ctx
+    return cast("Context", ctx)
 
 
 class TestSerializeModel:

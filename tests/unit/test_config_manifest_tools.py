@@ -28,7 +28,7 @@ class _FakeApp:
 
     def __init__(self) -> None:
         self.tools: dict[str, Callable[..., Awaitable[dict[str, Any]]]] = {}
-        self.annotations: dict[str, dict[str, Any] | None] = {}
+        self.annotations: dict[str, dict[str, Any]] = {}
 
     def tool(
         self,
@@ -42,7 +42,7 @@ class _FakeApp:
         def _decorator(func: Callable[..., Awaitable[dict[str, Any]]]) -> Callable[..., Awaitable[dict[str, Any]]]:
             assert description
             self.tools[name] = func
-            self.annotations[name] = annotations
+            self.annotations[name] = annotations or {}
             return func
 
         return _decorator
@@ -77,12 +77,14 @@ async def _wait(manager: VersionControlJobManager, job_id: str) -> dict[str, Any
 
 
 @pytest.mark.asyncio
-async def test_manifest_tools_register_plan_validate_and_submit(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_manifest_tools_register_plan_validate_and_submit(  # ruff: ignore[too-many-locals]
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The three public tools should preserve the review contract and durable job path."""
     app = _FakeApp()
     jobs = VersionControlJobManager()
     state = ManifestStateStore()
-    tool_module.register(app, job_manager=jobs, state_store=state)  # type: ignore[arg-type]
+    tool_module.register(app, job_manager=jobs, state_store=state)  # ty: ignore[invalid-argument-type]
     ctx = MagicMock(spec=Context)
     ctx.info = AsyncMock()
 
@@ -117,6 +119,7 @@ async def test_manifest_tools_register_plan_validate_and_submit(monkeypatch: pyt
     assert validation == {"status": "in_sync"}
     assert deploy_plan["plan_sha256"] == "deploy-plan"
     assert set(app.tools) == {
+        "get_manifest_git_status",
         "check_manifest_receipt_validity",
         "delete_manifest",
         "replicate_config_manifest",
@@ -124,9 +127,16 @@ async def test_manifest_tools_register_plan_validate_and_submit(monkeypatch: pyt
         "commit_and_deploy_manifest",
         "write_manifest",
     }
-    assert app.annotations["validate_config_manifest"]["readOnlyHint"] is True  # type: ignore[index]
-    assert app.annotations["check_manifest_receipt_validity"]["readOnlyHint"] is True  # type: ignore[index]
-    assert app.annotations["delete_manifest"]["destructiveHint"] is True  # type: ignore[index]
+    assert app.annotations["validate_config_manifest"]["readOnlyHint"] is True
+    assert app.annotations["get_manifest_git_status"]["readOnlyHint"] is True
+    assert commit_plan_impl.await_args is not None
+    assert commit_plan_impl.await_args.kwargs["push"] is True
+    status_impl = AsyncMock(return_value={"status": "ok"})
+    monkeypatch.setattr(tool_module, "collect_manifest_git_status", status_impl)
+    assert await app.tools["get_manifest_git_status"](ctx, "wave.yaml", concurrency=3) == {"status": "ok"}
+    status_impl.assert_awaited_once_with("wave.yaml", concurrency=3, target=None)
+    assert app.annotations["check_manifest_receipt_validity"]["readOnlyHint"] is True
+    assert app.annotations["delete_manifest"]["destructiveHint"] is True
 
     with pytest.raises(ValueError, match="expected_plan_sha256"):
         await app.tools["replicate_config_manifest"](ctx, "wave.yaml", dry_run=False)

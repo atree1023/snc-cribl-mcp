@@ -4,6 +4,23 @@ All notable changes to snc-cribl-mcp will be documented in this file.
 
 ## In Progress
 
+### Manifest operations — 2026-12-05
+
+- Added configurable deployment-job long polling: a 60-second default, configuration/environment overrides, per-call `wait_seconds`, and early completion without cancelling background work.
+- Added `get_manifest_git_status` to read target Leader and selected group/fleet status with bounded concurrency in one call.
+- Excluded ordinary Leader `groups.yml` edits from clean/dirty status and uncommitted-change blockers while retaining conflicts and complete mutation guards.
+- Changed manifest deployment to a reviewed global Leader commit and initial push, selected group/fleet deployment, then a deployment-metadata commit and final push. Remote push now defaults to enabled for this tool. Initial push failures stop deployment; partial deployment successes still finalize metadata.
+
+### Dependency compatibility — 2026-12-05
+
+- Validated FastMCP 4.2.7, cribl-control-plane 0.14.0, Python 3.15.2, Astral ty 1.2.0, and Ruff 0.17.6.
+- Preserved pipeline function JSON through group and Pack reads and pipeline writes. SDK 0.14's incomplete function models could silently discard nested configuration. Pipeline review digests now preserve explicit nulls as well.
+- Replaced Pyright guidance and suppressions with ty-compatible checks, runtime type narrowing, and explicit test-double annotations. Both source and tests are checked; warnings fail the check.
+- Rejected malformed OAuth token responses and non-string group IDs. Isolated retry-sleep mocks from the global asyncio clock.
+- Exercised MCP resources through the public client API and added actual SDK HTTP contracts for new LiteLLM and Elastic Serverless connectors.
+- Documented Ruff exceptions for concise docstrings and test callbacks, with complexity exceptions limited to existing orchestration modules.
+- See [the dependency review](docs/dependency-review-2026-12-05.md) for validation results and boundaries.
+
 ### Added
 
 - Added Git status and deployed/pending diff inspection for Stream worker groups and Edge fleets/subfleets.
@@ -21,7 +38,7 @@ All notable changes to snc-cribl-mcp will be documented in this file.
 - Restored SDK 0.11 group, group-scoped object, Pack, leader-summary, and Git-status reads by normalizing `response.result` wrappers while rejecting unknown response shapes instead of returning silent empty results.
 - Applied SDK 0.11 pagination to Pack inventories and version-control target discovery, and consolidated node pagination on the shared strict response normalizer.
 - Documented the SDK 0.11 Pack `with_=collectors` expansion so callers can retrieve Pack collector counts without follow-up requests.
-- Constrained the Preview `cribl-control-plane` dependency to the live-validated `>=0.11.0,<0.12` compatibility line.
+- Initially constrained the Preview SDK to the 0.11 compatibility line; the current dependency baseline has been revalidated at 0.14.0.
 - Preserved non-empty network error details and removed runtime-only status timestamps from config drift checks.
 - Collapsed repeated SDK schema failures into counted error entries so one invalid field across many nodes no longer repeats large `actual_value` payloads.
 - Recovered raw node inventory for leader overview when the generated SDK rejects otherwise usable node responses, and recognized SDK snake_case group counts and name-based fleet associations.

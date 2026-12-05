@@ -1,7 +1,5 @@
 """Unit tests for top-level Pack operations."""
 
-# pyright: reportPrivateUsage=false
-
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -175,7 +173,7 @@ def test_pack_base_url_requires_configured_server_url(mock_client: MagicMock) ->
 
 
 @pytest.fixture
-def mock_client() -> MagicMock:
+def mock_client(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
     """Return a fake Cribl client with Pack SDK methods."""
     client = MagicMock()
     client.packs.list_async = AsyncMock(return_value=_counted_response({"id": "cribl-okta", "source": "git+repo"}))
@@ -236,6 +234,20 @@ def mock_client() -> MagicMock:
         server_url="https://cribl.example.com/api/v1",
         async_client=MagicMock(spec=httpx.AsyncClient),
     )
+
+    async def pipeline_transport(
+        _client: object, *, collection_url: str, timeout_ms: int, item_id: str | None, security: Security | None = None
+    ) -> object:
+        # The real HTTP boundary is covered in test_pipeline_api.
+        base_url, pack_path = collection_url.rsplit("/p/", 1)
+        kwargs: dict[str, Any] = {"pack": pack_path.removesuffix("/pipelines"), "timeout_ms": timeout_ms}
+        if base_url != client.sdk_configuration.server_url:
+            kwargs["server_url"] = base_url
+        if item_id is not None:
+            return await client.packs.pipelines.get_async(id=item_id, **kwargs)
+        return await client.packs.pipelines.list_async(**kwargs)
+
+    monkeypatch.setattr(packs, "request_pipelines", pipeline_transport)
     return client
 
 

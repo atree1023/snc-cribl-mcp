@@ -12,6 +12,7 @@ from .common import (
     ProductResult,
     collect_items_via_sdk,
 )
+from .pipeline_api import collect_pipelines
 
 logger = logging.getLogger("snc_cribl_mcp.operations.pipelines")
 
@@ -44,10 +45,8 @@ async def collect_product_pipelines(
         ctx=ctx,
         resource_type="pipelines",
     )
-    if pipeline_id:
-        list_method = partial(client.pipelines.get_async, id=pipeline_id)
-        return await collect_items_via_sdk(coll_ctx, list_method, single_response=True)
-    return await collect_items_via_sdk(coll_ctx, client.pipelines.list_async)
+    list_method = partial(collect_pipelines, client, pipeline_id=pipeline_id or None)
+    return await collect_items_via_sdk(coll_ctx, list_method, single_response=bool(pipeline_id))
 
 
 __all__ = ["collect_product_pipelines"]

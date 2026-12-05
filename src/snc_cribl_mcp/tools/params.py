@@ -621,6 +621,18 @@ type JobId = Annotated[
     Field(description="Job id returned by a mutation execution. Omit to list recent jobs."),
 ]
 type JobListLimit = Annotated[int, Field(description="Recent jobs to list when job_id is omitted, 1-100.")]
+type JobWaitSeconds = Annotated[
+    int | None,
+    Field(
+        ge=0,
+        le=300,
+        description=(
+            "Wait up to this many seconds for job completion in one call (0-300). Returns early on completion or failure. "
+            "Omit to use defaults.job_poll_interval_seconds (60); use 0 for an immediate snapshot. "
+            "Set the client's tool timeout above this wait. Requires job_id when nonzero."
+        ),
+    ),
+]
 type JobTarget = Annotated[
     str | None,
     Field(

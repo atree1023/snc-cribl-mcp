@@ -17,7 +17,7 @@ uv run pytest                              # run tests
 - **Package manager:** uv
 - **Virtual env:** `.venv/` (created by `uv sync`)
 - **Entry point:** `src/snc_cribl_mcp/server.py`
-- **Python version:** 3.145+
+- **Python version:** 3.15+
 
 ## Build & Test
 
@@ -30,14 +30,14 @@ uv run pytest tests/unit/test_server.py   # specific file
 # Quality checks (run all before committing)
 uv run ruff format                         # format
 uv run ruff check --fix                    # lint and auto-fix
-uv run pyright                             # type check
+uv run ty check                             # type check
 ```
 
 ## Code Style
 
-- Python 3.14+ with complete type hints
+- Python 3.15+ with complete type hints
 - Ruff: line length 128 (see `pyproject.toml` for full config)
-- Pyright: strict mode
+- Astral ty: check `src` and `tests`; warnings fail the check
 - Docstrings: Google style
 - Async/await for all I/O operations
 - Pydantic for data models
@@ -55,16 +55,17 @@ Before writing code:
 - "On-prem", "onprem", and "customer managed" are equivalent terms
 - Distributed environments require `/m/{group_id}/` URL scoping
 - Pack management tools support distributed scoping with `product` plus `group`; resolve the group selector before calling SDK Pack methods with `server_url`.
-- SDK 0.11 paginated list responses carry counted collections under `response.result`; shared response helpers must accept wrapped and legacy direct counted shapes, exhaust `response.next()`, and reject unknown shapes instead of returning silent empty results.
+- SDK 0.14 paginated list responses carry counted collections under `response.result`; shared response helpers must accept wrapped and legacy direct counted shapes, exhaust `response.next()`, and reject unknown shapes instead of returning silent empty results.
+- SDK 0.14 has incomplete pipeline function schemas that can discard nested config (for example, `local_search_datatype_schema_mapper`). Keep group and Pack pipeline reads and pipeline writes on the lossless `operations/pipeline_api.py` HTTP path, using the SDK-owned client and bearer security. Preserve every page, arbitrary fields, and explicit null values; do not restore generated pipeline serialization without round-trip contract tests.
 - SDK `versions.commits.push_async` returns `CountedString` with string items. Await the SDK call and propagate errors; do not pass its response through model-item serialization or expose raw push output.
-- The `cribl-control-plane` SDK is a Preview feature, and generated minor releases can contain breaking model and response changes. `pyproject.toml` allows `>=0.11.0`; when `uv.lock` moves to a new SDK minor line, give it the same contract and live-tool validation pass before relying on it.
+- The `cribl-control-plane` SDK is a Preview feature, and generated minor releases can contain breaking model and response changes. `pyproject.toml` allows `>=0.14.0`; when `uv.lock` moves to a new SDK minor line, give it the same contract and live-tool validation pass before relying on it.
 - `copy_resource_config` defaults to `dry_run=true` and requires the returned `plan_sha256` as `expected_plan_sha256` for exposed execution. Its drift digest excludes runtime-only status metadata while preserving write-relevant config state. Semantically identical targets are skipped; real updates include bounded added/changed/removed config-path summaries.
 - Git diff reads enforce a local total line budget plus a 256 KB/100-file response cap; `line_offset` follows `diff_page.next_line_offset`. Full hashes and summaries are computed before clipping. `get_leader_git_diff` accepts an explicit Leader `filename`.
 - `commit_leader_config` requires explicit individual Leader `files`, defaults to dry-run and no push, and guards complete selected-file diffs plus Git state. Never pass an empty or omitted file list to a Leader commit.
 - Standalone `commit_and_deploy_all` jobs report durable fleet progress and Leader/fleet detail. Terminal `completed` includes success, noop, failed and skipped fleets; check outcome counters and `leaders_failed`. Preserve the manifest callback contract of one terminal report per fleet.
 - Version-control mutations default to `dry_run=true` and require the returned `plan_sha256` as `expected_plan_sha256` for execution. Group/fleet commits and diffs are scoped under `/m/{group_id}`; deploy an immutable commit and then commit only `local/cribl/groups.yml` at Leader scope.
 - Mutation execution returns a durable `job_id`; poll `get_config_deployment_job` for its bounded final result or add `target` for per-target detail. Targets that have not started return `pending`. SQLite-backed jobs survive process restarts as `interrupted`, run off the MCP event loop, and are serialized per configured server so status/diff reads remain responsive.
-- `create_edge_fleet` creates Edge fleets/subfleets using typed creation fields; `inherits` is an exact parent ID. `replicate_fleet_mapping_ruleset` uses Leader `/fleet-mappings` (GET, POST create, PATCH update), preserves rule order and target activation, and creates inactive copies. Both default to dry-run, require the reviewed hash, and execute in durable jobs. Schema-1 manifests support `fleets` declarations and `fleet_mappings` IDs; apply fleets before content and mappings last. Guard complete Leader-file diffs in receipts; commit only receipt-selected `local/cribl/groups.yml` and `local/cribl/fleet-mappings.yml` before fleet commits. Mappings-only manifests must never deploy unrelated fleets.
+- `create_edge_fleet` creates Edge fleets/subfleets using typed creation fields; `inherits` is an exact parent ID. `replicate_fleet_mapping_ruleset` uses Leader `/fleet-mappings` (GET, POST create, PATCH update), preserves rule order and target activation, and creates inactive copies. Both default to dry-run, require the reviewed hash, and execute in durable jobs. Schema-1 manifests support `fleets` declarations and `fleet_mappings` IDs; apply fleets before content and mappings last. Guard complete Leader-file diffs in receipts. Manifest commit/deploy additionally reviews all pending Leader changes, commits/pushes globally, deploys the selected immutable versions, then commits/pushes deployment metadata. Mappings-only manifests must never deploy unrelated fleets.
 - Multi-leader manifests are strict schema-1 YAML loaded only beneath `manifest_root`. `write_manifest` validates and persists agent-generated YAML; `delete_manifest` performs digest-guarded cleanup. Replication plans expose bounded item identities and dependency order; execution reports item-level progress plus revalidation counters and separates skipped from failed targets. `validate_config_manifest` has pageable difference/all-item detail with create/update/noop splits and treats environment identity drift as non-blocking. `check_manifest_receipt_validity` provides read-only receipt preflight. `commit_and_deploy_manifest` requires a durable apply receipt, includes affected Edge descendants, reports fleet-level progress, and applies drift skip policy to Leader blockers.
 - Review plans return one capped changed-path preview and complete drift digests. Mutation results must not return full plans, diffs, path arrays, or raw SDK commit/deployment payloads.
 - Fleet declarations accept `isSearch` and `streamtags`, never deployment state (`configVersion`, `lookupDeployments`). Manifest retries may reuse only same-intent receipts whose complete diffs, fleet existence, and target-local versions still match. Only receipt-created parents may bypass undeployed-state blockers; conflicts, behind state, and external ancestors remain guarded. Successful manifest pushes report API readback separately from push success because Cribl may cache ahead counts; never claim independently verified remote sync from that readback.
@@ -90,7 +91,7 @@ tests/unit/                # pytest tests
 
 ## MCP Capabilities
 
-**Tools:** get_leader_overview, get_edge_info, create_edge_fleet, replicate_fleet_mapping_ruleset, list_groups, list_sources, list_destinations, list_pipelines, list_routes, list_breakers, list_lookups, list_variables, list_packs, get_pack, install_pack, upload_pack, update_pack, delete_pack, get_config_objects, validate_config_objects, copy_resource_config, validate_resource_sync, sync_user, replicate_group_config, validate_group_config, replicate_system_settings, validate_system_settings, write_manifest, delete_manifest, replicate_config_manifest, validate_config_manifest, check_manifest_receipt_validity, commit_and_deploy_manifest, get_group_git_status, get_group_git_diff, get_leader_git_diff, get_config_deployment_job, commit_group_config, commit_leader_config, deploy_group_config, commit_and_deploy_group, commit_and_deploy_all, push_config_git
+**Tools:** get_leader_overview, get_edge_info, create_edge_fleet, replicate_fleet_mapping_ruleset, list_groups, list_sources, list_destinations, list_pipelines, list_routes, list_breakers, list_lookups, list_variables, list_packs, get_pack, install_pack, upload_pack, update_pack, delete_pack, get_config_objects, validate_config_objects, copy_resource_config, validate_resource_sync, sync_user, replicate_group_config, validate_group_config, replicate_system_settings, validate_system_settings, write_manifest, delete_manifest, replicate_config_manifest, validate_config_manifest, check_manifest_receipt_validity, commit_and_deploy_manifest, get_manifest_git_status, get_group_git_status, get_group_git_diff, get_leader_git_diff, get_config_deployment_job, commit_group_config, commit_leader_config, deploy_group_config, commit_and_deploy_group, commit_and_deploy_all, push_config_git
 
 **Resources:** cribl://groups, cribl://sources, cribl://destinations, cribl://pipelines, cribl://routes, cribl://breakers, cribl://lookups, cribl://variables, cribl://packs
 
@@ -107,7 +108,7 @@ tests/unit/                # pytest tests
    described alias from `tools/params.py`
 3. Register in `server.py` `_register_capabilities()`
 4. Add `tests/unit/test_<resource>.py`
-5. Run: `uv run ruff format && uv run ruff check --fix && uv run pyright && uv run pytest`
+5. Run: `uv run ruff format && uv run ruff check --fix && uv run ty check && uv run pytest`
 
 ### Update Dependencies
 
@@ -120,8 +121,15 @@ uv sync                       # sync lockfile
 ## Definition of Done
 
 - [ ] All tests pass (`uv run pytest`)
-- [ ] Type check passes (`uv run pyright`)
+- [ ] Type check passes (`uv run ty check`)
 - [ ] Lint passes (`uv run ruff check`)
 - [ ] Test coverage ≥80%
 - [ ] Docstrings reflect implementation
 - [ ] README.md/CLAUDE.md/AGENTS.md updated if needed
+
+## Manifest operational controls
+
+- `get_config_deployment_job` long-polls active jobs using `[defaults].job_poll_interval_seconds` (60 by default), overridden by `SNC_CRIBL_JOB_POLL_INTERVAL_SECONDS` or per-call `wait_seconds` (0-300). Completion returns early; 0 is immediate. Set the client tool timeout above the wait and avoid ten-second polling loops.
+- `get_manifest_git_status` reads all target Leaders and selected groups/fleets (including affected descendants) with bounded concurrency and partial errors. It excludes the source and never expands a mappings-only manifest to unrelated fleets.
+- Ordinary `local/cribl/groups.yml` changes are ignored for clean/dirty status and uncommitted-change blockers. Conflicts remain visible. Complete receipt and mutation-diff guards are preserved.
+- `commit_and_deploy_manifest` defaults to `push=true`: review all pending Leader files, commit and push globally, deploy only selected groups/fleets and affected descendants, then commit/push Leader deployment metadata. `push=false` disables both pushes. Initial push failure prevents deployment; partial deployment success still finalizes its metadata. Return both initial and final outcomes, never claim node convergence or independently verified remote sync.

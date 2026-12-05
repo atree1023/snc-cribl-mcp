@@ -1,7 +1,5 @@
 """Create and replicate local Cribl users between leaders."""
 
-# pyright: reportPrivateUsage=false
-
 from __future__ import annotations
 
 import os

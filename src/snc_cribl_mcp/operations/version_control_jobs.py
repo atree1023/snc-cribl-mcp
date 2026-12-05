@@ -15,6 +15,8 @@ from pathlib import Path
 from typing import Any, Literal, cast
 from uuid import uuid4
 
+from ..config import MAX_JOB_POLL_INTERVAL_SECONDS
+
 type JobRunner = Callable[[], Awaitable[dict[str, Any]]]
 type ContextJobRunner = Callable[[JobContext], Awaitable[dict[str, Any]]]
 type JobStatus = Literal["queued", "running", "completed", "failed", "interrupted"]
@@ -74,6 +76,7 @@ class _JobRecord:
     request: dict[str, Any] | None = None
     resume_of: str | None = None
     target_details: dict[str, dict[str, Any]] = field(default_factory=_empty_target_details)
+    finished: asyncio.Event = field(default_factory=asyncio.Event)
 
     def as_dict(self, *, include_result: bool, target: str | None = None) -> dict[str, Any]:
         """Return a stable public job snapshot."""
@@ -126,11 +129,11 @@ class JobContext:
 
     def update_progress(self, progress: dict[str, Any]) -> None:
         """Persist a bounded aggregate progress snapshot."""
-        self._manager._update_progress(self.job_id, progress)  # pyright: ignore[reportPrivateUsage] # ruff: ignore[private-member-access]
+        self._manager._update_progress(self.job_id, progress)  # ruff: ignore[private-member-access]
 
     def set_target_detail(self, target: str, detail: dict[str, Any]) -> None:
         """Persist detail for one target without expanding the aggregate result."""
-        self._manager._set_target_detail(  # pyright: ignore[reportPrivateUsage] # ruff: ignore[private-member-access]
+        self._manager._set_target_detail(  # ruff: ignore[private-member-access]
             self.job_id,
             target,
             detail,
@@ -140,12 +143,19 @@ class JobContext:
 class VersionControlJobManager:
     """Run mutations off the MCP event loop with optional durable SQLite state."""
 
-    def __init__(self, *, max_retained_jobs: int = _MAX_RETAINED_JOBS, database_path: Path | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        max_retained_jobs: int = _MAX_RETAINED_JOBS,
+        database_path: Path | None = None,
+        poll_interval: Callable[[], int] = lambda: 60,
+    ) -> None:
         """Initialize a bounded job registry and restore durable history when configured."""
         if max_retained_jobs < 1:
             msg = "max_retained_jobs must be at least 1."
             raise ValueError(msg)
         self._max_retained_jobs = max_retained_jobs
+        self.poll_interval = poll_interval
         self._jobs: dict[str, _JobRecord] = {}
         self._job_order: list[str] = []
         self._server_locks: dict[str, asyncio.Lock] = {}
@@ -354,6 +364,7 @@ class VersionControlJobManager:
         initial_progress: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Queue a durable aggregate mutation serialized across every target server."""
+        poll_interval = self.poll_interval()
         self._ensure_database()
         self._prune_completed_jobs()
         normalized_servers = tuple(dict.fromkeys(server.strip() for server in servers if server.strip()))
@@ -410,6 +421,8 @@ class VersionControlJobManager:
             "resume_of": resume_of,
             "progress": dict(record.progress or {}),
             "poll_with": "get_config_deployment_job",
+            "poll_interval_seconds": poll_interval,
+            "poll_guidance": "Use the configured long poll; do not add a short repeated polling loop.",
         }
 
     async def get(
@@ -418,9 +431,17 @@ class VersionControlJobManager:
         job_id: str | None = None,
         limit: int = _DEFAULT_JOB_LIMIT,
         target: str | None = None,
+        wait_seconds: int = 0,
     ) -> dict[str, Any]:
         """Return one detailed job or a compact list of recent jobs."""
         self._ensure_database()
+        if (
+            isinstance(wait_seconds, bool)
+            or not isinstance(wait_seconds, int)
+            or not 0 <= wait_seconds <= MAX_JOB_POLL_INTERVAL_SECONDS
+        ):
+            msg = "wait_seconds must be an integer between 0 and 300."
+            raise ValueError(msg)
         if limit < 1 or limit > _MAX_JOB_LIMIT:
             msg = f"limit must be between 1 and {_MAX_JOB_LIMIT}."
             raise ValueError(msg)
@@ -430,7 +451,17 @@ class VersionControlJobManager:
         if job_id is not None:
             record = self._require_record(job_id.strip())
             normalized_target = target.strip() if target is not None else None
+            # Validate target before waiting. Progress alone does not end the wait:
+            # frequent progress updates must not recreate the client's tight loop.
+            record.as_dict(include_result=False, target=normalized_target)
+            if wait_seconds and record.status in {"queued", "running"}:
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(record.finished.wait(), timeout=wait_seconds)
             return record.as_dict(include_result=normalized_target is None, target=normalized_target)
+
+        if wait_seconds:
+            msg = "wait_seconds requires job_id."
+            raise ValueError(msg)
 
         records = [self._jobs[candidate] for candidate in reversed(self._job_order) if candidate in self._jobs][
             :_MAX_JOB_LIMIT
@@ -489,6 +520,7 @@ class VersionControlJobManager:
                         if "source_running" in record.progress:
                             record.progress["source_running"] = 0
                     self._persist(record)
+                record.finished.set()
 
     def _require_record(self, job_id: str) -> _JobRecord:
         record = self._jobs.get(job_id)

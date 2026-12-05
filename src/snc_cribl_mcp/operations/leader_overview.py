@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from asyncio import sleep
 from collections import Counter
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -310,7 +311,7 @@ async def _collect_group_statuses(  # ruff: ignore[complex-structure, too-many-r
             f"Transient {resource_type} status failure for group '{group_id}' on attempt "
             f"{attempt}/{STATUS_RETRY_ATTEMPTS}; retrying in {delay:.1f}s.",
         )
-        await asyncio.sleep(delay)
+        await sleep(delay)
 
     msg = "Unreachable status retry state."
     raise RuntimeError(msg)

@@ -50,20 +50,20 @@ def _construct_unique_mapping(
     for key_node, value_node in node_values:
         key = cast(
             "object",
-            loader.construct_object(key_node, deep=deep),  # pyright: ignore[reportUnknownMemberType]
+            loader.construct_object(key_node, deep=deep),
         )
         if key in result:
             msg = f"Duplicate YAML mapping key '{key}'."
             raise ValueError(msg)
         result[key] = cast(
             "object",
-            loader.construct_object(value_node, deep=deep),  # pyright: ignore[reportUnknownMemberType]
+            loader.construct_object(value_node, deep=deep),
         )
     return result
 
 
 _UniqueKeyLoader.add_constructor(
-    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
+    yaml.SafeLoader.DEFAULT_MAPPING_TAG,
     _construct_unique_mapping,
 )
 
@@ -220,7 +220,7 @@ class ConfigManifest(BaseModel):
 
     @property
     def deployment_groups(self) -> list[str]:
-        """Return all fleet/group selectors affected by this manifest."""
+        """All fleet/group selectors affected by this manifest."""
         return sorted({entry.group for entry in self.content} | {fleet.id for fleet in self.fleets})
 
     def canonical_payload(self) -> dict[str, Any]:
@@ -293,7 +293,7 @@ def _parse_manifest_bytes(raw: bytes) -> ConfigManifest:
     try:
         events = cast(
             "Iterable[Event]",
-            yaml.parse(text),  # pyright: ignore[reportUnknownMemberType]
+            yaml.parse(text),
         )
         if any(isinstance(event, AliasEvent) for event in events):
             msg = "YAML aliases are not allowed in configuration manifests."

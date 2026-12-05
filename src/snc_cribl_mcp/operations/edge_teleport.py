@@ -61,7 +61,8 @@ def _normalize_datacenter(datacenter: str) -> str:
         msg = "Datacenter is required."
         raise ValueError(msg)
 
-    for token in re.split(r"[^A-Za-z0-9]+", cleaned.lower()):
+    for match in re.finditer(r"[A-Za-z0-9]+", cleaned.lower()):
+        token = match.group(0)
         if len(token) >= DATACENTER_TOKEN_LENGTH and token[:DATACENTER_TOKEN_LENGTH].isalpha():
             return token[:DATACENTER_TOKEN_LENGTH]
 

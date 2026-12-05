@@ -69,7 +69,8 @@ class TokenManager:
             self._lock_loop = loop
         return self._lock
 
-    def _get_jwt_exp(self, token: str) -> datetime:
+    @staticmethod
+    def _get_jwt_exp(token: str) -> datetime:
         """Decode the exp claim from trusted Cribl-issued JWTs.
 
         Tokens are retrieved directly from the Cribl Control Plane via mutual
@@ -247,7 +248,13 @@ class TokenManager:
             response.raise_for_status()
             data = response.json()
 
+        if not isinstance(data, dict):
+            msg = "Cribl OAuth response must be a JSON object."
+            raise TypeError(msg)
         token = data.get("access_token")
+        if not isinstance(token, str) or not token.strip():
+            msg = "Cribl authentication succeeded but returned an empty or invalid access token."
+            raise RuntimeError(msg)
         expires_in_raw = data.get("expires_in")
         expires_in: int | None
         if expires_in_raw is None:

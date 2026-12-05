@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -46,7 +46,7 @@ def mock_ctx() -> Context:
     """Return a Context-like AsyncMock for tool logging."""
     ctx = MagicMock(spec=Context)
     ctx.info = AsyncMock()
-    return ctx
+    return cast("Context", ctx)
 
 
 @pytest.mark.asyncio
@@ -55,7 +55,7 @@ async def test_validate_resource_sync_tool_forwards_group_resource_arguments(moc
     impl = AsyncMock(return_value={"in_sync": True})
 
     app = _FakeApp()
-    register_validate_resource_sync(app, impl=impl)  # type: ignore[arg-type]
+    register_validate_resource_sync(app, impl=impl)  # ty: ignore[invalid-argument-type]
 
     result = await app.tools["validate_resource_sync"](
         mock_ctx,
@@ -90,7 +90,7 @@ async def test_validate_resource_sync_tool_rejects_group_selectors_for_groups(mo
     impl = AsyncMock(return_value={})
 
     app = _FakeApp()
-    register_validate_resource_sync(app, impl=impl)  # type: ignore[arg-type]
+    register_validate_resource_sync(app, impl=impl)  # ty: ignore[invalid-argument-type]
 
     with pytest.raises(ValueError, match="only apply to sources, destinations, pipelines, and routes"):
         await app.tools["validate_resource_sync"](
@@ -108,7 +108,7 @@ async def test_validate_resource_sync_tool_rejects_invalid_product_value(mock_ct
     impl = AsyncMock(return_value={})
 
     app = _FakeApp()
-    register_validate_resource_sync(app, impl=impl)  # type: ignore[arg-type]
+    register_validate_resource_sync(app, impl=impl)  # ty: ignore[invalid-argument-type]
 
     with pytest.raises(ValueError, match="product must be exactly 'stream' or 'edge'"):
         await app.tools["validate_resource_sync"](
@@ -116,7 +116,7 @@ async def test_validate_resource_sync_tool_rejects_invalid_product_value(mock_ct
             resource_kind="groups",
             source_server="golden.oak",
             target_server="cribl.cloud",
-            product="Stream",  # type: ignore[arg-type]
+            product="Stream",
         )
 
 
@@ -128,7 +128,7 @@ async def test_validate_resource_sync_tool_requires_source_group_for_group_scope
     impl = AsyncMock(return_value={})
 
     app = _FakeApp()
-    register_validate_resource_sync(app, impl=impl)  # type: ignore[arg-type]
+    register_validate_resource_sync(app, impl=impl)  # ty: ignore[invalid-argument-type]
 
     with pytest.raises(ValueError, match="source_group is required"):
         await app.tools["validate_resource_sync"](
@@ -147,7 +147,7 @@ async def test_validate_resource_sync_tool_forwards_group_scoped_resources(
     impl = AsyncMock(return_value={"in_sync": True})
 
     app = _FakeApp()
-    register_validate_resource_sync(app, impl=impl)  # type: ignore[arg-type]
+    register_validate_resource_sync(app, impl=impl)  # ty: ignore[invalid-argument-type]
 
     result = await app.tools["validate_resource_sync"](
         mock_ctx,
@@ -183,7 +183,7 @@ async def test_validate_resource_sync_tool_forwards_item_filters(mock_ctx: Conte
     impl = AsyncMock(return_value={"in_sync": False, "matched_count": 2})
 
     app = _FakeApp()
-    register_validate_resource_sync(app, impl=impl)  # type: ignore[arg-type]
+    register_validate_resource_sync(app, impl=impl)  # ty: ignore[invalid-argument-type]
 
     result = await app.tools["validate_resource_sync"](
         mock_ctx,

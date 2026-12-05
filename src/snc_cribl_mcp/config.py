@@ -29,6 +29,7 @@ CONFIG_PATH = Path(__file__).resolve().parents[2] / "config.toml"
 _ENV_PATTERN = re.compile(r"\$\{([A-Z0-9_]+)\}")
 _KEYRING_SERVICE_PREFIX = "snc-cribl-mcp"
 _DATACENTER_TOKEN_LENGTH = 3
+MAX_JOB_POLL_INTERVAL_SECONDS = 300
 
 logger = logging.getLogger("snc_cribl_mcp.config")
 
@@ -237,7 +238,8 @@ def _normalize_datacenter_selector(datacenter: str) -> str:
     """Normalize a datacenter selector to its three-letter token."""
     cleaned = _non_empty_string(datacenter)
     if cleaned is not None:
-        for token in re.split(r"[^A-Za-z0-9]+", cleaned.lower()):
+        for match in re.finditer(r"[A-Za-z0-9]+", cleaned.lower()):
+            token = match.group(0)
             if len(token) >= _DATACENTER_TOKEN_LENGTH and token[:_DATACENTER_TOKEN_LENGTH].isalpha():
                 return token[:_DATACENTER_TOKEN_LENGTH]
 
@@ -473,6 +475,26 @@ def state_database_path() -> Path:
     return (CONFIG_PATH.parent / ".snc-cribl-mcp" / "state.sqlite3").resolve()
 
 
+def job_poll_interval_seconds() -> int:
+    """Resolve the default job-status long poll without loading server credentials."""
+    configured: object = os.getenv("SNC_CRIBL_JOB_POLL_INTERVAL_SECONDS")
+    if configured is None:
+        defaults, _ = _load_config_sections()
+        configured = defaults.get("job_poll_interval_seconds", 60)
+    if isinstance(configured, bool) or not isinstance(configured, (int, str)):
+        msg = "job_poll_interval_seconds must be an integer between 0 and 300."
+        raise TypeError(msg)
+    try:
+        seconds = int(configured)
+    except ValueError as exc:
+        msg = "job_poll_interval_seconds must be an integer between 0 and 300."
+        raise ValueError(msg) from exc
+    if not 0 <= seconds <= MAX_JOB_POLL_INTERVAL_SECONDS:
+        msg = "job_poll_interval_seconds must be between 0 and 300."
+        raise ValueError(msg)
+    return seconds
+
+
 class CriblConfig(BaseModel):
     """Configuration values required to interact with a Cribl deployment."""
 
@@ -529,7 +551,7 @@ class CriblConfig(BaseModel):
 
     @property
     def base_url_str(self) -> str:
-        """Return the resolved base URL as a plain string."""
+        """The resolved base URL as a plain string."""
         return str(self.base_url)
 
     @classmethod

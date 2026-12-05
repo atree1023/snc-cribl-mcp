@@ -3,10 +3,9 @@
 Covers success paths, 404 handling per-group, and error propagation.
 """
 
-# pyright: reportPrivateUsage=false
-
 import json
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
@@ -41,7 +40,7 @@ def mock_ctx() -> Context:
     ctx = MagicMock(spec=Context)
     ctx.info = AsyncMock()
     ctx.warning = AsyncMock()
-    return ctx
+    return cast("Context", ctx)
 
 
 @pytest.mark.asyncio
@@ -70,9 +69,10 @@ async def test_collect_product_sources_success(mock_ctx: Context) -> None:
     async def list_async_side_effect(*_args: object, **kwargs: object) -> MagicMock:
         # Ensure correct kwargs are used
         assert "server_url" in kwargs
-        assert kwargs["server_url"].endswith("/m/g1") or kwargs["server_url"].endswith("/m/g2")  # type: ignore[index]
+        assert isinstance(kwargs["server_url"], str)
+        assert kwargs["server_url"].endswith("/m/g1") or kwargs["server_url"].endswith("/m/g2")
         assert "timeout_ms" in kwargs
-        if kwargs["server_url"].endswith("/m/g1"):  # type: ignore[index]
+        if kwargs["server_url"].endswith("/m/g1"):
             return resp_g1
         return resp_g2
 
@@ -526,7 +526,7 @@ async def test_collect_product_sources_legacy_sdk_raises_runtime_error(mock_ctx:
 
     with pytest.raises(RuntimeError, match=r"requires cribl-control-plane>=0\.11\.0\."):
         await collect_product_sources(
-            mock_client,  # type: ignore[arg-type]
+            mock_client,  # ty: ignore[invalid-argument-type]
             product=ProductsCore.STREAM,
             timeout_ms=10000,
             ctx=mock_ctx,

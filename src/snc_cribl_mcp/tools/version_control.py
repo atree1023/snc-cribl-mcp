@@ -1,7 +1,5 @@
 """MCP tools for Cribl configuration commits, deployments, and Git push."""
 
-# pyright: reportUnusedFunction=false
-
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
@@ -29,6 +27,7 @@ from .params import (
     JobId,
     JobListLimit,
     JobTarget,
+    JobWaitSeconds,
     LeaderDiffFilename,
     LeaderFiles,
     Push,
@@ -102,6 +101,7 @@ def register(  # ruff: ignore[complex-structure]
         description=(
             "Get Git working-tree and deployment status for Stream worker groups and Edge fleets. Returns branch, "
             "ahead/behind counts, conflicts, changed paths, committed and deployed versions, and rollout node counts. "
+            "Ordinary local/cribl/groups.yml changes are ignored in clean/dirty counts; conflicts remain visible. "
             "Use product='all' with no group to inspect every target; specify product and group for one target."
         ),
         annotations={
@@ -197,6 +197,8 @@ def register(  # ruff: ignore[complex-structure]
             "target='edge:fleet-id'/'stream:group-id' for fleet detail. "
             "Pass the job_id returned by a mutation execution for its final result, or omit job_id to list recent "
             "jobs. Job state, progress, target detail, and resumable request metadata survive MCP process restarts."
+            " Active jobs long-poll for the configured interval (default 60 seconds), returning early on completion. "
+            "Use wait_seconds to override; avoid repeated ten-second polling loops."
         ),
         annotations={
             "title": "Get configuration deployment job",
@@ -209,10 +211,12 @@ def register(  # ruff: ignore[complex-structure]
         job_id: JobId = None,
         limit: JobListLimit = 20,
         target: JobTarget = None,
+        wait_seconds: JobWaitSeconds = None,
     ) -> dict[str, Any]:
         """Get one deployment job or list recent jobs."""
         await ctx.info("Getting Cribl configuration deployment job status.")
-        return await job_manager.get(job_id=job_id, limit=limit, target=target)
+        wait = job_manager.poll_interval() if wait_seconds is None and job_id is not None else (wait_seconds or 0)
+        return await job_manager.get(job_id=job_id, limit=limit, target=target, wait_seconds=wait)
 
     @app.tool(
         name="commit_group_config",

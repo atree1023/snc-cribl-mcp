@@ -1,7 +1,5 @@
 """Unit tests for leader overview operation and MCP tool wrapper."""
 
-# pyright: reportPrivateUsage=false
-
 import json
 from collections.abc import Awaitable, Callable, Sequence
 from types import SimpleNamespace
@@ -92,7 +90,7 @@ def mock_ctx() -> Context:
     ctx.info = AsyncMock()
     ctx.warning = AsyncMock()
     ctx.error = AsyncMock()
-    return ctx
+    return cast("Context", ctx)
 
 
 async def _system_info_handler(request: httpx.Request) -> httpx.Response:
@@ -248,7 +246,7 @@ async def test_group_runtime_status_retries_transient_network_errors(
     request = httpx.Request("GET", "https://cribl.example/api/v1/m/fleet/sources/status")
     status_method = AsyncMock(side_effect=[httpx.ReadTimeout("", request=request), _Page([])])
     sleep = AsyncMock()
-    monkeypatch.setattr(leader_overview_module.asyncio, "sleep", sleep)
+    monkeypatch.setattr(leader_overview_module, "sleep", sleep)
 
     result = await leader_overview_module._collect_group_statuses(
         overview_ctx,
@@ -281,7 +279,7 @@ async def test_group_runtime_status_exhaustion_is_structured_and_nonempty(
     status_method = AsyncMock(
         side_effect=[httpx.ConnectError("", request=request) for _attempt in range(3)],
     )
-    monkeypatch.setattr(leader_overview_module.asyncio, "sleep", AsyncMock())
+    monkeypatch.setattr(leader_overview_module, "sleep", AsyncMock())
 
     result = await leader_overview_module._collect_group_statuses(
         overview_ctx,
@@ -413,7 +411,7 @@ async def test_leader_overview_tool_registers_and_invokes_dependencies(config: C
     )
 
     app = _FakeApp()
-    register_leader_overview(app, deps=deps)  # type: ignore[arg-type]
+    register_leader_overview(app, deps=deps)  # ty: ignore[invalid-argument-type]
 
     result = await app.tools["get_leader_overview"](mock_ctx, server="prod")
 

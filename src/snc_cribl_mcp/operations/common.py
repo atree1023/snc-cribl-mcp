@@ -96,7 +96,7 @@ def serialize_model(obj: object) -> dict[str, Any]:
     model_dump = getattr(obj, "model_dump", None)
     if callable(model_dump):
         try:
-            return model_dump(mode="json", exclude_none=True)  # type: ignore[call-arg]
+            return model_dump(mode="json", exclude_none=True)
         except (TypeError, ValueError) as exc:
             logger.warning(
                 "Failed to serialize model %s: %s",
@@ -346,7 +346,11 @@ def extract_group_id(group: dict[str, Any]) -> str | None:
         The group ID or None if not found.
 
     """
-    return group.get("id") or group.get("groupId")
+    for key in ("id", "groupId"):
+        value = group.get(key)
+        if isinstance(value, str) and value:
+            return value
+    return None
 
 
 async def handle_product_unavailable(

@@ -3,6 +3,10 @@
 [defaults]
 verify_ssl = true
 timeout_ms = 10_000
+# Long-poll interval for get_config_deployment_job (0-300 seconds). Completion
+# returns early. Per-call wait_seconds or SNC_CRIBL_JOB_POLL_INTERVAL_SECONDS
+# can override this; set the MCP client's tool timeout above the chosen wait.
+job_poll_interval_seconds = 60
 oauth_token_url = "https://login.cribl.cloud/oauth/token"
 oauth_audience = "https://api.cribl.cloud"
 # Optional shared macOS Keychain service name for on-prem passwords.

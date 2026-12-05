@@ -94,7 +94,7 @@ def mock_ctx() -> Context:
     """Return a Context-like mock."""
     ctx = MagicMock(spec=Context)
     ctx.info = AsyncMock()
-    return ctx
+    return cast("Context", ctx)
 
 
 def _build_client(config: CriblConfig, async_client: httpx.AsyncClient) -> MagicMock:
@@ -281,7 +281,7 @@ async def test_get_edge_info_tool_resolves_leader_from_datacenter(config: CriblC
     )
 
     app = _FakeApp()
-    register_edge_info(app, deps=deps)  # type: ignore[arg-type]
+    register_edge_info(app, deps=deps)  # ty: ignore[invalid-argument-type]
 
     result = await app.tools["get_edge_info"](
         mock_ctx,

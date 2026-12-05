@@ -1,7 +1,5 @@
 """MCP tools for parallel configuration-manifest workflows."""
 
-# pyright: reportUnusedFunction=false
-
 from __future__ import annotations
 
 from typing import Any, cast
@@ -11,6 +9,7 @@ from fastmcp import Context, FastMCP
 from ..models.config_manifest import delete_config_manifest, load_config_manifest, write_config_manifest
 from ..operations.config_manifest import (
     check_manifest_receipt_validity,
+    collect_manifest_git_status,
     execute_config_manifest_replication,
     execute_manifest_commit_deploy,
     plan_config_manifest_replication,
@@ -69,6 +68,28 @@ def register(  # ruff: ignore[complex-structure, too-many-statements]
     state_store: ManifestStateStore,
 ) -> None:
     """Register strict multi-leader manifest tools."""
+
+    @app.tool(
+        name="get_manifest_git_status",
+        description=(
+            "Read Git status for every target Leader and the groups/fleets selected by a schema-1 manifest in one call. "
+            "Includes affected Edge descendants, uncommitted changes and deployment state, with per-Leader errors. "
+            "Ordinary local/cribl/groups.yml changes are ignored in clean/changed counts; conflicts remain visible. "
+            "Mappings-only manifests report Leader status without selecting unrelated fleets. "
+            "The source Leader is not a target. Use concurrency to bound parallel Leader reads."
+        ),
+        annotations={"title": "Get manifest Git status", "readOnlyHint": True, "idempotentHint": True},
+    )
+    async def get_manifest_git_status(
+        ctx: Context,
+        manifest_path: ManifestPath,
+        *,
+        concurrency: ManifestConcurrency = None,
+        target: ManifestTarget = None,
+    ) -> dict[str, Any]:
+        """Read aggregate Git status for a manifest's target Leaders."""
+        await ctx.info("Reading Git status across manifest target Leaders.")
+        return await collect_manifest_git_status(manifest_path, concurrency=concurrency, target=target)
 
     @app.tool(
         name="write_manifest",
@@ -310,10 +331,11 @@ def register(  # ruff: ignore[complex-structure, too-many-statements]
     @app.tool(
         name="commit_and_deploy_manifest",
         description=(
-            "Plan or commit and deploy the groups and receipt-selected Leader provisioning files changed by an apply "
-            "receipt. Edge descendants are included in parent-before-child order so inherited changes are captured. "
-            "Leader provisioning files are committed before fleets; mappings-only manifests deploy no fleets. "
-            "push=true pushes once per successful Leader and returns per-Leader outcomes and API readback. "
+            "Plan or commit ALL pending changes on each target Leader, push to its configured remote, deploy the "
+            "manifest groups/fleets and affected Edge descendants in parent-before-child order, then commit and push "
+            "the resulting Leader deployment metadata. The initial global commit includes unrelated pending changes; "
+            "all are guarded by the reviewed plan. An apply receipt is required. Mappings-only manifests deploy no fleets. "
+            "push defaults to true; push=false disables both pushes. Initial push failure prevents deployment. "
             "Readback may be cached and does not independently verify remote synchronization. "
             "The operation refuses group or Leader-file diffs that no longer match the apply receipt. "
             f"{_PLAN_GUIDANCE}"
@@ -332,7 +354,7 @@ def register(  # ruff: ignore[complex-structure, too-many-statements]
         *,
         apply_job_id: DeployApplyJobId = None,
         apply_receipt_sha256: DeployApplyReceiptSha256 = None,
-        push: Push = False,
+        push: Push = True,
         dry_run: DryRun = True,
         expected_plan_sha256: ExpectedPlanSha256 = None,
         concurrency: ManifestConcurrency = None,

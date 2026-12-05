@@ -1,9 +1,9 @@
 # SNC Cribl MCP
 
-[![Python](https://img.shields.io/badge/python-3.14+-blue.svg)](https://www.python.org/downloads/)
+[![Python](https://img.shields.io/badge/python-3.15+-blue.svg)](https://www.python.org/downloads/)
 [![Ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://github.com/astral-sh/ruff)
 [![uv](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/uv/main/assets/badge/v0.json)](https://github.com/astral-sh/uv)
-[![Checked with pyright](https://microsoft.github.io/pyright/img/pyright_badge.svg)](https://microsoft.github.io/pyright/)
+[![ty](https://img.shields.io/badge/type%20checker-ty-blue)](https://docs.astral.sh/ty/)
 [![License: MIT-0](https://img.shields.io/badge/License-MIT--0-green.svg)](https://opensource.org/licenses/MIT-0)
 
 A Model Context Protocol (MCP) server that provides tools for querying Cribl deployments.
@@ -83,7 +83,7 @@ The server handles authentication with bearer tokens, manages token refresh auto
 
 **Prerequisites:**
 
-- Python 3.14 or higher
+- Python 3.15 or higher
 - [uv](https://github.com/astral-sh/uv) package manager (required)
 - Access to a Cribl deployment with valid credentials
 
@@ -455,8 +455,8 @@ options: {overwrite: true, on_drift: abort}
 The content objects and mapping ruleset must exist on the source. Fleet declarations create the same IDs
 on each target. Apply preflight requires the affected Leader files to have no pre-existing changes.
 After applying, the durable receipt guards their complete diffs along with every affected fleet diff.
-`commit_and_deploy_manifest` reviews and commits only those exact Leader files, then deploys fleets in
-inheritance order. A manifest containing only `fleet_mappings` does not deploy any fleets.
+`commit_and_deploy_manifest` reviews and commits all pending changes on each target Leader, pushes,
+then deploys the selected fleets in inheritance order and commits/pushes deployment metadata. A manifest containing only `fleet_mappings` does not deploy any fleets.
 
 Set `isSearch` and `streamtags` directly in fleet declarations; no follow-up group copy is needed.
 `configVersion`, `git`, and `lookupDeployments` are deployment state and are not creation inputs.
@@ -488,16 +488,27 @@ committing or deploying. Provide exactly one of `apply_job_id` or `apply_receipt
 Commits and deploys a prior manifest application across its successful target leaders.
 
 - **Receipt gate:** Requires either the replication `apply_job_id` or `apply_receipt_sha256`. Every group diff must still match the durable post-apply receipt before planning and again before execution.
-- **Scope:** Commits manifest groups and receipt-guarded provisioning files (`local/cribl/groups.yml` and/or `local/cribl/fleet-mappings.yml`). Selected Leader files are committed first, then fleet config and deployment metadata. Mappings-only manifests commit their Leader file without deploying unrelated fleets. For Edge, the full fleet hierarchy is validated before selecting manifest fleets and affected descendants in parent-first order. Ancestors outside that scope are checked for pending configuration and included in the plan's drift guard, but are not committed or deployed. Child-only manifests can proceed when those ancestors are already committed and deployed.
-- **Review contract:** Dry-run and execution use a separate commit/deploy `plan_sha256`, keeping replication approval distinct from deployment approval. Plans expose ordered per-fleet actions, `push_action`, and Leader blocker paths. Targets run concurrently, while each leader's hierarchy remains serialized.
-- **Progress and outcomes:** Progress uses `unit: fleets` and reports the current leader, product, fleet, and phase while preserving parent-before-child order. `on_drift="skip"` applies to receipt, group/fleet, and Leader `groups.yml` blockers; skipped leaders produce `partial_skip`, not `partial_failure`. `push=false` is carried through both plan and execution and is guarded against an unexpected inner push request.
-- **Remote push:** `push=true` pushes once after each Leader's commit/deploy succeeds; a failed Leader does not prevent successful peers from pushing. The aggregate result includes `push_summary` and a capped `push_results` preview. Target detail records API push success separately from `verification` (`api_reports_synced`, `api_reports_ahead`, `api_reports_divergence`, or `unavailable`). Cribl can cache Git status after a successful push, so readback does not trigger another push or turn API success into failure. `remote_sync_verified=false` explicitly distinguishes this readback from an independent remote check.
+- **Scope:** The initial global Leader commit includes **all pending changes**, including changes outside the manifest. Its complete diff and explicit file list are guarded by the reviewed plan. Deployment is limited to manifest groups/fleets and affected Edge descendants, in parent-first order. Mappings-only manifests deploy no fleets. External ancestors must already be committed and deployed.
+- **Sequence:** Global Leader commit → initial remote push → deploy selected immutable versions → commit Leader `local/cribl/groups.yml` → final remote push. Empty commits and pushes with no pending work are skipped. An initial commit/push failure prevents deployment. After a partial deployment failure, metadata for successful deployments is still committed and pushed; the result remains a partial failure.
+- **Review contract:** Dry-run and execution use a separate commit/deploy `plan_sha256`. Plans expose the global change preview, complete digests, ordered deployment actions, and push phases. Target Leaders run concurrently. Ordinary `groups.yml` edits do not create an uncommitted-status blocker; receipt and complete mutation-diff guards remain enforced.
+- **Progress and outcomes:** Progress uses `unit: fleets`. `on_drift="skip"` skips stale Leaders; skipped Leaders produce `partial_skip`. The final result and per-Leader detail distinguish initial and final commit/push outcomes. A failed Leader does not prevent peers from completing.
+- **Remote push:** Defaults to `push=true`; `push=false` disables both pushes. Each push uses the Leader's configured remote. `initial_push_summary` reports initial pushes and `push_summary` reports overall push outcomes. Per-Leader detail exposes `initial_push` and `final_push` separately. API readback may be cached; `remote_sync_verified=false` indicates that it is not an independent remote check.
+
+#### `get_manifest_git_status`
+
+Reads Leader Git status and the groups/fleets selected by an existing schema-1 manifest across all target Leaders in one call:
+
+```json
+{"manifest_path": "wave.yaml", "concurrency": 5}
+```
+
+Includes affected Edge descendants, partial errors, and per-Leader results. The source Leader is excluded. Use `target` to narrow the result to one manifest target. Mappings-only manifests return Leader status without expanding to unrelated fleets. Ordinary `local/cribl/groups.yml` changes are excluded from clean/dirty counts and reported in `ignored_paths`; conflicts and other paths remain visible.
 
 #### `get_group_git_status`
 
 Reports Git and deployment state for one or all Stream worker groups and Edge fleets/subfleets.
 
-- **Returns:** Branch and ahead/behind state, conflicts, committed and deployed versions, and current rollout node counts. Changed paths are capped at 25 entries and include `changed_count`, `changed_paths_truncated`, and a digest of the complete path set.
+- **Returns:** Branch and ahead/behind state, conflicts, committed and deployed versions, and current rollout node counts. Ordinary `local/cribl/groups.yml` changes are ignored in clean/dirty counts; conflicts remain visible. Changed paths are capped at 25 entries and include `changed_count`, `changed_paths_truncated`, and a digest of the complete path set.
 
 #### `get_group_git_diff`
 
@@ -514,7 +525,9 @@ Use it when a plan is blocked by pre-existing Leader deployment metadata, or set
 
 #### `get_config_deployment_job`
 
-Polls an asynchronous manifest replication, commit, deploy, or Git push execution.
+Waits for or inspects an asynchronous manifest replication, commit, deploy, or Git push execution.
+
+- **Check interval:** With `job_id`, waits up to `[defaults].job_poll_interval_seconds` (60 seconds by default), returning early when the job finishes or fails. `SNC_CRIBL_JOB_POLL_INTERVAL_SECONDS` overrides the setting; per-call `wait_seconds` overrides both (0-300 seconds). Use `wait_seconds=0` for an immediate snapshot. Cancellation or a wait timeout does not cancel the mutation. Set the MCP client's tool timeout above the chosen wait. There is no need for a separate ten-second polling loop.
 
 - **With `job_id`:** Returns queued/running/completed/failed/interrupted state, aggregate progress, and the bounded final result when available. Generic pollers must inspect `progress.unit`: replication uses `items`, while manifest commit/deploy and `commit_and_deploy_all` use `fleets`. Add `target` for durable per-target detail; a known target that has not started returns `status: pending` rather than an error.
 - **Without `job_id`:** Lists recent jobs without embedding every final result.
@@ -601,6 +614,7 @@ snc_cribl_mcp/
 │   │   ├── sources.py        # Source collection helpers
 │   │   ├── destinations.py   # Destination collection helpers
 │   │   ├── pipelines.py      # Pipeline collection helpers
+│   │   ├── pipeline_api.py   # Lossless pipeline JSON transport
 │   │   ├── routes.py         # Route collection helpers
 │   │   ├── breakers.py       # Event breaker collection helpers
 │   │   ├── lookups.py        # Lookup collection helpers
@@ -649,6 +663,15 @@ snc_cribl_mcp/
 
 ## Development
 
+The validated toolchain is Python 3.15, FastMCP 4.2.7, cribl-control-plane 0.14.0,
+Astral ty 1.2.0, and Ruff 0.17.6. Use `uv sync --locked` to reproduce it.
+Generated SDK minor versions need contract and live-tool validation before adoption.
+See the [December 2026 dependency review](docs/dependency-review-2026-12-05.md) for findings and validation boundaries.
+
+Pipeline reads and writes preserve raw JSON through the SDK-owned HTTP client because
+SDK 0.14 has incomplete function schemas that can silently discard configuration.
+This also covers Pack pipeline inspection and follows pagination to exhaustion.
+
 ### Running Tests
 
 ```bash
@@ -666,12 +689,18 @@ uv run pytest tests/unit/test_server.py
 
 ```bash
 # Type checking
-uv run pyright
+uv run ty check
 
 # Linting and formatting
 uv run ruff check
 uv run ruff format
 ```
+
+`ty check` covers both `src` and `tests`, with warnings treated as failures.
+Use scoped `# ty: ignore[rule-name]` comments only for deliberate invalid-input tests
+or test doubles. Ruff keeps its correctness and security checks enabled; the
+explicit exceptions in `pyproject.toml` allow concise Google-style docstrings,
+pytest callbacks, and existing workflow orchestration complexity.
 
 ### Adding a New Tool
 
@@ -699,7 +728,7 @@ Contributions are welcome! Here's how to get started:
 2. Create a feature branch (`git checkout -b feature/amazing-feature`).
 3. Make your changes and add tests.
 4. Run the test suite (`uv run pytest`).
-5. Run type checking and linting (`uv run pyright && uv run ruff check`).
+5. Run type checking and linting (`uv run ty check && uv run ruff check`).
 6. Commit your changes with a descriptive message.
 7. Push to your branch (`git push origin feature/amazing-feature`).
 8. Open a Pull Request.

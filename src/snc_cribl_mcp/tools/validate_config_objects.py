@@ -1,7 +1,5 @@
 """MCP tool: validate_config_objects."""
 
-# pyright: reportUnusedFunction=false
-
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable

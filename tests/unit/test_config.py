@@ -1,7 +1,5 @@
 """Unit tests for config.toml parsing and validation helpers."""
 
-# pyright: reportPrivateUsage=false
-
 from __future__ import annotations
 
 import textwrap
@@ -678,3 +676,22 @@ def test_validate_credentials_on_prem_with_client_creds() -> None:
             client_id="id",
             client_secret="secret",
         )
+
+
+@pytest.mark.parametrize("configured", [0, 60, 300])
+async def test_job_poll_interval_from_defaults_and_environment(monkeypatch: pytest.MonkeyPatch, configured: int) -> None:
+    """Environment overrides defaults, without resolving per-server credentials."""
+    monkeypatch.delenv("SNC_CRIBL_JOB_POLL_INTERVAL_SECONDS", raising=False)
+    monkeypatch.setattr(config_module, "_load_config_sections", lambda: ({"job_poll_interval_seconds": configured}, {}))
+    assert config_module.job_poll_interval_seconds() == configured
+    monkeypatch.setenv("SNC_CRIBL_JOB_POLL_INTERVAL_SECONDS", "90")
+    assert config_module.job_poll_interval_seconds() == 90
+
+
+@pytest.mark.parametrize("configured", [True, 1.5, -1, 301, "invalid"])
+def test_invalid_job_poll_interval_is_rejected(monkeypatch: pytest.MonkeyPatch, configured: object) -> None:
+    """Bad polling settings must fail clearly instead of creating a tight loop."""
+    monkeypatch.delenv("SNC_CRIBL_JOB_POLL_INTERVAL_SECONDS", raising=False)
+    monkeypatch.setattr(config_module, "_load_config_sections", lambda: ({"job_poll_interval_seconds": configured}, {}))
+    with pytest.raises((ValueError, TypeError), match="job_poll_interval_seconds"):
+        config_module.job_poll_interval_seconds()

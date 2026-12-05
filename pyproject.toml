@@ -62,6 +62,11 @@ ignore = [
   "relative-imports", # relative-imports - allowed within package
   "too-many-arguments",
   "too-many-positional-arguments",
+  # Keep concise Google-style summaries; validate documented sections when present.
+  "docstring-missing-returns",
+  "docstring-missing-yields",
+  "docstring-missing-exception",
+  "docstring-extraneous-exception", # exceptions may propagate from called helpers
 ]
 preview = true
 
@@ -74,7 +79,31 @@ preview = true
   "private-member-access", # private member access allowed in tests
   "unused-function-argument", # unused function arguments allowed in tests (fixtures)
   "unused-method-argument", # unused method arguments allowed in tests (fixtures)
+  "no-self-use", # pytest groups tests in classes without instance state
+  "unused-async", # async test doubles preserve the API they replace
+  "import-private-name", # unit tests exercise internal helpers
 ]
+# Existing workflow orchestration keeps related state and error boundaries together.
+"src/snc_cribl_mcp/operations/common.py" = ["too-many-statements-in-try-clause"]
+"src/snc_cribl_mcp/operations/config_manifest.py" = ["too-many-locals", "too-many-statements-in-try-clause"]
+# Manifest orchestration shares internal Git primitives with version_control.
+"src/snc_cribl_mcp/operations/manifest_git.py" = ["private-member-access", "too-many-statements-in-try-clause"]
+"src/snc_cribl_mcp/operations/git_diff.py" = ["too-many-locals"]
+"src/snc_cribl_mcp/operations/sync.py" = ["too-many-locals", "too-many-statements-in-try-clause"]
+"src/snc_cribl_mcp/operations/validation_errors.py" = ["too-many-locals", "too-many-statements-in-try-clause"]
+"src/snc_cribl_mcp/operations/version_control.py" = [
+  "too-many-locals", "too-many-statements-in-try-clause", "too-many-boolean-expressions",
+]
+"src/snc_cribl_mcp/tools/packs.py" = ["too-many-statements-in-try-clause"]
+"tests/unit/test_version_control.py" = ["too-many-locals"]
+"tests/unit/test_list_breakers_tool.py" = ["too-many-locals"]
+"tests/unit/test_list_lookups_tool.py" = ["too-many-locals"]
+
+[tool.ty.src]
+include = ["src", "tests"]
+
+[tool.ty.terminal]
+error-on-warning = true
 
 [tool.ty.rules]
 dynamic-function-decorator-return = "error"
