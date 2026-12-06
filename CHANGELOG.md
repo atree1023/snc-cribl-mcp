@@ -22,6 +22,13 @@ All notable changes to snc-cribl-mcp will be documented in this file.
 - Fixed `get_manifest_git_status` failing with "inherits from unknown fleet" when a manifest selects a subfleet without its parent.
 - Fixed `get_config_objects` reading every group and fleet before filtering: `group_id` now restricts collection to that group or fleet.
 
+### Route replication — 2026-12-05
+
+- Fixed routes failing with `RoutesSDK.get_async() got an unexpected keyword argument 'id'` in `copy_resource_config` (at `inspect_target`), `replicate_group_config`, `validate_config_manifest`, and `replicate_config_manifest`. SDK 0.14 fixes the routing-table id inside its request models, so the generic `id` and `id_param` arguments no longer bind; route updates and appends carried the same mismatch behind the failing read.
+- Routes are now read, replaced, and appended over direct HTTP, like pipelines. The SDK's route-group model has no `disabled` field, so a round trip through it silently re-enabled a disabled route group on the target and hid that difference from validation. Validation and copy plans now compare every stored routing-table field.
+- `list_routes`, `get_config_objects`, and the `cribl://routes` resource read the routing table over the same direct HTTP path and now show whether a route group is disabled. Output is unchanged for tables without route groups.
+- Added contract tests that run the generic create, read, update, delete, and deploy paths for groups, sources, and destinations against the installed SDK's real method signatures. Plain mocks accept any keyword argument and could not detect this drift.
+
 ### Dependency compatibility — 2026-12-05
 
 - Validated FastMCP 4.2.7, cribl-control-plane 0.14.0, Python 3.15.2, Astral ty 1.2.0, and Ruff 0.17.6.

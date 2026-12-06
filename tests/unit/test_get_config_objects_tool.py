@@ -152,6 +152,7 @@ async def test_get_config_objects_tool_rejects_unregistered_kind(
     [
         ("breakers", "collect_product_breakers"),
         ("lookups", "collect_product_lookups"),
+        ("routes", "collect_product_routes"),
     ],
 )
 async def test_get_config_objects_tool_passes_security_to_direct_http_collectors(
@@ -160,7 +161,7 @@ async def test_get_config_objects_tool_passes_security_to_direct_http_collectors
     deps: SimpleNamespace,
     mock_ctx: Context,
 ) -> None:
-    """Breakers and lookups should receive the security object for HTTP fallback collectors."""
+    """Breakers, lookups, and routes should receive the security object for direct HTTP collectors."""
     security = Security(bearer_auth="fake-token")
     token_manager = deps.get_token_manager.return_value
     token_manager.get_security.return_value = security

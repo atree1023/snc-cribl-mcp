@@ -26,6 +26,7 @@ def register(app: FastMCP, *, deps: SimpleNamespace) -> None:
         collector=deps.collect_product_routes,
         section_name="routes",
         log_message="Listing Cribl Stream and Edge routes across all groups.",
+        requires_security=True,
     )
 
     @app.tool(

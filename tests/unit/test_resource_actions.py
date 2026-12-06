@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import json
 from types import SimpleNamespace
-from typing import Any, cast
-from unittest.mock import AsyncMock, MagicMock
+from typing import TYPE_CHECKING, Any, cast
+from unittest.mock import AsyncMock, MagicMock, create_autospec
 
 import httpx
 import pytest
@@ -24,6 +24,9 @@ from snc_cribl_mcp.operations.resource_actions import (
     list_resource,
     update_resource,
 )
+
+if TYPE_CHECKING:
+    from cribl_control_plane import CriblControlPlane
 
 
 def _make_response(*items: dict[str, Any]) -> MagicMock:
@@ -102,33 +105,39 @@ async def test_update_resource_groups_normalizes_aliases() -> None:
 
 
 @pytest.mark.asyncio
-async def test_append_resource_routes_uses_request_body() -> None:
-    """Route appends should send only the route list as request_body."""
-    client = MagicMock()
-    client.sdk_configuration = MagicMock(server_url="https://cribl.example.com/api/v1")
-    client.routes.append_async = AsyncMock(return_value=_make_response({"id": "default"}))
+async def test_append_resource_routes_posts_route_list() -> None:
+    """Route appends should POST only the route list to the routing table's append endpoint."""
+    requests: list[httpx.Request] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json={"items": [{"id": "default"}], "count": 1})
 
     item: dict[str, Any] = {
         "id": "default",
-        "routes": [{"id": "r1", "name": "route 1", "filter": "true"}],
+        "routes": [{"id": "r1", "name": "route 1", "filter": "true", "description": None}],
         "comments": [],
         "groups": {},
     }
-    await append_resource(
-        client,
-        "routes",
-        item_id="default",
-        item=item,
-        timeout_ms=1500,
-        group_id="default",
-    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as http_client:
+        client = MagicMock()
+        client.sdk_configuration = MagicMock(server_url="https://cribl.example.com/api/v1", async_client=http_client)
+        appended = await append_resource(
+            client,
+            "routes",
+            item_id="default",
+            item=item,
+            timeout_ms=1500,
+            group_id="default",
+            security=Security(bearer_auth="token"),
+        )
 
-    client.routes.append_async.assert_awaited_once()
-    assert client.routes.append_async.await_args is not None
-    kwargs = client.routes.append_async.await_args.kwargs
-    assert kwargs["id"] == "default"
-    assert kwargs["request_body"] == item["routes"]
-    assert kwargs["server_url"] == "https://cribl.example.com/api/v1/m/default"
+    assert appended == [{"id": "default"}]
+    assert [(request.method, str(request.url)) for request in requests] == [
+        ("POST", "https://cribl.example.com/api/v1/m/default/routes/default/append")
+    ]
+    assert requests[0].headers["authorization"] == "Bearer token"
+    assert json.loads(requests[0].content) == [{"id": "r1", "name": "route 1", "filter": "true"}]
 
 
 @pytest.mark.asyncio
@@ -156,8 +165,8 @@ async def test_deploy_group_passes_version_and_lookups() -> None:
     assert kwargs["lookups"] == lookups
 
 
-def test_canonicalize_resource_item_routes_matches_update_shape() -> None:
-    """Route canonicalization should preserve the update payload shape without id_param."""
+def test_canonicalize_resource_item_routes_keeps_table_shape() -> None:
+    """Route canonicalization should keep the routing-table shape reviewed plans were digested with."""
     item: dict[str, Any] = {
         "id": "default",
         "routes": [{"id": "default", "name": "default", "filter": "true"}],
@@ -165,7 +174,32 @@ def test_canonicalize_resource_item_routes_matches_update_shape() -> None:
         "groups": {},
     }
 
-    assert canonicalize_resource_item("routes", item) == item
+    canonical = canonicalize_resource_item("routes", item)
+
+    assert canonical == item
+    assert list(canonical) == ["id", "routes", "comments", "groups"]
+
+
+def test_canonicalize_resource_item_routes_defaults_and_preserves_fields() -> None:
+    """Absent comments/groups equal empty ones, and no stored field is dropped from comparison."""
+    bare: dict[str, Any] = {"id": "default", "routes": [{"id": "default", "final": True, "description": None}]}
+    rich: dict[str, Any] = {
+        "id": "default",
+        "futureTableField": {"keep": True},
+        "groups": {"grp": {"name": "Group", "index": 0, "disabled": True}},
+        "comments": [{"id": "c1", "comment": "note", "index": 0, "groupId": "grp"}],
+        "routes": [{"id": "r1", "final": False, "groupId": "grp", "clones": [{"a": "b"}]}],
+    }
+
+    assert canonicalize_resource_item("routes", bare) == {
+        "id": "default",
+        "routes": [{"id": "default", "final": True}],
+        "comments": [],
+        "groups": {},
+    }
+    canonical = canonicalize_resource_item("routes", rich)
+    assert canonical == rich
+    assert canonical["groups"]["grp"]["disabled"] is True
 
 
 def test_build_sdk_capability_matrix_reflects_route_and_group_special_cases() -> None:
@@ -174,7 +208,10 @@ def test_build_sdk_capability_matrix_reflects_route_and_group_special_cases() ->
 
     assert matrix["groups"]["deploy"] is True
     assert matrix["groups"]["create"] is True
+    assert matrix["routes"]["transport"] == "http"
     assert matrix["routes"]["append"] is True
+    assert matrix["routes"]["get"] is True
+    assert matrix["routes"]["update"] is True
     assert matrix["routes"]["create"] is False
     assert matrix["routes"]["delete"] is False
     assert matrix["variables"]["transport"] == "http"
@@ -424,6 +461,9 @@ def test_payload_builders_reject_unsupported_shapes() -> None:
 
     with pytest.raises(ValueError, match="Update is not supported"):
         resource_actions_module._build_update_kwargs(cast("Any", "lookups"), "lookup.csv", {"id": "lookup.csv"})
+
+    with pytest.raises(ValueError, match="Update is not supported"):
+        resource_actions_module._build_update_kwargs("routes", "default", {"id": "default", "routes": []})
 
 
 def test_private_resource_helpers_reject_unsupported_shapes() -> None:
@@ -754,3 +794,185 @@ async def test_lookup_upload_requires_content_and_filename_response() -> None:
                 group_id="default",
                 security=security,
             )
+
+
+_ROUTES_URL = "https://cribl.example.com/api/v1/m/default/routes"
+_ROUTE_TABLE: dict[str, Any] = {
+    "id": "default",
+    "groups": {"grp": {"name": "Group", "description": "grouped", "disabled": True, "index": 0}},
+    "comments": [{"id": "c1", "comment": "note", "index": 0, "groupId": "grp"}],
+    "routes": [
+        {
+            "id": "rich",
+            "name": "rich",
+            "final": False,
+            "disabled": True,
+            "pipeline": "main",
+            "description": "every field",
+            "enableOutputExpression": True,
+            "outputExpression": "`default`",
+            "filter": "source=='lab'",
+            "clones": [{"cloned": "yes"}],
+            "output": "default",
+            "groupId": "grp",
+            "fieldUnknownToTheSdk": {"keep": [1, 2]},
+        },
+        {"id": "default", "name": "default", "final": True, "pipeline": "main", "filter": "true", "output": "default"},
+    ],
+}
+
+
+@pytest.mark.asyncio
+async def test_direct_http_routes_round_trip_is_lossless() -> None:
+    """Routes should be read and replaced over direct HTTP without dropping any stored field."""
+    requests: list[httpx.Request] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json={"items": [_ROUTE_TABLE], "count": 1})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as http_client:
+        client = MagicMock()
+        client.sdk_configuration = MagicMock(server_url="https://cribl.example.com/api/v1", async_client=http_client)
+        security = Security(bearer_auth="token")
+
+        listed = await list_resource(client, "routes", timeout_ms=1000, group_id="default", security=security)
+        fetched = await get_resource(
+            client, "routes", item_id="default", timeout_ms=1000, group_id="default", security=security
+        )
+        updated = await update_resource(
+            client,
+            "routes",
+            item_id="default",
+            item=fetched,
+            timeout_ms=1000,
+            group_id="default",
+            security=security,
+        )
+
+    assert listed == [_ROUTE_TABLE]
+    assert fetched == _ROUTE_TABLE
+    assert updated == [_ROUTE_TABLE]
+    assert [(request.method, str(request.url)) for request in requests] == [
+        ("GET", _ROUTES_URL),
+        ("GET", f"{_ROUTES_URL}/default"),
+        ("PATCH", f"{_ROUTES_URL}/default"),
+    ]
+    assert _request_json(requests[2]) == _ROUTE_TABLE
+    client.routes.get_async.assert_not_called()
+    client.routes.update_async.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_direct_http_routes_missing_table_raises_http_404() -> None:
+    """An unknown routing table should surface Cribl's 404 so callers can treat it as missing."""
+    transport = httpx.MockTransport(lambda _request: httpx.Response(404, json={"message": "Item not found"}))
+    async with httpx.AsyncClient(transport=transport) as http_client:
+        client = MagicMock()
+        client.sdk_configuration = MagicMock(server_url="https://cribl.example.com/api/v1", async_client=http_client)
+
+        with pytest.raises(httpx.HTTPStatusError) as excinfo:
+            await get_resource(
+                client,
+                "routes",
+                item_id="other",
+                timeout_ms=1000,
+                group_id="default",
+                security=Security(bearer_auth="token"),
+            )
+
+    assert excinfo.value.response.status_code == httpx.codes.NOT_FOUND
+
+
+@pytest.mark.asyncio
+async def test_routes_require_direct_http_security() -> None:
+    """Routes should refuse to run without bearer security instead of falling back to the SDK."""
+    client = MagicMock()
+    client.sdk_configuration = MagicMock(server_url="https://cribl.example.com/api/v1")
+
+    with pytest.raises(ValueError, match="requires direct HTTP security"):
+        await get_resource(client, "routes", item_id="default", timeout_ms=1000, group_id="default")
+    with pytest.raises(ValueError, match="requires direct HTTP security"):
+        await append_resource(client, "routes", item_id="default", item=_ROUTE_TABLE, timeout_ms=1000, group_id="default")
+
+
+_SDK_KINDS: list[resource_actions_module.ResourceKind] = [
+    kind for kind, spec in resource_actions_module.RESOURCE_SPECS.items() if spec.transport == "sdk"
+]
+_SDK_CONTRACT_ITEMS: dict[str, dict[str, Any]] = {
+    "groups": {"id": "default", "description": "Default", "isFleet": False, "onPrem": True},
+    "sources": {"id": "in_http", "type": "http", "port": 10080},
+    "destinations": {"id": "out_hec", "type": "splunk_hec", "url": "https://example.com"},
+}
+
+
+def _autospec_sdk_client() -> SimpleNamespace:
+    """Build a client whose components enforce the method signatures of the installed SDK.
+
+    Plain mocks accept any keyword argument, so they cannot notice a generated SDK release renaming or
+    removing one. Autospecced components raise ``TypeError`` exactly as the real SDK would.
+    """
+    components: dict[str, Any] = {}
+    for kind in _SDK_KINDS:
+        client_attr = resource_actions_module.RESOURCE_SPECS[kind].client_attr
+        assert client_attr is not None
+        component = create_autospec(getattr(resource_actions_module._DUMMY_CLIENT, client_attr))
+        for method_name in resource_actions_module._METHOD_NAME_BY_ACTION.values():
+            if hasattr(component, method_name):
+                getattr(component, method_name).return_value = _make_response({"id": "item"})
+        components[client_attr] = component
+    return SimpleNamespace(
+        sdk_configuration=SimpleNamespace(server_url="https://cribl.example.com/api/v1"),
+        **components,
+    )
+
+
+def test_resource_specs_match_the_installed_sdk_surface() -> None:
+    """Every SDK-backed action must exist on the installed SDK; HTTP kinds must not name a component."""
+    assert set(_SDK_KINDS) == {"groups", "sources", "destinations"}
+    for kind, spec in resource_actions_module.RESOURCE_SPECS.items():
+        if spec.transport == "http":
+            assert spec.client_attr is None, kind
+            assert spec.endpoint_path, kind
+            continue
+        assert spec.client_attr is not None, kind
+        component = getattr(resource_actions_module._DUMMY_CLIENT, spec.client_attr)
+        for action in spec.supported_actions:
+            assert hasattr(component, resource_actions_module._METHOD_NAME_BY_ACTION[action]), (kind, action)
+
+
+def test_autospec_sdk_client_rejects_arguments_the_sdk_does_not_accept() -> None:
+    """The contract harness itself must fail on a signature mismatch, or it would guard nothing."""
+    client = _autospec_sdk_client()
+
+    with pytest.raises(TypeError, match="unexpected keyword argument"):
+        client.sources.get_async(id="in_http", id_param="in_http")
+    with pytest.raises(TypeError, match="missing a required"):
+        client.groups.get_async(id="default")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", _SDK_KINDS)
+async def test_sdk_backed_actions_bind_to_installed_sdk_signatures(kind: resource_actions_module.ResourceKind) -> None:
+    """Each generic action must pass only arguments the installed SDK method accepts."""
+    client = cast("CriblControlPlane", _autospec_sdk_client())
+    spec = resource_actions_module.RESOURCE_SPECS[kind]
+    item = _SDK_CONTRACT_ITEMS[kind]
+    item_id = str(item["id"])
+    scope: Any = {"product": ProductsCore.STREAM} if spec.scope == "product" else {"group_id": "default"}
+
+    assert spec.supported_actions >= {"create", "delete", "get", "list", "update"}
+    assert await list_resource(client, kind, timeout_ms=1000, **scope) == [{"id": "item"}]
+    assert await get_resource(client, kind, item_id=item_id, timeout_ms=1000, **scope) == {"id": "item"}
+    assert await create_resource(client, kind, item=item, timeout_ms=1000, **scope) == [{"id": "item"}]
+    assert await update_resource(client, kind, item_id=item_id, item=item, timeout_ms=1000, **scope) == [{"id": "item"}]
+    assert await delete_resource(client, kind, item_id=item_id, timeout_ms=1000, **scope) == [{"id": "item"}]
+    if spec.supports("deploy"):
+        deployed = await deploy_group(
+            client,
+            product=ProductsCore.STREAM,
+            group_id=item_id,
+            version="abc1234",
+            timeout_ms=1000,
+        )
+        assert deployed == [{"id": "item"}]

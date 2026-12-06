@@ -1126,6 +1126,7 @@ async def copy_resource_config(  # ruff: ignore[complex-structure, too-many-bran
                         item=source_item,
                         timeout_ms=target.config.timeout_ms,
                         group_id=_require_resolved_target_group_id(resolved_target_group_id),
+                        security=await _resolved_security(target),
                     )
                     action = "appended"
                 else:

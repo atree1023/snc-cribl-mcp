@@ -9,9 +9,11 @@ from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
 from cribl_control_plane.errors import CriblControlPlaneError
 from cribl_control_plane.models.productscore import ProductsCore
+from cribl_control_plane.models.security import Security
 from fastmcp import Context
 
 from snc_cribl_mcp.config import CriblConfig
@@ -68,7 +70,7 @@ def mock_ctx() -> Context:
 @pytest.mark.asyncio
 async def test_list_routes_tool_success(deps_base: SimpleNamespace, mock_ctx: Context) -> None:
     """The tool should aggregate routes across products and return formatted JSON."""
-    token_manager = SimpleNamespace(get_security=AsyncMock(return_value=object()))
+    token_manager = SimpleNamespace(get_security=AsyncMock(return_value=Security(bearer_auth="fake-token")))
 
     mock_client = MagicMock()
     groups_resp_stream = MagicMock(items=[MagicMock()])
@@ -80,20 +82,22 @@ async def test_list_routes_tool_success(deps_base: SimpleNamespace, mock_ctx: Co
         return groups_resp_stream if product == ProductsCore.STREAM else groups_resp_edge
 
     mock_client.groups.list_async = AsyncMock(side_effect=groups_list_async)
-    mock_client.sdk_configuration = MagicMock(server_url=deps_base.config.base_url_str)
 
-    resp_g1 = MagicMock(items=[MagicMock()], count=1)
-    resp_g1.items[0].model_dump.return_value = {"name": "r1"}
-    resp_e1 = MagicMock(items=[MagicMock(), MagicMock()], count=2)
-    resp_e1.items[0].model_dump.return_value = {"name": "r2"}
-    resp_e1.items[1].model_dump.return_value = {"name": "r3"}
+    tables = {
+        "/api/v1/m/g1/routes": {"id": "default", "routes": [{"id": "r1"}]},
+        "/api/v1/m/e1/routes": {
+            "id": "default",
+            "groups": {"grp": {"name": "Group", "index": 0, "disabled": True}},
+            "routes": [{"id": "r2", "groupId": "grp"}, {"id": "r3"}],
+        },
+    }
 
-    async def routes_list_async(*_args: object, **kwargs: dict[str, object]) -> MagicMock:
-        srv_url = str(kwargs.get("server_url", ""))
-        assert srv_url.endswith(("/m/g1", "/m/e1"))
-        return resp_g1 if srv_url.endswith("/m/g1") else resp_e1
+    def _handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers["authorization"] == "Bearer fake-token"
+        return httpx.Response(200, json={"items": [tables[request.url.path]], "count": 1})
 
-    mock_client.routes = MagicMock(list_async=AsyncMock(side_effect=routes_list_async))
+    http_client = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
+    mock_client.sdk_configuration = MagicMock(server_url=deps_base.config.base_url_str, async_client=http_client)
 
     mock_cm = MagicMock()
     mock_cm.__aenter__ = AsyncMock(return_value=mock_client)
@@ -112,6 +116,7 @@ async def test_list_routes_tool_success(deps_base: SimpleNamespace, mock_ctx: Co
     assert "list_routes" in app.tools
 
     raw = await app.tools["list_routes"](mock_ctx)
+    await http_client.aclose()
     data = raw
 
     routes = cast("dict[str, Any]", data["routes"])
@@ -122,7 +127,11 @@ async def test_list_routes_tool_success(deps_base: SimpleNamespace, mock_ctx: Co
     stream = cast("dict[str, Any]", routes["stream"])
     edge = cast("dict[str, Any]", routes["edge"])
     assert stream["total_count"] == 1
-    assert edge["total_count"] == 2
+    assert edge["total_count"] == 1
+    assert stream["groups"][0]["items"] == [tables["/api/v1/m/g1/routes"]]
+    edge_table = edge["groups"][0]["items"][0]
+    assert [route["id"] for route in edge_table["routes"]] == ["r2", "r3"]
+    assert edge_table["groups"]["grp"]["disabled"] is True
 
 
 @pytest.mark.asyncio
@@ -131,7 +140,7 @@ async def test_list_routes_tool_handles_unavailable_product(
     mock_ctx: Context,
 ) -> None:
     """If groups listing is 404 for a product, it should mark that product unavailable."""
-    token_manager = SimpleNamespace(get_security=AsyncMock(return_value=object()))
+    token_manager = SimpleNamespace(get_security=AsyncMock(return_value=Security(bearer_auth="fake-token")))
 
     mock_client = MagicMock()
     groups_resp_stream = MagicMock(items=[MagicMock()])
@@ -144,10 +153,10 @@ async def test_list_routes_tool_handles_unavailable_product(
         raise api_error_404
 
     mock_client.groups.list_async = AsyncMock(side_effect=groups_list_async)
-    mock_client.sdk_configuration = MagicMock(server_url=deps_base.config.base_url_str)
-    empty_resp = MagicMock(items=[])
-    empty_resp.count = None
-    mock_client.routes = MagicMock(list_async=AsyncMock(return_value=empty_resp))
+    http_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _request: httpx.Response(200, json={"items": [], "count": 0}))
+    )
+    mock_client.sdk_configuration = MagicMock(server_url=deps_base.config.base_url_str, async_client=http_client)
 
     mock_cm = MagicMock()
     mock_cm.__aenter__ = AsyncMock(return_value=mock_client)
@@ -165,6 +174,7 @@ async def test_list_routes_tool_handles_unavailable_product(
     register_list_routes(app, deps=deps)  # ty: ignore[invalid-argument-type]
 
     raw = await app.tools["list_routes"](mock_ctx)
+    await http_client.aclose()
     data = raw
 
     routes = cast("dict[str, Any]", data["routes"])

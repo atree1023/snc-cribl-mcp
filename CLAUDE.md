@@ -73,6 +73,7 @@ uv run ty check                             # then type check
 - Prefer SDK Pack subresources for `sources`, `destinations`, and `routes`; use read-only direct HTTP against `/p/{pack}/...` for Pack knowledge/settings categories that are missing from the installed SDK.
 - SDK 0.14 list responses can wrap counted payloads under `result`; exhaust `next()` through the shared pagination helper for top-level Packs, Pack subresources, nodes, groups, and version-control target discovery.
 - SDK 0.14 has incomplete pipeline function schemas that can discard nested config (for example, `local_search_datatype_schema_mapper`). Keep group and Pack pipeline reads and pipeline writes on the lossless `operations/pipeline_api.py` HTTP path, using the SDK-owned client and bearer security. Preserve every page, arbitrary fields, and explicit null values; do not restore generated pipeline serialization without round-trip contract tests.
+- SDK 0.14 fixes the routing-table id inside its request models (`routes.get_async()` takes no `id`, `update_async` has no `id_param`, `append_async` has no `id`), and its route-group model has no `disabled` field. Keep routes on the direct HTTP transport in `operations/resource_actions.py` (`GET`/`PATCH /m/{group}/routes/default`, `POST .../routes/default/append`): a routes update replaces the whole table, so an SDK round trip silently re-enables a disabled route group. Route comparison treats absent `comments`/`groups` as empty and compares every other stored field. `list_routes`, `get_config_objects`, and `cribl://routes` read the same endpoint through `collect_items_via_http`, so `collect_product_routes` takes `security` like the breaker, lookup, and variable collectors.
 - SDK `versions.commits.push_async` returns `CountedString` with string items. Successful completion of the SDK call signals push success; preserve raised errors and discard the unused raw output without model-item serialization.
 - Manifest/all-target and standalone pushes return one post-push API status observation separately from mutation success. Cached ahead counts or failed observations do not trigger retries or imply push failure. `remote_sync_verified=false` reflects that this is not an independent remote check.
 - The `cribl-control-plane` SDK is a Preview feature, and generated minor releases can contain breaking model and response changes. `pyproject.toml` allows `>=0.14.0`; when `uv.lock` moves to a new SDK minor line, give it the same contract and live-tool validation pass before relying on it.
@@ -83,7 +84,7 @@ uv run ty check                             # then type check
 - `get_leader_overview` is the compact operational summary path for leader health, Cribl version, Stream/Edge node counts, active groups/fleets, and source/destination runtime status. It retries transient per-group status reads with bounded backoff and distinguishes exhausted transient failures from permanent errors. It uses SDK surfaces where available and direct `/system/info` HTTP only for leader version until the Python SDK exposes that endpoint.
 - `get_edge_info` is the Edge teleport path. It resolves the leader from the three-letter datacenter token in hosts such as `cribl01.fra0` when `server` is omitted, resolves the Edge node GUID via SDK node inventory, then calls direct HTTP under `/w/{nodeId}` for undocumented teleport endpoints.
 - `validate_config_objects` wraps the existing sync validation path with semantic comparison so environment identity differences are visible but non-blocking. Group-scoped reads explicitly report `config_scope: effective`; semantic counts split true missing objects from response-limited `not_evaluated` objects.
-- Keep using SDK-backed collectors when available; use direct HTTP collectors for unsupported SDK endpoints such as breakers, lookups, and variables.
+- Keep using SDK-backed collectors when available; use direct HTTP collectors for unsupported SDK endpoints such as breakers, lookups, and variables, and for routes, where the SDK model drops a stored field.
 - Semantic validation should preserve target-local identity values such as hostnames, endpoint server lists, generated IDs, credential references, and volatile metadata.
 
 **Cross-leader mutation workflows:**
@@ -168,6 +169,7 @@ Follow this checklist:
 - Use `pytest-asyncio` (mode=auto configured in pyproject.toml)
 - Use `pytest-httpx` to mock all Cribl API calls
 - Never make real HTTP calls in tests
+- `MagicMock`/`AsyncMock` SDK clients accept any keyword argument, so they cannot see a generated SDK release rename or drop one. Cover SDK-backed call paths with a contract test that autospecs the installed SDK component (`create_autospec(client.<component>)`), as `test_resource_actions.py` does for the generic CRUD layer.
 - Place tests in `tests/unit/test_<module>.py` mirroring source structure
 
 **Example mock pattern:**

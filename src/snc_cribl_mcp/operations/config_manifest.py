@@ -750,6 +750,7 @@ async def _write_target(  # ruff: ignore[complex-structure, too-many-branches, t
                         item=source_item,
                         timeout_ms=target.config.timeout_ms,
                         group_id=group_id,
+                        security=await target.get_security(),
                     )
                     action = "appended"
                 elif _compare_items(kind, item_id, source_item, target_item)["status"] == "in_sync":

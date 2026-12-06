@@ -65,9 +65,9 @@ CONFIG_OBJECT_CATALOG: dict[ConfigObjectKind, ConfigObjectCatalogEntry] = {
     "routes": ConfigObjectCatalogEntry(
         kind="routes",
         scope="group",
-        sdk_preferred=True,
-        requires_security=False,
-        description="Configured routing tables.",
+        sdk_preferred=False,
+        requires_security=True,
+        description="Configured routing tables from the lossless direct API path.",
     ),
     "breakers": ConfigObjectCatalogEntry(
         kind="breakers",

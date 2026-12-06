@@ -115,6 +115,7 @@ def register(app: FastMCP, *, deps: SimpleNamespace) -> None:  # ruff: ignore[co
                 for collector in (
                     getattr(deps, "collect_product_breakers", None),
                     getattr(deps, "collect_product_lookups", None),
+                    getattr(deps, "collect_product_routes", None),
                     getattr(deps, "collect_product_variables", None),
                 )
                 if collector is not None

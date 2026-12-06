@@ -143,6 +143,8 @@ async def test_get_routes_resource(mock_deps: SimpleNamespace) -> None:
     data = cast("dict[str, Any]", result)
     assert "routes" in data
     mock_deps.collect_product_routes.assert_called_once()
+    call_args = mock_deps.collect_product_routes.call_args
+    assert call_args.kwargs["security"] == "token"
 
 
 @pytest.mark.asyncio

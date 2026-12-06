@@ -109,11 +109,16 @@ RESOURCE_SPECS: dict[ResourceKind, ResourceSpec] = {
         transport="http",
         endpoint_path="pipelines",
     ),
+    # Routes stay on direct HTTP: SDK 0.14 fixes the routing-table id inside its request models (so the
+    # generic id arguments no longer bind) and its route-group model has no ``disabled`` field, which a
+    # whole-table update would silently reset on the target.
     "routes": ResourceSpec(
         kind="routes",
-        client_attr="routes",
+        client_attr=None,
         scope="group",
         supported_actions=frozenset({"append", "get", "list", "update"}),
+        transport="http",
+        endpoint_path="routes",
     ),
     "breakers": ResourceSpec(
         kind="breakers",
@@ -234,25 +239,24 @@ def _build_update_kwargs(kind: ResourceKind, item_id: str, item: dict[str, Any])
         return {"id": item_id, "input_": clean_item}
     if kind == "destinations":
         return {"id": item_id, "output": clean_item}
-    if kind == "routes":
-        return {
-            "id_param": item_id,
-            "id": str(clean_item.get("id", item_id)),
-            "routes": cast("list[dict[str, Any]]", clean_item.get("routes", [])),
-            "comments": cast("list[dict[str, Any]]", clean_item.get("comments", [])),
-            "groups": cast("dict[str, Any]", clean_item.get("groups", {})),
-        }
     msg = f"Update is not supported for resource kind '{kind}'."
     raise ValueError(msg)
 
 
-def _build_append_kwargs(item_id: str, item: dict[str, Any]) -> dict[str, Any]:
-    """Build SDK append kwargs for route collections."""
-    clean_item = cast("dict[str, Any]", _strip_none_and_copy(item))
-    return {
-        "id": item_id,
-        "request_body": cast("list[dict[str, Any]]", clean_item.get("routes", [])),
+def _routes_table_payload(clean_item: dict[str, Any]) -> dict[str, Any]:
+    """Return the comparable shape of a routing table.
+
+    Cribl omits ``comments`` and ``groups`` when they are empty, so both default to empty values here to
+    keep an absent key equal to an empty one. Any other top-level key is preserved for comparison.
+    """
+    payload: dict[str, Any] = {
+        "id": str(clean_item["id"]),
+        "routes": cast("list[dict[str, Any]]", clean_item.get("routes", [])),
+        "comments": cast("list[dict[str, Any]]", clean_item.get("comments", [])),
+        "groups": cast("dict[str, Any]", clean_item.get("groups", {})),
     }
+    payload.update({key: value for key, value in clean_item.items() if key not in payload})
+    return payload
 
 
 def canonicalize_resource_item(kind: ResourceKind, item: dict[str, Any]) -> dict[str, Any]:  # ruff: ignore[too-many-return-statements]
@@ -268,9 +272,7 @@ def canonicalize_resource_item(kind: ResourceKind, item: dict[str, Any]) -> dict
         volatile_lookup_keys = {"_content", "_content_type", "pendingTask", "rows"}
         return {key: value for key, value in clean_item.items() if key not in volatile_lookup_keys}
     if kind == "routes":
-        compare_payload = _build_update_kwargs(kind, str(clean_item["id"]), clean_item)
-        compare_payload.pop("id_param", None)
-        return compare_payload
+        return _routes_table_payload(clean_item)
     if kind == "groups":
         return _build_create_kwargs(kind, clean_item)
     if kind == "sources":
@@ -378,7 +380,7 @@ async def _direct_request_json(
     url: str,
     security: Security,
     timeout_ms: int,
-    json_body: dict[str, Any] | None = None,
+    json_body: dict[str, Any] | list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Perform a direct JSON request through the SDK-owned HTTP client."""
     response = await _http_client(client).request(
@@ -756,20 +758,25 @@ async def append_resource(
     item: dict[str, Any],
     timeout_ms: int,
     group_id: str,
+    security: Security | None = None,
 ) -> list[dict[str, Any]]:
-    """Append route definitions to an existing route set."""
+    """Append the item's route definitions to the end of an existing routing table."""
     spec = get_resource_spec(kind)
     if not spec.supports("append"):
         msg = f"Append is not supported for resource kind '{kind}'."
         raise ValueError(msg)
 
-    component = _component(client, kind)
-    method = getattr(component, _METHOD_NAME_BY_ACTION["append"])
-    response = await method(
-        **_base_call_kwargs(client, spec, timeout_ms=timeout_ms, group_id=group_id),
-        **_build_append_kwargs(item_id, item),
+    http_spec = _require_http_spec(kind)
+    clean_item = cast("dict[str, Any]", _strip_none_and_copy(item))
+    payload = await _direct_request_json(
+        client,
+        method="POST",
+        url=f"{_direct_item_url(client, http_spec, group_id, item_id)}/append",
+        security=_require_security(kind, security),
+        timeout_ms=timeout_ms,
+        json_body=cast("list[dict[str, Any]]", clean_item.get("routes", [])),
     )
-    return _serialize_items(response, context=f"{kind} append response")
+    return _response_items(payload)
 
 
 async def delete_resource(

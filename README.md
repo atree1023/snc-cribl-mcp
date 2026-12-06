@@ -254,7 +254,7 @@ Lists all configured pipelines across all groups and products.
 
 Lists all configured routes across all groups and products.
 
-- **Returns:** JSON containing routes organized by product and group, including route IDs, names, filters, destinations, and referenced pipelines.
+- **Returns:** JSON containing each group's routing table organized by product and group: routes with their IDs, names, filters, destinations, and referenced pipelines, plus route groups (including whether a group is disabled) and comments. Read over direct HTTP so no stored field is dropped.
 
 #### `list_breakers`
 
@@ -336,6 +336,7 @@ Copies groups, sources, destinations, pipelines, routes, breakers, lookups, or v
 - **Returns:** Dry-run plans describe would-create, would-update, would-append, skip, unsupported, and failed actions and include a content-addressed `plan_sha256`. Semantically identical targets are skipped without an API write; real updates include bounded added, changed, and removed config-path summaries so YAML key-order normalization cannot hide functional drift. Execution results report the matching `executed_plan_sha256` plus created, updated, appended, skipped, unsupported, and failed items. For group-scoped resources, both responses include the requested selectors and resolved group IDs.
 - **Safe execution:** The tool defaults to `dry_run=true`. Review the plan, then pass its exact `plan_sha256` as `expected_plan_sha256` with `dry_run=false`. Source or target config drift causes execution to stop before any write.
 - **Subset matching:** Use `item_pattern` for wildcard boolean selectors like `oodp-* but not oodp-source-*`, `item_regex` for regex selectors, and the explicit exclude filters to plan or copy only selected IDs.
+- **Routes:** The routing table (`item_id` `default`) is read, replaced, or appended as one object over direct HTTP, so route groups (including a disabled group), comments, and every stored route field are preserved. `append_routes=true` adds the source routes to the end of the target table instead of replacing it.
 - **Post-copy validation:** Batch copies re-list the target scope after all writes and compare the same list representation used by `validate_resource_sync` and `validate_config_objects`, avoiding false drift from list-versus-detail response differences.
 
 #### `validate_resource_sync`
