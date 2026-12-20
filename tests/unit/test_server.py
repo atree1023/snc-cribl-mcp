@@ -8,6 +8,7 @@ Tests cover:
 - MCP tool execution
 """
 
+import asyncio
 import json
 import signal
 import textwrap
@@ -764,6 +765,54 @@ class TestListGroupsTool:
             # Should be a dict
             assert isinstance(data, dict)
             assert "groups" in data
+
+    @pytest.mark.asyncio
+    async def test_list_groups_runs_products_concurrently_and_preserves_order(self) -> None:
+        """list_groups_impl must collect STREAM and EDGE concurrently in deterministic key order."""
+        mock_ctx = MagicMock(spec=Context)
+        mock_ctx.info = AsyncMock()
+        mock_ctx.warning = AsyncMock()
+
+        barrier = asyncio.Barrier(2)
+        edge_finished = asyncio.Event()
+
+        async def mock_list_async(product: ProductsCore, timeout_ms: int) -> MagicMock:
+            _ = timeout_ms
+            await asyncio.wait_for(barrier.wait(), timeout=1.0)
+            if product == ProductsCore.STREAM:
+                await asyncio.wait_for(edge_finished.wait(), timeout=1.0)
+            else:
+                edge_finished.set()
+            group = MagicMock()
+            group.model_dump.return_value = {"id": f"{product.value}-g1"}
+            return MagicMock(items=[group], count=1)
+
+        mock_client = MagicMock()
+        mock_client.groups.list_async = AsyncMock(side_effect=mock_list_async)
+
+        mock_context_manager = AsyncMock()
+        mock_context_manager.__aenter__.return_value = mock_client
+        mock_context_manager.__aexit__.return_value = None
+
+        config = CriblConfig(
+            url="https://cribl.example.com/api/v1",
+            username="user",
+            password="pass",
+        )
+
+        with (
+            patch("snc_cribl_mcp.server.CriblConfig.resolve", return_value=config),
+            patch("snc_cribl_mcp.server.get_token_manager") as mock_get_token_manager,
+            patch("snc_cribl_mcp.server.create_control_plane", return_value=mock_context_manager),
+        ):
+            mock_get_token_manager.return_value = SimpleNamespace(
+                get_security=AsyncMock(return_value=Security(bearer_auth="test-token"))
+            )
+            data = await list_groups_impl(mock_ctx)
+
+        assert list(data["groups"].keys()) == ["stream", "edge"]
+        assert data["groups"]["stream"]["status"] == "ok"
+        assert data["groups"]["edge"]["status"] == "ok"
 
 
 class TestModuleConstants:

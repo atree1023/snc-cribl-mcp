@@ -1265,3 +1265,33 @@ class TestGroupScope:
 
         list_method.assert_not_awaited()
         assert result == {"status": "ok", "total_count": 0, "groups": []}
+
+    async def test_sdk_collection_reuses_prefetched_group_ids_without_listing_groups(self) -> None:
+        """Passing pre-fetched group_ids skips list_groups_minimal completely."""
+        coll_ctx, mock_client = self._context(None)
+        mock_client.groups.list_async = AsyncMock()
+        item = MagicMock()
+        item.model_dump.return_value = {"id": "src1"}
+        list_method = AsyncMock(return_value=MagicMock(items=[item], count=1, spec=["items", "count"]))
+
+        result = await collect_items_via_sdk(coll_ctx, list_method, group_ids=["g1", "g2"])
+
+        mock_client.groups.list_async.assert_not_awaited()
+        assert [call.kwargs["server_url"] for call in list_method.await_args_list] == [
+            "https://cribl.example.com/m/g1",
+            "https://cribl.example.com/m/g2",
+        ]
+        assert result["status"] == "ok"
+        assert result["total_count"] == 2
+
+    async def test_sdk_collection_with_empty_prefetched_group_ids_returns_empty(self) -> None:
+        """Passing empty group_ids returns an empty ok result without issuing any API calls."""
+        coll_ctx, mock_client = self._context(None)
+        mock_client.groups.list_async = AsyncMock()
+        list_method = AsyncMock()
+
+        result = await collect_items_via_sdk(coll_ctx, list_method, group_ids=[])
+
+        mock_client.groups.list_async.assert_not_awaited()
+        list_method.assert_not_awaited()
+        assert result == {"status": "ok", "total_count": 0, "groups": []}
