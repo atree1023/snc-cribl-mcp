@@ -14,7 +14,7 @@ from cribl_control_plane.errors import CriblControlPlaneError, ResponseValidatio
 from cribl_control_plane.models import Security
 from cribl_control_plane.models.productscore import ProductsCore
 from fastmcp import Context
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from snc_cribl_mcp.operations.common import (
     HTTP_NOT_FOUND,
@@ -632,6 +632,88 @@ class TestCollectItemsViaSdk:
         mock_ctx.error.assert_called_once()
         mock_list_method.assert_not_called()
 
+    async def test_redacts_secrets_in_ctx_error_for_sdk_group_validation_error(self) -> None:
+        """Group-listing SDK validation errors must emit redacted ctx.error notifications."""
+        secret = "CANARY-COMMON-SDK-GROUP-SECRET-999"
+        body = f'{{"items": [{{"apiKey": "{secret}"}}]}}'
+
+        class _Item(BaseModel):
+            id: str
+
+        class _Body(BaseModel):
+            items: list[_Item]
+
+        class _Envelope(BaseModel):
+            body: _Body
+
+        with pytest.raises(ValidationError) as exc_info:
+            _Envelope.model_validate({"body": {"items": [{"apiKey": secret}]}})
+
+        exc = ResponseValidationError(
+            message="Validation failed",
+            raw_response=MagicMock(status_code=200),
+            cause=exc_info.value,
+            body=body,
+        )
+        exc.__cause__ = exc_info.value
+        assert secret in str(exc)
+
+        coll_ctx, mock_client, mock_ctx = self._create_collection_context()
+        mock_ctx.error = AsyncMock()
+        mock_client.groups.list_async = AsyncMock(side_effect=exc)
+
+        group_result = await collect_items_via_sdk(coll_ctx, AsyncMock())
+
+        assert group_result["status"] == "validation_error"
+        assert "[REDACTED]" in group_result["errors"][0]["actual_value"]
+        mock_ctx.error.assert_awaited_once()
+        group_log = mock_ctx.error.call_args.args[0]
+        assert secret not in group_log
+        assert "groups" in group_log
+
+    async def test_redacts_secrets_in_ctx_error_for_sdk_item_validation_error(self) -> None:
+        """Per-group SDK item validation errors must emit redacted ctx.error notifications."""
+        secret = "CANARY-COMMON-SDK-ITEM-SECRET-999"
+        body = f'{{"items": [{{"apiKey": "{secret}"}}]}}'
+
+        class _Item(BaseModel):
+            id: str
+
+        class _Body(BaseModel):
+            items: list[_Item]
+
+        class _Envelope(BaseModel):
+            body: _Body
+
+        with pytest.raises(ValidationError) as exc_info:
+            _Envelope.model_validate({"body": {"items": [{"apiKey": secret}]}})
+
+        exc = ResponseValidationError(
+            message="Validation failed",
+            raw_response=MagicMock(status_code=200),
+            cause=exc_info.value,
+            body=body,
+        )
+        exc.__cause__ = exc_info.value
+        assert secret in str(exc)
+
+        coll_ctx, mock_client, mock_ctx = self._create_collection_context()
+        mock_ctx.error = AsyncMock()
+        mock_group_response = MagicMock()
+        mock_group = MagicMock()
+        mock_group.model_dump.return_value = {"id": "group1"}
+        mock_group_response.items = [mock_group]
+        mock_client.groups.list_async = AsyncMock(return_value=mock_group_response)
+
+        item_result = await collect_items_via_sdk(coll_ctx, AsyncMock(side_effect=exc))
+
+        assert item_result["status"] == "validation_error"
+        assert "[REDACTED]" in item_result["errors"][0]["actual_value"]
+        mock_ctx.error.assert_awaited_once()
+        item_log = mock_ctx.error.call_args.args[0]
+        assert secret not in item_log
+        assert "group1" in item_log
+
     async def test_handles_response_validation_error_on_items(self) -> None:
         """Returns validation error when fetching group items fails validation."""
         coll_ctx, mock_client, mock_ctx = self._create_collection_context()
@@ -1060,6 +1142,45 @@ class TestCollectItemsViaHttp:
         assert result["status"] == "validation_error"
         # When cause is not ValidationError, errors list should be empty
         assert result["errors"] == []
+
+    async def test_redacts_secrets_in_ctx_error_for_http_group_validation_error(self) -> None:
+        """HTTP collector group listing validation errors must emit redacted ctx.error notifications."""
+        secret = "CANARY-COMMON-HTTP-SECRET-888"
+        body = f'{{"items": [{{"password": "{secret}"}}]}}'
+
+        class _Item(BaseModel):
+            id: str
+
+        class _Body(BaseModel):
+            items: list[_Item]
+
+        class _Envelope(BaseModel):
+            body: _Body
+
+        with pytest.raises(ValidationError) as exc_info:
+            _Envelope.model_validate({"body": {"items": [{"password": secret}]}})
+
+        exc = ResponseValidationError(
+            message="Validation failed",
+            raw_response=MagicMock(status_code=200),
+            cause=exc_info.value,
+            body=body,
+        )
+        exc.__cause__ = exc_info.value
+        assert secret in str(exc)
+
+        http_ctx, mock_client, mock_ctx = self._create_http_context()
+        mock_ctx.error = AsyncMock()
+        mock_client.groups.list_async = AsyncMock(side_effect=exc)
+
+        result = await collect_items_via_http(http_ctx)
+
+        assert result["status"] == "validation_error"
+        assert "[REDACTED]" in result["errors"][0]["actual_value"]
+        mock_ctx.error.assert_awaited_once()
+        logged = mock_ctx.error.call_args.args[0]
+        assert secret not in logged
+        assert "groups" in logged
 
 
 class TestGroupScope:

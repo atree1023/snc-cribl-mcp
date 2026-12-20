@@ -8,9 +8,11 @@ Tests cover:
 - MCP tool execution
 """
 
+import json
 import signal
 import textwrap
-from collections.abc import Generator
+from collections.abc import AsyncGenerator, Generator
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,10 +21,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
+from cribl_control_plane import CriblControlPlane
 from cribl_control_plane.errors import CriblControlPlaneError, ResponseValidationError
 from cribl_control_plane.models import Security
 from cribl_control_plane.models.productscore import ProductsCore
-from fastmcp import Context
+from fastmcp import Client, Context
+from fastmcp.client.logging import LogMessage
 from pydantic import BaseModel, ValidationError
 
 import snc_cribl_mcp.config as config_module
@@ -850,3 +854,115 @@ class TestAppLifespan:
         assert pooled.is_closed
         # Calling the exported helper after lifespan exit should be a safe no-op.
         await aclose_http_clients()
+
+
+class TestValidationErrorNotificationRedaction:
+    """Regression tests ensuring MCP error notifications never leak sensitive fields."""
+
+    @pytest.mark.asyncio
+    async def test_collect_product_groups_redacts_secrets_in_ctx_error(self) -> None:
+        """collect_product_groups must emit a redacted ctx.error notification on SDK schema drift."""
+        secret = "CANARY-GROUP-SECRET-65432"
+        raw_body = json.dumps({"count": 1, "items": [{"apiKey": secret}]})
+
+        class _StrictGroupItem(BaseModel):
+            id: str
+
+        class _StrictGroupsBody(BaseModel):
+            items: list[_StrictGroupItem]
+
+        class _StrictGroupsEnvelope(BaseModel):
+            body: _StrictGroupsBody
+
+        with pytest.raises(ValidationError) as exc_info:
+            _StrictGroupsEnvelope.model_validate({"body": {"items": [{"apiKey": secret}]}})
+
+        mock_client = MagicMock(spec=CriblControlPlane)
+        mock_client.groups = MagicMock()
+        validation_exc = ResponseValidationError(
+            "Response validation failed",
+            httpx.Response(200, request=httpx.Request("GET", "https://cribl.example/api/v1/products/stream/groups")),
+            exc_info.value,
+            raw_body,
+        )
+        validation_exc.__cause__ = exc_info.value
+        assert secret in str(validation_exc)
+        mock_client.groups.list_async = AsyncMock(side_effect=validation_exc)
+
+        mock_ctx = MagicMock(spec=Context)
+        mock_ctx.info = AsyncMock()
+        mock_ctx.warning = AsyncMock()
+        mock_ctx.error = AsyncMock()
+
+        result = await collect_product_groups(
+            mock_client,
+            product=ProductsCore.STREAM,
+            timeout_ms=10_000,
+            ctx=mock_ctx,
+        )
+
+        assert result["status"] == "validation_error"
+        assert "[REDACTED]" in result["errors"][0]["actual_value"]
+        mock_ctx.error.assert_awaited_once()
+        logged = mock_ctx.error.call_args.args[0]
+        assert secret not in logged
+        assert "groups" in logged
+        assert "stream" in logged
+
+    @pytest.mark.asyncio
+    async def test_list_groups_mcp_client_redacts_secret_in_output_and_log_notifications(self) -> None:
+        """End-to-end FastMCP client check for schema-invalid groups response containing an apiKey."""
+        canary = "CANARY-SECRET-APIKEY-98765"
+        captured_logs: list[str] = []
+
+        async def log_handler(message: LogMessage) -> None:
+            captured_logs.append(f"{message.level}: {message.data}")
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/products/stream/groups"):
+                return httpx.Response(
+                    200,
+                    json={"count": 1, "items": [{"apiKey": canary}]},
+                    request=request,
+                )
+            if request.url.path.endswith("/products/edge/groups"):
+                return httpx.Response(200, json={"count": 0, "items": []}, request=request)
+            return httpx.Response(404, json={"message": "Not found"}, request=request)
+
+        config = CriblConfig(
+            url="https://cribl.example.com/api/v1",
+            username="user",
+            password="pass",
+        )
+        security = Security(bearer_auth="test-token")
+        mock_http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        sdk_client = CriblControlPlane(
+            server_url=config.base_url_str,
+            security=security,
+            async_client=mock_http_client,
+        )
+        token_manager = MagicMock()
+        token_manager.get_security = AsyncMock(return_value=security)
+
+        @asynccontextmanager
+        async def _fake_control_plane(_cfg: CriblConfig, *, security: Security) -> AsyncGenerator[CriblControlPlane]:
+            _ = security
+            yield sdk_client
+
+        try:
+            with (
+                patch("snc_cribl_mcp.server.CriblConfig.resolve", return_value=config),
+                patch("snc_cribl_mcp.server.get_token_manager", return_value=token_manager),
+                patch("snc_cribl_mcp.server.create_control_plane", side_effect=_fake_control_plane),
+            ):
+                async with Client(app, log_handler=log_handler) as client:
+                    tool_result = await client.call_tool("list_groups", {})
+        finally:
+            await mock_http_client.aclose()
+
+        result_text = str(tool_result)
+        assert "validation_error" in result_text
+        assert "[REDACTED]" in result_text
+        assert canary not in result_text
+        assert any("SDK validation error for groups in stream" in entry for entry in captured_logs)
+        assert all(canary not in entry for entry in captured_logs)

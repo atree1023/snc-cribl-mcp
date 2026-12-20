@@ -9,17 +9,13 @@ from cribl_control_plane.errors import CriblControlPlaneError, ResponseValidatio
 from cribl_control_plane.models.configgroup import ConfigGroup
 from cribl_control_plane.models.productscore import ProductsCore
 from fastmcp import Context
-from pydantic import ValidationError
 
 from .common import (
     HTTP_NOT_FOUND,
     collect_paginated_sdk_response_items,
     exception_detail,
 )
-from .validation_errors import (
-    format_validation_error_response,
-    parse_validation_error,
-)
+from .validation_errors import report_response_validation_error
 
 logger = logging.getLogger("snc_cribl_mcp.operations.groups")
 
@@ -54,16 +50,12 @@ async def collect_product_groups(
             timeout_ms=timeout_ms,
         )
     except ResponseValidationError as exc:
-        await ctx.error(f"SDK validation error for groups in {product.value}: {exc}")
-        cause = exc.cause
-        body = exc.body if hasattr(exc, "body") else None
-        validation_errors = parse_validation_error(cause) if isinstance(cause, ValidationError) else []
-        return format_validation_error_response(
+        return await report_response_validation_error(
+            ctx,
+            exc=exc,
             resource_type="groups",
             product=product.value,
             group_id="(listing groups)",
-            body=body,
-            validation_errors=validation_errors,
         )
     except CriblControlPlaneError as exc:
         if exc.status_code == HTTP_NOT_FOUND:

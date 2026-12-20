@@ -13,7 +13,7 @@ from cribl_control_plane.errors import CriblControlPlaneError, ResponseValidatio
 from cribl_control_plane.models.productscore import ProductsCore
 from cribl_control_plane.models.security import Security
 from fastmcp import Context
-from pydantic import TypeAdapter, ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from snc_cribl_mcp.config import CriblConfig
 from snc_cribl_mcp.operations import leader_overview as leader_overview_module
@@ -784,3 +784,87 @@ async def test_collect_product_overview_cancels_sibling_tasks_when_groups_fail(
             )
 
     assert sorted(cancelled) == ["nodes", "summary"]
+
+
+@pytest.mark.asyncio
+async def test_leader_overview_validation_errors_redact_secrets_in_ctx_error(
+    config: CriblConfig,
+    mock_ctx: Context,
+) -> None:
+    """Group statuses, product summary, and node inventory must emit redacted ctx.error notifications."""
+    secret = "CANARY-LEADER-OVERVIEW-SECRET-777"
+
+    class _Item(BaseModel):
+        id: str
+
+    class _Body(BaseModel):
+        items: list[_Item]
+
+    class _Envelope(BaseModel):
+        body: _Body
+
+    with pytest.raises(ValidationError) as exc_info:
+        _Envelope.model_validate({"body": {"items": [{"token": secret}]}})
+
+    body = json.dumps({"items": [{"token": secret}]})
+    raw_response = httpx.Response(200, request=httpx.Request("GET", "https://cribl.example/api/v1/system/status"))
+    validation_error = ResponseValidationError(
+        "Validation failed",
+        raw_response,
+        exc_info.value,
+        body=body,
+    )
+    validation_error.__cause__ = exc_info.value
+    assert secret in str(validation_error)
+
+    client = MagicMock()
+    client.sdk_configuration = SimpleNamespace(server_url=config.base_url_str, async_client=MagicMock())
+    client.nodes.summaries.get_async = AsyncMock(side_effect=validation_error)
+    client.nodes.list_async = AsyncMock(side_effect=validation_error)
+
+    overview_ctx = leader_overview_module.ProductOverviewContext(
+        client=client,
+        product=ProductsCore.STREAM,
+        timeout_ms=config.timeout_ms,
+        ctx=mock_ctx,
+    )
+
+    # 1. _collect_group_statuses
+    status_result = await leader_overview_module._collect_group_statuses(
+        overview_ctx,
+        group_id="default",
+        resource_type="sources",
+        list_method=AsyncMock(side_effect=validation_error),
+    )
+    assert status_result["status"] == "validation_error"
+    assert "[REDACTED]" in status_result["errors"][0]["actual_value"]
+
+    # 2. _collect_product_summary
+    summary_result = await leader_overview_module._collect_product_summary(
+        client,
+        product=ProductsCore.STREAM,
+        timeout_ms=config.timeout_ms,
+        ctx=mock_ctx,
+    )
+    assert summary_result["status"] == "validation_error"
+    assert "[REDACTED]" in summary_result["errors"][0]["actual_value"]
+
+    # 3. _collect_node_inventory
+    nodes_result = await leader_overview_module._collect_node_inventory(
+        client,
+        product=ProductsCore.STREAM,
+        timeout_ms=config.timeout_ms,
+        ctx=mock_ctx,
+    )
+    assert nodes_result["status"] == "ok_with_warnings"
+    assert "[REDACTED]" in nodes_result["schema_validation"]["errors"][0]["actual_value"]
+
+    error_mock = cast("AsyncMock", mock_ctx.error)
+    assert error_mock.await_count == 3
+    logged_messages = [call.args[0] for call in error_mock.call_args_list]
+    for message in logged_messages:
+        assert secret not in message
+        assert "stream" in message
+    assert any("sources" in msg and "default" in msg for msg in logged_messages)
+    assert any("summary" in msg for msg in logged_messages)
+    assert any("nodes" in msg for msg in logged_messages)

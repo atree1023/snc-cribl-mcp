@@ -16,7 +16,6 @@ from cribl_control_plane.models.productsbase import ProductsBase
 from cribl_control_plane.models.productscore import ProductsCore
 from cribl_control_plane.models.security import Security
 from fastmcp import Context
-from pydantic import ValidationError
 
 from ..config import CriblConfig
 from .common import (
@@ -30,7 +29,7 @@ from .common import (
     unwrap_sdk_response,
 )
 from .groups import collect_product_groups
-from .validation_errors import format_validation_error_response, parse_validation_error
+from .validation_errors import report_response_validation_error
 
 STATUS_PAGE_LIMIT = 500
 PAGINATION_MAX_CONCURRENCY = 4
@@ -244,26 +243,6 @@ async def _collect_paginated_items(
     return [_serialize_item(item) for item in raw_items], reported_count
 
 
-def _status_validation_error(
-    *,
-    exc: ResponseValidationError,
-    resource_type: str,
-    product: ProductsCore,
-    group_id: str,
-) -> dict[str, Any]:
-    """Convert SDK validation errors into the repo's standard response shape."""
-    cause = exc.cause
-    body = exc.body if hasattr(exc, "body") else None
-    validation_errors = parse_validation_error(cause) if isinstance(cause, ValidationError) else []
-    return format_validation_error_response(
-        resource_type=resource_type,
-        product=product.value,
-        group_id=group_id,
-        body=body,
-        validation_errors=validation_errors,
-    )
-
-
 def _counted_items_from_validation_body(body: str | None) -> tuple[list[dict[str, Any]], int | None] | None:
     """Recover raw counted items when an SDK response model rejects valid API data."""
     if not body:
@@ -362,14 +341,11 @@ async def _collect_group_statuses(  # ruff: ignore[complex-structure, too-many-r
                 page_limit=STATUS_PAGE_LIMIT,
             )
         except ResponseValidationError as exc:
-            await overview_ctx.ctx.error(
-                f"SDK validation error for {resource_type} status in {overview_ctx.product.value} "
-                f"group '{group_id}': {_exception_text(exc)}",
-            )
-            return _status_validation_error(
+            return await report_response_validation_error(
+                overview_ctx.ctx,
                 exc=exc,
                 resource_type=resource_type,
-                product=overview_ctx.product,
+                product=overview_ctx.product.value,
                 group_id=group_id,
             )
         except CriblControlPlaneError as exc:
@@ -605,8 +581,13 @@ async def _collect_product_summary(
             timeout_ms=timeout_ms,
         )
     except ResponseValidationError as exc:
-        await ctx.error(f"SDK validation error for {product.value} summary: {exc}")
-        return _status_validation_error(exc=exc, resource_type="summary", product=product, group_id="(product)")
+        return await report_response_validation_error(
+            ctx,
+            exc=exc,
+            resource_type="summary",
+            product=product.value,
+            group_id="(product)",
+        )
     except CriblControlPlaneError as exc:
         if exc.status_code == HTTP_NOT_FOUND:
             return _unavailable_result(f"Summary endpoint returned HTTP 404 for {product.value}.")
@@ -741,8 +722,13 @@ async def _collect_node_inventory(
             page_limit=STATUS_PAGE_LIMIT,
         )
     except ResponseValidationError as exc:
-        await ctx.error(f"SDK validation error for {product.value} nodes: {exc}")
-        validation = _status_validation_error(exc=exc, resource_type="nodes", product=product, group_id="(product)")
+        validation = await report_response_validation_error(
+            ctx,
+            exc=exc,
+            resource_type="nodes",
+            product=product.value,
+            group_id="(product)",
+        )
         recovered = _counted_items_from_validation_body(exc.body)
         if recovered is None:
             return validation
