@@ -4,49 +4,22 @@ This module wires together the FastMCP app and registers tools. Implementation
 logic has been split into focused modules under ``snc_cribl_mcp/`` to avoid
 duplication and improve maintainability.
 
-Registered tools:
-- ``create_edge_fleet``: create an Edge fleet or subfleet with reviewed settings
-- ``replicate_fleet_mapping_ruleset``: copy ordered Leader mapping rules
-- ``list_groups``: list worker groups (Stream) and fleets (Edge)
-- ``get_leader_overview``: summarize leader health, version, nodes, groups, and runtime status
-- ``list_sources``: list configured sources per group across products
-- ``list_destinations``: list configured destinations per group across products
-- ``list_pipelines``: list configured pipelines per group across products
-- ``list_routes``: list configured routes per group across products
-- ``list_breakers``: list configured event breakers per group across products
-- ``list_lookups``: list configured lookups per group across products
-- ``list_variables``: list configured variables per group across products
-- ``list_packs``: list installed Packs
-- ``get_pack``: get an installed Pack
-- ``install_pack``: install a Pack
-- ``upload_pack``: upload a Pack file
-- ``update_pack``: upgrade a Pack
-- ``delete_pack``: uninstall a Pack
-- ``get_config_objects``: query supported config objects with bounded responses
-- ``validate_config_objects``: semantically compare supported configs between leaders
-- ``copy_resource_config``: copy supported configs between configured leaders
-- ``validate_resource_sync``: compare supported configs between configured leaders
-- ``sync_user``: create or replicate local users between configured leaders
-- ``replicate_group_config``: replicate a whole worker group or Edge fleet
-- ``validate_group_config``: validate a whole worker group or Edge fleet
-- ``replicate_system_settings``: replicate global system settings
-- ``validate_system_settings``: validate global system settings
-- ``write_manifest``: validate and persist strict YAML manifest content
-- ``delete_manifest``: safely remove a manifest after rollout cleanup
-- ``replicate_config_manifest``: apply one strict YAML manifest to many leaders
-- ``validate_config_manifest``: semantically validate one manifest across many leaders
-- ``check_manifest_receipt_validity``: preflight a durable apply receipt without mutation
-- ``commit_and_deploy_manifest``: receipt-gated commit/deploy for manifest changes
-- ``get_group_git_status``: inspect group/fleet Git and deployment status
-- ``get_group_git_diff``: inspect pending or deployed-baseline group/fleet diffs
-- ``get_leader_git_diff``: inspect Leader deployment-metadata changes
-- ``get_config_deployment_job``: poll asynchronous commit, deploy, and push jobs
-- ``commit_group_config``: commit one group/fleet configuration
-- ``commit_leader_config``: commit explicitly selected Leader configuration files
-- ``deploy_group_config``: deploy an explicit group/fleet commit
-- ``commit_and_deploy_group``: commit and deploy one group/fleet
-- ``commit_and_deploy_all``: commit and deploy groups/fleets in dependency order
-- ``push_config_git``: push committed Cribl configuration to its Git remote
+Tool capability categories (see ``src/snc_cribl_mcp/tools/`` for exact tool
+names and schemas):
+- Leader overview and inventory reads (groups/fleets, sources, destinations,
+  pipelines, routes, event breakers, lookups, variables, and bounded config
+  object queries)
+- Edge provisioning (Edge fleet/subfleet creation and Leader fleet-mapping
+  ruleset replication)
+- Pack management (listing, inspecting, installing, uploading, upgrading, and
+  uninstalling Packs at Leader or group/fleet scope)
+- Cross-leader replication and semantic validation (individual resources,
+  whole worker groups/Edge fleets, local users, and global system settings)
+- Strict YAML manifest workflows (authoring, cleanup, multi-leader apply,
+  semantic validation, receipt preflight, and receipt-gated rollout)
+- Git version-control and deployment workflows (group/Leader status and diffs,
+  targeted or dependency-ordered commits and deployments, remote pushes, and
+  asynchronous job polling)
 """
 
 import atexit

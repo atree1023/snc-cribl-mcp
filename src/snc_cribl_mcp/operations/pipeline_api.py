@@ -1,9 +1,10 @@
 """Lossless pipeline JSON transport for incomplete generated SDK schemas.
 
-SDK 0.14 has empty models for some function configurations, including
-local_search_datatype_schema_mapper. Parsing or writing through those models
-silently discards fields. Keep the SDK-owned authenticated HTTP client, but
-preserve pipeline objects verbatim at this boundary.
+Generated SDK schemas have incomplete or empty models for some function
+configurations, including ``local_search_datatype_schema_mapper``. Parsing or
+writing through those models silently discards fields. Keep the SDK-owned
+authenticated HTTP client, but preserve pipeline objects verbatim at this
+boundary.
 """
 
 from typing import Any, Literal

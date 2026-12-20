@@ -1,15 +1,15 @@
 """Pydantic models for Cribl collector sources (SavedJobs).
 
-This module defines typed models for all Cribl collector source types. Each collector
-has a specific configuration schema defined in docs/collectors/<id>.json.
+This module defines typed models for Cribl collector source configurations,
+allowing extra fields so unknown or newly introduced collector attributes are
+preserved losslessly during validation and serialization.
 
 Collectors are "Saved Jobs" in Cribl terminology and are exposed from the
 `/api/v1/m/{group_id}/lib/jobs` endpoint rather than the `/system/inputs`
 endpoint used by regular sources.
 
-The SDK now exposes collector list/get operations, but these models still give
-the server richer type validation and consistent serialization for collector
-payloads.
+Even though collector payloads are fetched through the SDK collectors API,
+these models provide richer type validation and consistent serialization.
 """
 
 from typing import Any, Literal

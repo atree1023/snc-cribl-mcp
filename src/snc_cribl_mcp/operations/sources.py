@@ -2,7 +2,7 @@
 
 This module handles two types of sources:
 1. Regular sources from `/api/v1/m/{group_id}/system/inputs` (via SDK)
-2. Collector sources from `/api/v1/m/{group_id}/lib/jobs` (via SDK 0.11)
+2. Collector sources from `/api/v1/m/{group_id}/lib/jobs` (via the SDK collectors API)
 
 Collector sources are saved jobs of type ``collection`` that pull data from
 external systems like S3, REST APIs, databases, and other upstreams.

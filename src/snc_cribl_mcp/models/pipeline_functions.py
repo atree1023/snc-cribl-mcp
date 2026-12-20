@@ -1,10 +1,9 @@
 """Pydantic models for Cribl pipeline functions and their configurations.
 
-This module defines typed models for all Cribl pipeline function types. Each function
-has a specific configuration schema defined in docs/pipeline_functions/<id>.json.
-
-The models preserve all configuration data during serialization, solving the issue
-where the SDK's empty FunctionSpecificConfigs class would serialize conf as {}.
+This module defines typed models for Cribl pipeline function configurations,
+allowing extra fields so unknown or nested attributes are preserved losslessly
+during validation and serialization instead of being dropped by incomplete
+generated SDK function schemas.
 """
 
 from typing import Annotated, Any
