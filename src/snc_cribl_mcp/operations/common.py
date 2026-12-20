@@ -17,7 +17,7 @@ import asyncio
 import inspect
 import logging
 import unicodedata
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, NoReturn, cast
 from urllib.parse import quote, unquote
@@ -459,27 +459,23 @@ def get_auth_headers(security: Security) -> dict[str, str]:
     return headers
 
 
-async def collect_items_via_sdk(
-    coll_ctx: CollectionContext,
-    list_method: Callable[..., Awaitable[Any]],
-    *,
-    single_response: bool = False,
-) -> ProductResult:
-    """Generic collector for resources accessible via SDK methods.
+@dataclass(frozen=True, slots=True)
+class GroupDiscoveryResult:
+    """Result of discovering target group IDs for a product."""
 
-    This function handles the common pattern of:
-    1. Listing groups for a product
-    2. Iterating over groups and calling an SDK method for each (in parallel)
-    3. Building the result with proper error handling
+    group_ids: list[str] | None = None
+    early_result: ProductResult | None = None
+
+
+async def discover_product_group_ids(coll_ctx: CollectionContext) -> GroupDiscoveryResult:
+    """Discover and scope group IDs for a product, returning early results on 404/validation/empty.
 
     Args:
-        coll_ctx: Collection context with client, product, timeout, ctx, and resource_type.
-        list_method: SDK method to call for each group (e.g., client.sources.list_async).
-            The method should return an object with optional `items` and `count` attributes.
-        single_response: Whether the method may return one serializable model instead of a counted response.
+        coll_ctx: Collection context with client, product, timeout, ctx, resource_type, and optional group_id.
 
     Returns:
-        Standard result dictionary with grouped items.
+        GroupDiscoveryResult containing either ``group_ids`` to query or an ``early_result``
+        payload when the product is unavailable, failed SDK validation, or has no matching groups.
 
     """
     try:
@@ -493,19 +489,23 @@ async def collect_items_via_sdk(
         cause = exc.cause
         body = exc.body if hasattr(exc, "body") else None
         validation_errors = parse_validation_error(cause) if isinstance(cause, ValidationError) else []
-        return format_validation_error_response(
-            resource_type="groups",
-            product=coll_ctx.product.value,
-            group_id="(listing groups)",
-            body=body,
-            validation_errors=validation_errors,
+        return GroupDiscoveryResult(
+            early_result=format_validation_error_response(
+                resource_type="groups",
+                product=coll_ctx.product.value,
+                group_id="(listing groups)",
+                body=body,
+                validation_errors=validation_errors,
+            )
         )
     except CriblControlPlaneError as exc:
         if exc.status_code == HTTP_NOT_FOUND:
-            return await handle_product_unavailable(
-                coll_ctx.ctx,
-                coll_ctx.product,
-                coll_ctx.resource_type,
+            return GroupDiscoveryResult(
+                early_result=await handle_product_unavailable(
+                    coll_ctx.ctx,
+                    coll_ctx.product,
+                    coll_ctx.resource_type,
+                )
             )
         msg = (
             f"Cribl API error while listing {coll_ctx.product.value} groups for {coll_ctx.resource_type}: "
@@ -517,9 +517,45 @@ async def collect_items_via_sdk(
         raise RuntimeError(msg) from exc
 
     group_ids = select_group_ids(groups, coll_ctx.group_id)
-
     if not group_ids:
-        return build_success_result([], is_grouped=True, groups=[])
+        return GroupDiscoveryResult(early_result=build_success_result([], is_grouped=True, groups=[]))
+    return GroupDiscoveryResult(group_ids=group_ids)
+
+
+async def collect_items_via_sdk(
+    coll_ctx: CollectionContext,
+    list_method: Callable[..., Awaitable[Any]],
+    *,
+    single_response: bool = False,
+    group_ids: Sequence[str] | None = None,
+) -> ProductResult:
+    """Generic collector for resources accessible via SDK methods.
+
+    This function handles the common pattern of:
+    1. Listing groups for a product (unless pre-fetched ``group_ids`` are supplied)
+    2. Iterating over groups and calling an SDK method for each (in parallel)
+    3. Building the result with proper error handling
+
+    Args:
+        coll_ctx: Collection context with client, product, timeout, ctx, and resource_type.
+        list_method: SDK method to call for each group (e.g., client.sources.list_async).
+            The method should return an object with optional `items` and `count` attributes.
+        single_response: Whether the method may return one serializable model instead of a counted response.
+        group_ids: Optional pre-discovered group IDs to reuse instead of calling ``list_groups_minimal``.
+
+    Returns:
+        Standard result dictionary with grouped items.
+
+    """
+    if group_ids is None:
+        discovery = await discover_product_group_ids(coll_ctx)
+        if discovery.early_result is not None:
+            return discovery.early_result
+        target_group_ids = discovery.group_ids or []
+    else:
+        target_group_ids = list(group_ids)
+        if not target_group_ids:
+            return build_success_result([], is_grouped=True, groups=[])
 
     tasks = [
         _collect_group_items_sdk(
@@ -528,7 +564,7 @@ async def collect_items_via_sdk(
             list_method=list_method,
             single_response=single_response,
         )
-        for group_id in group_ids
+        for group_id in target_group_ids
     ]
 
     try:
@@ -681,39 +717,9 @@ async def collect_items_via_http(http_ctx: HttpCollectionContext) -> ProductResu
     if http_ctx.item_id is not None:
         validate_path_segment(http_ctx.item_id, field_name="item_id")
     coll_ctx = http_ctx.coll_ctx
-    try:
-        groups = await list_groups_minimal(
-            coll_ctx.client,
-            product=coll_ctx.product,
-            timeout_ms=coll_ctx.timeout_ms,
-        )
-    except ResponseValidationError as exc:
-        await coll_ctx.ctx.error(f"SDK validation error listing {coll_ctx.product.value} groups: {exc}")
-        cause = exc.cause
-        body = exc.body if hasattr(exc, "body") else None
-        validation_errors = parse_validation_error(cause) if isinstance(cause, ValidationError) else []
-        return format_validation_error_response(
-            resource_type="groups",
-            product=coll_ctx.product.value,
-            group_id="(listing groups)",
-            body=body,
-            validation_errors=validation_errors,
-        )
-    except CriblControlPlaneError as exc:
-        if exc.status_code == HTTP_NOT_FOUND:
-            return await handle_product_unavailable(
-                coll_ctx.ctx,
-                coll_ctx.product,
-                coll_ctx.resource_type,
-            )
-        msg = (
-            f"Cribl API error while listing {coll_ctx.product.value} groups for {coll_ctx.resource_type}: "
-            f"{exception_detail(exc)}"
-        )
-        raise RuntimeError(msg) from exc
-    except httpx.HTTPError as exc:
-        msg = f"Network error while listing {coll_ctx.product.value} groups: {exception_detail(exc)}"
-        raise RuntimeError(msg) from exc
+    discovery = await discover_product_group_ids(coll_ctx)
+    if discovery.early_result is not None:
+        return discovery.early_result
 
     # The SDK types async_client as AsyncHttpClient (Protocol) | None, but at runtime
     # it's always an httpx.AsyncClient instance. We need the concrete type to use .get().
@@ -725,10 +731,7 @@ async def collect_items_via_http(http_ctx: HttpCollectionContext) -> ProductResu
     base_url = server_url.rstrip("/")
     headers = get_auth_headers(http_ctx.security)
 
-    group_ids = select_group_ids(groups, coll_ctx.group_id)
-
-    if not group_ids:
-        return build_success_result([], is_grouped=True, groups=[])
+    group_ids = discovery.group_ids or []
 
     tasks = [
         _collect_group_items_http(
@@ -825,6 +828,7 @@ __all__ = [
     "HTTP_NOT_FOUND",
     "CollectionContext",
     "CollectorFunc",
+    "GroupDiscoveryResult",
     "GroupEntry",
     "HttpCollectionContext",
     "ProductResult",
@@ -836,6 +840,7 @@ __all__ = [
     "collect_paginated_sdk_response_items",
     "counted_sdk_response_count",
     "counted_sdk_response_items",
+    "discover_product_group_ids",
     "encode_path_segment",
     "exception_detail",
     "extract_group_id",

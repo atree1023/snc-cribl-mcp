@@ -13,6 +13,7 @@ from ..operations.config_objects import (
     ConfigObjectKind,
     shape_config_object_response,
 )
+from .common import collect_products_concurrently
 from .params import (
     ConfigCursor,
     ConfigDetail,
@@ -73,21 +74,26 @@ async def _collect_product_results(
     security = await token_manager.get_security()
     collector = _collector_for_kind(deps, kind)
     entry = CONFIG_OBJECT_CATALOG[kind]
-    results: dict[str, dict[str, Any]] = {}
     # Push the group scope down to collection so one group's query reads only that
     # group. Product-scoped kinds (groups) have no per-group fan-out to restrict.
     scope: dict[str, Any] = {"group_id": group_id} if group_id is not None and entry.scope == "group" else {}
 
     async with deps.create_cp(config, security=security) as client:
-        for selected_product in _selected_products(deps.products, product):
+
+        async def _collect_one(selected_product: ProductsCore) -> dict[str, Any]:
             positional = (client, security) if entry.requires_security else (client,)
-            results[selected_product.value] = await collector(
+            return await collector(
                 *positional,
                 product=selected_product,
                 timeout_ms=config.timeout_ms,
                 ctx=ctx,
                 **scope,
             )
+
+        results = await collect_products_concurrently(
+            _selected_products(deps.products, product),
+            _collect_one,
+        )
 
     return config.base_url_str, results
 

@@ -8,7 +8,9 @@ Collector sources are saved jobs of type ``collection`` that pull data from
 external systems like S3, REST APIs, databases, and other upstreams.
 """
 
-from collections.abc import Awaitable, Callable
+import asyncio
+import contextlib
+from collections.abc import Awaitable, Callable, Sequence
 from typing import Any, cast
 
 from cribl_control_plane import CriblControlPlane
@@ -21,6 +23,7 @@ from .common import (
     build_group_entry,
     build_success_result,
     collect_items_via_sdk,
+    discover_product_group_ids,
 )
 
 type CollectorListMethod = Callable[..., Awaitable[Any]]
@@ -40,8 +43,10 @@ async def collect_product_sources(
 ) -> ProductResult:
     """Fetch all configured sources for all groups of a product.
 
-    This function collects both regular sources (from /system/inputs) and
-    collector sources (from /lib/jobs) and merges them into a single result.
+    This function discovers product groups once, short-circuits immediately when
+    the product is unavailable, fails validation, or has no matching groups, and
+    otherwise collects both regular sources (from /system/inputs) and collector
+    sources (from /lib/jobs) concurrently before merging them.
 
     Args:
         client: The Cribl Control Plane client.
@@ -64,15 +69,39 @@ async def collect_product_sources(
         group_id=group_id,
     )
 
-    regular_result = await collect_items_via_sdk(coll_ctx, client.sources.list_async)
+    discovery = await discover_product_group_ids(coll_ctx)
+    if discovery.early_result is not None:
+        return discovery.early_result
 
     collector_list_method = _require_collectors_list_method(client)
+    group_ids = discovery.group_ids or []
 
-    try:
-        collector_result = await _collect_collector_sources(
+    regular_task = asyncio.create_task(
+        collect_items_via_sdk(
+            coll_ctx,
+            client.sources.list_async,
+            group_ids=group_ids,
+        )
+    )
+    collector_task = asyncio.create_task(
+        _collect_collector_sources(
             coll_ctx,
             collector_list_method=collector_list_method,
+            group_ids=group_ids,
         )
+    )
+
+    try:
+        regular_result = await regular_task
+    except BaseException:
+        if not collector_task.done():
+            collector_task.cancel()
+        with contextlib.suppress(BaseException):
+            await collector_task
+        raise
+
+    try:
+        collector_result = await collector_task
     except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - graceful degradation on collector failure
         await ctx.warning(f"Failed to fetch collector sources: {exc}; returning regular sources only.")
         return regular_result
@@ -84,12 +113,14 @@ async def _collect_collector_sources(
     coll_ctx: CollectionContext,
     *,
     collector_list_method: CollectorListMethod,
+    group_ids: Sequence[str],
 ) -> ProductResult:
     """Collect collector sources for all groups of a product via the SDK.
 
     Args:
         coll_ctx: Collection context with client, product, timeout, ctx.
         collector_list_method: Group-scoped SDK method used to list collector jobs.
+        group_ids: Pre-discovered group IDs for the product.
 
     Returns:
         Standard result dictionary with grouped collector items.
@@ -104,7 +135,11 @@ async def _collect_collector_sources(
         group_id=coll_ctx.group_id,
     )
 
-    result = await collect_items_via_sdk(collector_ctx, collector_list_method)
+    result = await collect_items_via_sdk(
+        collector_ctx,
+        collector_list_method,
+        group_ids=group_ids,
+    )
 
     # Keep only collector jobs in case the upstream endpoint includes non-collector saved jobs.
     if result.get("status") == "ok" and "groups" in result:

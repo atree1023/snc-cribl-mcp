@@ -1,5 +1,6 @@
 """Unit tests for the consolidated get_config_objects MCP tool."""
 
+import asyncio
 from collections.abc import Awaitable, Callable
 from types import SimpleNamespace
 from typing import Any, cast
@@ -11,6 +12,7 @@ from cribl_control_plane.models.security import Security
 from fastmcp import Context
 
 from snc_cribl_mcp.config import CriblConfig
+from snc_cribl_mcp.tools.get_config_objects import _collect_product_results
 from snc_cribl_mcp.tools.get_config_objects import register as register_get_config_objects
 
 
@@ -240,3 +242,57 @@ async def test_get_config_objects_tool_omits_group_scope_when_unset_or_product_s
     assert "group_id" not in sources.await_args.kwargs
     assert groups.await_args is not None
     assert "group_id" not in groups.await_args.kwargs
+
+
+@pytest.mark.asyncio
+async def test_get_config_objects_runs_products_concurrently_when_product_omitted(
+    deps: SimpleNamespace,
+    mock_ctx: Context,
+) -> None:
+    """Omitting product must collect STREAM and EDGE concurrently while preserving STREAM-before-EDGE order."""
+    barrier = asyncio.Barrier(2)
+    edge_finished = asyncio.Event()
+
+    async def concurrent_pipelines(
+        _client: object,
+        *,
+        product: ProductsCore,
+        timeout_ms: int,
+        ctx: Context,
+    ) -> dict[str, Any]:
+        _ = (timeout_ms, ctx)
+        await asyncio.wait_for(barrier.wait(), timeout=1.0)
+        if product == ProductsCore.STREAM:
+            await asyncio.wait_for(edge_finished.wait(), timeout=1.0)
+            return {
+                "status": "ok",
+                "total_count": 1,
+                "groups": [{"group_id": "default", "items": [{"id": "stream_pipe"}]}],
+            }
+        edge_finished.set()
+        return {
+            "status": "ok",
+            "total_count": 1,
+            "groups": [{"group_id": "default_fleet", "items": [{"id": "edge_pipe"}]}],
+        }
+
+    deps.collect_product_pipelines = concurrent_pipelines
+    app = _FakeApp()
+    register_get_config_objects(app, deps=deps)  # ty: ignore[invalid-argument-type]
+
+    data = await app.tools["get_config_objects"](mock_ctx, kind="pipelines")
+
+    assert data["returned_count"] == 2
+    assert {obj["product"] for obj in data["objects"]} == {"stream", "edge"}
+    assert {obj["id"] for obj in data["objects"]} == {"stream_pipe", "edge_pipe"}
+
+    barrier = asyncio.Barrier(2)
+    edge_finished = asyncio.Event()
+    _, product_results = await _collect_product_results(
+        deps=deps,
+        ctx=mock_ctx,
+        kind="pipelines",
+        server=None,
+        product=None,
+    )
+    assert list(product_results.keys()) == ["stream", "edge"]

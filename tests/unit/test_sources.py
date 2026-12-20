@@ -3,6 +3,7 @@
 Covers success paths, 404 handling per-group, and error propagation.
 """
 
+import asyncio
 import json
 from types import SimpleNamespace
 from typing import cast
@@ -571,8 +572,8 @@ async def test_collect_product_sources_legacy_sdk_raises_runtime_error(mock_ctx:
 
 
 @pytest.mark.asyncio
-async def test_collect_product_sources_regular_failure_short_circuits_before_collectors(mock_ctx: Context) -> None:
-    """Regular source failures should bubble up before collector collection starts."""
+async def test_collect_product_sources_regular_failure_propagates_and_cancels_collectors(mock_ctx: Context) -> None:
+    """Regular source failures should bubble up as RuntimeError and cancel in-flight collectors."""
     mock_client = MagicMock()
     groups_response = MagicMock(items=[MagicMock()])
     groups_response.items[0].model_dump.return_value = {"id": "g1"}
@@ -583,9 +584,18 @@ async def test_collect_product_sources_regular_failure_short_circuits_before_col
     api_error_500 = CriblControlPlaneError(message="Boom", body=None, raw_response=MagicMock(status_code=500))
     mock_client.sources = MagicMock(list_async=AsyncMock(side_effect=api_error_500))
 
-    mock_client.collectors = MagicMock(list_async=AsyncMock())
+    collector_cancelled = False
 
-    # Regular source failures still short-circuit the collection before collectors run.
+    async def slow_collectors(*_args: object, **_kwargs: object) -> MagicMock:
+        nonlocal collector_cancelled
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            collector_cancelled = True
+            raise
+        return MagicMock(items=[], count=0)
+
+    mock_client.collectors = MagicMock(list_async=AsyncMock(side_effect=slow_collectors))
 
     with pytest.raises(RuntimeError, match="Cribl API error while listing sources"):
         await collect_product_sources(
@@ -594,7 +604,127 @@ async def test_collect_product_sources_regular_failure_short_circuits_before_col
             timeout_ms=10000,
             ctx=mock_ctx,
         )
+    assert collector_cancelled is True
+
+
+@pytest.mark.asyncio
+async def test_collect_product_sources_single_group_discovery_and_concurrent_fetches(mock_ctx: Context) -> None:
+    """Group discovery must run once and regular + collector per-group fetches must run concurrently."""
+    mock_client = MagicMock()
+    groups_response = MagicMock(items=[MagicMock()])
+    groups_response.items[0].model_dump.return_value = {"id": "g1"}
+    mock_client.groups.list_async = AsyncMock(return_value=groups_response)
+    mock_client.sdk_configuration = MagicMock(server_url="https://example/api/v1")
+
+    barrier = asyncio.Barrier(2)
+
+    async def regular_list_async(*_args: object, **_kwargs: object) -> MagicMock:
+        await asyncio.wait_for(barrier.wait(), timeout=1.0)
+        resp = MagicMock(items=[MagicMock()], count=1)
+        resp.items[0].model_dump.return_value = {"id": "reg1"}
+        return resp
+
+    async def collector_list_async(*_args: object, **_kwargs: object) -> MagicMock:
+        await asyncio.wait_for(barrier.wait(), timeout=1.0)
+        resp = MagicMock(items=[MagicMock()], count=1)
+        resp.items[0].model_dump.return_value = {"id": "coll1", "type": "collection"}
+        return resp
+
+    mock_client.sources = MagicMock(list_async=AsyncMock(side_effect=regular_list_async))
+    mock_client.collectors = MagicMock(list_async=AsyncMock(side_effect=collector_list_async))
+
+    result = await collect_product_sources(
+        mock_client,
+        product=ProductsCore.STREAM,
+        timeout_ms=10000,
+        ctx=mock_ctx,
+    )
+
+    assert result["status"] == "ok"
+    assert result["total_count"] == 2
+    mock_client.groups.list_async.assert_awaited_once()
+    mock_client.sources.list_async.assert_awaited_once()
+    mock_client.collectors.list_async.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_collect_product_sources_short_circuits_on_404_without_fetching_sources_or_collectors(
+    mock_ctx: Context,
+) -> None:
+    """HTTP 404 on group discovery must short-circuit with zero source or collector requests."""
+    mock_client = MagicMock()
+    api_error_404 = CriblControlPlaneError(message="Not found", body=None, raw_response=MagicMock(status_code=404))
+    mock_client.groups.list_async = AsyncMock(side_effect=api_error_404)
+    mock_client.sources = MagicMock(list_async=AsyncMock())
+    mock_client.collectors = MagicMock(list_async=AsyncMock())
+
+    result = await collect_product_sources(
+        mock_client,
+        product=ProductsCore.EDGE,
+        timeout_ms=10000,
+        ctx=mock_ctx,
+    )
+
+    assert result["status"] == "unavailable"
+    mock_client.groups.list_async.assert_awaited_once()
+    mock_client.sources.list_async.assert_not_awaited()
     mock_client.collectors.list_async.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_collect_product_sources_short_circuits_on_group_validation_error_and_empty_groups(
+    mock_ctx: Context,
+) -> None:
+    """Validation errors or empty groups must short-circuit with zero source or collector requests."""
+    mock_ctx.error = AsyncMock()
+
+    # Case 1: validation error during group discovery
+    mock_client = MagicMock()
+    mock_response = MagicMock(spec=httpx.Response)
+    mock_response.status_code = 200
+    mock_response.headers = httpx.Headers({})
+    mock_response.text = '{"items": [{}]}'
+    pydantic_error: ValidationError
+    try:
+        _DummyOutputModel.model_validate({})
+    except ValidationError as ve:
+        pydantic_error = ve
+    else:
+        pytest.fail("Expected ValidationError")
+    validation_exc = ResponseValidationError("Validation failed", mock_response, pydantic_error, mock_response.text)
+    mock_client.groups.list_async = AsyncMock(side_effect=validation_exc)
+    mock_client.sources = MagicMock(list_async=AsyncMock())
+    mock_client.collectors = MagicMock(list_async=AsyncMock())
+
+    val_result = await collect_product_sources(
+        mock_client,
+        product=ProductsCore.STREAM,
+        timeout_ms=10000,
+        ctx=mock_ctx,
+    )
+
+    assert val_result["status"] == "validation_error"
+    mock_client.groups.list_async.assert_awaited_once()
+    mock_client.sources.list_async.assert_not_awaited()
+    mock_client.collectors.list_async.assert_not_awaited()
+
+    # Case 2: empty groups
+    empty_client = MagicMock()
+    empty_client.groups.list_async = AsyncMock(return_value=MagicMock(items=[], count=0))
+    empty_client.sources = MagicMock(list_async=AsyncMock())
+    empty_client.collectors = MagicMock(list_async=AsyncMock())
+
+    empty_result = await collect_product_sources(
+        empty_client,
+        product=ProductsCore.STREAM,
+        timeout_ms=10000,
+        ctx=mock_ctx,
+    )
+
+    assert empty_result == {"status": "ok", "total_count": 0, "groups": []}
+    empty_client.groups.list_async.assert_awaited_once()
+    empty_client.sources.list_async.assert_not_awaited()
+    empty_client.collectors.list_async.assert_not_awaited()
 
 
 @pytest.mark.asyncio

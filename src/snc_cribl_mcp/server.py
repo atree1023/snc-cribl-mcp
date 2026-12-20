@@ -29,7 +29,6 @@ import signal
 import sys
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
 
@@ -68,6 +67,7 @@ from .operations.version_control import (
     push_config_git,
 )
 from .operations.version_control_jobs import VersionControlJobManager
+from .tools.common import build_tool_response, collect_for_products
 from .tools.config_manifest import register as register_config_manifest_tools
 from .tools.copy_resource_config import register as register_copy_resource_config
 from .tools.edge_provisioning import register as register_edge_provisioning
@@ -139,23 +139,15 @@ async def list_groups_impl(ctx: Context, server: str | None = None) -> dict[str,
 
     config = CriblConfig.resolve(server)
     token_manager = get_token_manager(config)
-    results: dict[str, Any] = {}
-    security = await token_manager.get_security()
-    async with create_control_plane(config, security=security) as client:
-        for product in PRODUCTS:
-            result = await collect_product_groups(
-                client,
-                product=product,
-                timeout_ms=config.timeout_ms,
-                ctx=ctx,
-            )
-            results[product.value] = result
-
-    return {
-        "retrieved_at": datetime.now(UTC).isoformat(),
-        "base_url": config.base_url_str,
-        "groups": results,
-    }
+    deps = SimpleNamespace(
+        config=config,
+        token_manager=token_manager,
+        products=PRODUCTS,
+        create_cp=create_control_plane,
+        ctx=ctx,
+    )
+    results = await collect_for_products(deps, collect_product_groups)
+    return build_tool_response(deps, "groups", results)
 
 
 __all__ = [

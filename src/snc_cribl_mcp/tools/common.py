@@ -3,11 +3,14 @@
 Provides factories and helpers for registering tools with consistent patterns.
 """
 
+import asyncio
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
 
+from cribl_control_plane.models.productscore import ProductsCore
 from cribl_control_plane.models.security import Security
 from fastmcp import Context
 
@@ -24,32 +27,75 @@ class ToolConfig:
     requires_security: bool = False
 
 
+async def collect_products_concurrently(
+    products: Sequence[ProductsCore],
+    collect_one: Callable[[ProductsCore], Awaitable[ProductResult]],
+    *,
+    downgrade_errors: bool = False,
+) -> dict[str, ProductResult]:
+    """Run a per-product async collector concurrently while preserving product order.
+
+    Args:
+        products: Ordered sequence of Cribl products to collect.
+        collect_one: Async callback invoked once per product.
+        downgrade_errors: When True, convert collector exceptions into structured
+            error payloads per product instead of failing the whole request.
+
+    Returns:
+        Dictionary mapping product names to their collected results in the exact
+        order of ``products``.
+
+    """
+    product_list = tuple(products)
+
+    async def _run_one(product: ProductsCore) -> ProductResult:
+        if not downgrade_errors:
+            return await collect_one(product)
+        try:
+            return await collect_one(product)
+        except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - propagated as JSON error payload
+            return {
+                "status": "error",
+                "error": str(exc),
+                "error_type": exc.__class__.__name__,
+            }
+
+    gathered = await asyncio.gather(*(_run_one(product) for product in product_list))
+    return {product.value: result for product, result in zip(product_list, gathered, strict=True)}
+
+
 async def collect_for_products(
     deps: SimpleNamespace,
     collector: CollectorFunc,
     *,
     requires_security: bool = False,
     collector_kwargs: dict[str, Any] | None = None,
+    products: Sequence[ProductsCore] | None = None,
+    downgrade_errors: bool = False,
 ) -> dict[str, ProductResult]:
-    """Collect data across all products using the given collector function.
+    """Collect data concurrently across all products using the given collector function.
 
     Args:
         deps: Dependencies namespace with config, products, token_manager, create_cp.
         collector: Async function to call for each product.
         requires_security: Whether the collector requires a security parameter.
         collector_kwargs: Extra keyword arguments forwarded to the collector.
+        products: Optional subset/order of products; defaults to ``deps.products``.
+        downgrade_errors: When True, convert per-product exceptions into structured
+            error payloads instead of propagating them.
 
     Returns:
         Dictionary mapping product names to their collected results.
 
     """
-    results: dict[str, ProductResult] = {}
     extra_kwargs = collector_kwargs or {}
+    target_products = deps.products if products is None else products
     security: Security = await deps.token_manager.get_security()
     async with deps.create_cp(deps.config, security=security) as client:
-        for product in deps.products:
+
+        async def _collect_one(product: ProductsCore) -> ProductResult:
             if requires_security:
-                result = await collector(
+                return await collector(
                     client,
                     security=security,
                     product=product,
@@ -57,16 +103,19 @@ async def collect_for_products(
                     ctx=deps.ctx,
                     **extra_kwargs,
                 )
-            else:
-                result = await collector(
-                    client,
-                    product=product,
-                    timeout_ms=deps.config.timeout_ms,
-                    ctx=deps.ctx,
-                    **extra_kwargs,
-                )
-            results[product.value] = result
-    return results
+            return await collector(
+                client,
+                product=product,
+                timeout_ms=deps.config.timeout_ms,
+                ctx=deps.ctx,
+                **extra_kwargs,
+            )
+
+        return await collect_products_concurrently(
+            target_products,
+            _collect_one,
+            downgrade_errors=downgrade_errors,
+        )
 
 
 def build_tool_response(
@@ -153,6 +202,7 @@ __all__ = [
     "ToolConfig",
     "build_tool_response",
     "collect_for_products",
+    "collect_products_concurrently",
     "generic_list_tool",
     "resolve_tool_deps",
 ]
