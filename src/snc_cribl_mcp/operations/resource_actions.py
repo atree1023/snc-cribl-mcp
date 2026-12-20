@@ -1,8 +1,9 @@
-"""Context-free CRUD helpers backed by the Cribl Control Plane SDK.
+"""Context-free CRUD helpers over SDK and direct HTTP transports.
 
-These helpers are intentionally independent of FastMCP ``Context`` so they can
-be reused by aggregate processes such as cross-leader copy and sync
-validation.
+Each resource's transport (Cribl Control Plane SDK or direct HTTP) and
+supported actions are defined by ``RESOURCE_SPECS``. These helpers are
+intentionally independent of FastMCP ``Context`` so they can be reused by
+aggregate workflows such as cross-leader copy and sync validation.
 """
 
 from __future__ import annotations
@@ -68,7 +69,7 @@ _CAMEL_BOUNDARY = re.compile(r"(?<!^)(?=[A-Z])")
 
 @dataclass(frozen=True, slots=True)
 class ResourceSpec:
-    """Describe the SDK surface for a managed Cribl resource."""
+    """Describe the transport and CRUD surface for a managed Cribl resource."""
 
     kind: ResourceKind
     client_attr: str | None
@@ -78,7 +79,7 @@ class ResourceSpec:
     endpoint_path: str | None = None
 
     def supports(self, action: CrudAction) -> bool:
-        """Return whether the SDK exposes the given action for this resource."""
+        """Return whether the configured transport supports the given action for this resource."""
         return action in self.supported_actions
 
 
@@ -109,8 +110,8 @@ RESOURCE_SPECS: dict[ResourceKind, ResourceSpec] = {
         transport="http",
         endpoint_path="pipelines",
     ),
-    # Routes stay on direct HTTP: SDK 0.14 fixes the routing-table id inside its request models (so the
-    # generic id arguments no longer bind) and its route-group model has no ``disabled`` field, which a
+    # Routes stay on direct HTTP: generated SDK request models fix the routing-table id (so generic id
+    # arguments do not bind) and the SDK route-group model omits the ``disabled`` field, which a
     # whole-table update would silently reset on the target.
     "routes": ResourceSpec(
         kind="routes",
@@ -148,7 +149,7 @@ RESOURCE_SPECS: dict[ResourceKind, ResourceSpec] = {
 
 
 def get_resource_spec(kind: ResourceKind) -> ResourceSpec:
-    """Return the static SDK spec for the given resource kind."""
+    """Return the static transport and CRUD spec for the given resource kind."""
     return RESOURCE_SPECS[kind]
 
 
