@@ -581,13 +581,15 @@ Add this server to your Claude desktop app configuration. Use an absolute path t
 ## Project Structure
 
 ```text
-snc_cribl_mcp/
+snc-cribl-mcp/
 ├── src/snc_cribl_mcp/     # Main package (src-layout)
 │   ├── client/           # Cribl client and token management
 │   │   ├── cribl_client.py   # Control plane client factory
 │   │   └── token_manager.py  # Bearer token lifecycle management
 │   ├── models/           # Pydantic models for Cribl data structures
 │   │   ├── collectors.py     # Typed models for 9 collector source types
+│   │   ├── config_manifest.py  # Strict models and safe manifest loading
+│   │   ├── edge_fleet.py     # Typed creation fields for Edge fleets and subfleets
 │   │   └── pipeline_functions.py  # Typed models for 41 pipeline function types
 │   ├── operations/       # Core business logic
 │   │   ├── common.py         # Shared utilities and generic collectors
@@ -602,8 +604,15 @@ snc_cribl_mcp/
 │   │   ├── variables.py      # Variable collection helpers
 │   │   ├── users.py          # Local user create/replicate helpers
 │   │   ├── group_sync.py     # Whole group/fleet copy and validation helpers
+│   │   ├── edge_provisioning.py  # Edge fleet creation and mapping-ruleset replication
+│   │   ├── config_manifest.py  # Parallel, review-gated manifest workflows
+│   │   ├── manifest_state.py # Durable SQLite manifest plans and apply receipts
+│   │   ├── git_diff.py       # Bounded Git diff pagination and size limits
+│   │   ├── leader_git.py     # Leader-level Git review and finalization helpers
+│   │   ├── leader_overview.py  # Compact leader operational overview builder
 │   │   ├── version_control.py # Group/fleet Git commit, deployment, and push workflows
 │   │   ├── version_control_jobs.py # Non-blocking mutation execution and polling
+│   │   ├── version_control_progress.py # Durable fleet progress tracking for commit/deploy jobs
 │   │   ├── system_settings.py # Global system setting sync helpers
 │   │   ├── packs.py          # Top-level Pack management helpers
 │   │   ├── config_objects.py # Consolidated config object response shaping
@@ -613,6 +622,7 @@ snc_cribl_mcp/
 │   │   └── validation_errors.py  # SDK validation error handling
 │   ├── tools/            # MCP tool registrations
 │   │   ├── common.py         # Shared tool registration utilities
+│   │   ├── params.py         # Described parameter types for MCP tool signatures
 │   │   ├── copy_resource_config.py
 │   │   ├── list_groups.py
 │   │   ├── list_sources.py
@@ -624,6 +634,9 @@ snc_cribl_mcp/
 │   │   ├── list_variables.py
 │   │   ├── users.py
 │   │   ├── group_sync.py
+│   │   ├── edge_provisioning.py  # Edge fleet creation and ruleset replication tools
+│   │   ├── config_manifest.py  # Parallel configuration-manifest tools
+│   │   ├── leader_overview.py  # Leader operational overview tool
 │   │   ├── version_control.py
 │   │   ├── system_settings.py
 │   │   ├── packs.py
@@ -637,13 +650,18 @@ snc_cribl_mcp/
 ├── tests/
 │   └── unit/             # Unit tests with pytest
 ├── pyproject.toml        # Project dependencies and tool config
+├── config.example.toml   # Example Cribl server configuration
+├── config.toml           # Local Cribl server configuration (not committed)
 └── .env                  # Local configuration (not committed)
 ```
 
 ## Development
 
-The current toolchain is Python 3.15, FastMCP 4.2.10, cribl-control-plane 0.15.0,
-Astral ty 1.5.0, and Ruff 0.17.8. Use `uv sync` to reproduce it.
+`pyproject.toml` declares lower-bound toolchain constraints (including Python `>=3.15`,
+FastMCP `>=4.2.10`, `cribl-control-plane>=0.15.0`, Astral `ty>=1.2.0`, and `ruff>=0.17.6`).
+`uv sync` installs packages matching those lower-bound constraints; because `.gitignore`
+ignores `uv.lock`, `uv sync` resolves compatible newer releases unless a local lockfile
+already exists.
 Generated SDK minor versions need contract and live-tool validation before adoption.
 
 Pipeline reads and writes preserve raw JSON through the SDK-owned HTTP client because
