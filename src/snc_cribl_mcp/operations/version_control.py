@@ -38,7 +38,9 @@ _GROUP_GIT_FIELDS = "git.commit,git.localChanges"
 _MAX_SUMMARY_PATHS = 100
 _MAX_STATUS_PATHS = 25
 _MAX_ERROR_MESSAGE_CHARS = 2000
-_MAX_LEADER_PATH_CHARS = 1024
+_MAX_GIT_PATH_CHARS = 1024
+_MAX_LEADER_PATH_CHARS = _MAX_GIT_PATH_CHARS
+_GIT_PATHSPEC_METACHARS = "*?[]:\\"
 _LEADER_METADATA_PATH = "local/cribl/groups.yml"
 # Abbreviated through full SHA-1/SHA-256 object names.
 _GIT_HASH = re.compile(r"[0-9a-f]{7,64}")
@@ -354,14 +356,24 @@ def _status_changed_paths(status: dict[str, Any]) -> list[str]:  # ruff: ignore[
     return sorted(paths)
 
 
-def _status_summary(status: dict[str, Any], *, ignore_groups_yml: bool = False) -> dict[str, Any]:
-    """Build a compact, stable summary from a Git status item."""
+def _filtered_status_paths(
+    status: dict[str, Any],
+    *,
+    ignore_groups_yml: bool = False,
+) -> tuple[list[str], list[str], list[str]]:
+    """Return filtered changed paths, conflicted paths, and ignored metadata paths."""
     changed_paths = _status_changed_paths(status)
     conflicts = status.get("conflicted")
     conflicted = sorted(str(item) for item in cast("list[object]", conflicts)) if isinstance(conflicts, list) else []
     ignored = [_LEADER_METADATA_PATH] if ignore_groups_yml and _LEADER_METADATA_PATH in changed_paths else []
     # A conflict still needs resolution even when ordinary metadata edits are ignored.
     changed_paths = [path for path in changed_paths if path not in ignored or path in conflicted]
+    return changed_paths, conflicted, ignored
+
+
+def _status_summary(status: dict[str, Any], *, ignore_groups_yml: bool = False) -> dict[str, Any]:
+    """Build a compact, stable summary from a Git status item."""
+    changed_paths, conflicted, ignored = _filtered_status_paths(status, ignore_groups_yml=ignore_groups_yml)
     return {
         "branch": _optional_text(status.get("current")),
         "ahead": _optional_int(status.get("ahead")) or 0,
@@ -451,13 +463,17 @@ def _execution_change_counts(
     }
 
 
-async def _group_status(resolved: ResolvedControlPlane, target: GroupTarget) -> dict[str, Any]:
-    """Retrieve full scoped Git status and combine it with deployment metadata."""
+async def _group_status_with_paths(
+    resolved: ResolvedControlPlane,
+    target: GroupTarget,
+) -> tuple[dict[str, Any], set[str]]:
+    """Retrieve full scoped Git status, deployment metadata, and untruncated changed paths."""
     response = await resolved.client.versions.statuses.get_async(
         server_url=_group_server_url(resolved.config.base_url_str, target.group_id),
         timeout_ms=resolved.config.timeout_ms,
     )
     status = _first_counted_item(response) or {}
+    changed_paths, _, _ = _filtered_status_paths(status, ignore_groups_yml=True)
     summary = _status_summary(status, ignore_groups_yml=True)
     committed_version = target.committed_version
     if committed_version is None:
@@ -484,6 +500,12 @@ async def _group_status(resolved: ResolvedControlPlane, target: GroupTarget) -> 
             "incompatible_worker_count": target.incompatible_worker_count,
         }
     )
+    return summary, set(changed_paths)
+
+
+async def _group_status(resolved: ResolvedControlPlane, target: GroupTarget) -> dict[str, Any]:
+    """Retrieve full scoped Git status and combine it with deployment metadata."""
+    summary, _ = await _group_status_with_paths(resolved, target)
     return summary
 
 
@@ -879,10 +901,11 @@ async def _create_group_commit(
     files: list[str] | None,
 ) -> tuple[str, dict[str, Any]]:
     """Commit pending changes for one scoped group/fleet."""
+    selected_files = validate_group_commit_files(files)
     response = await resolved.client.versions.commits.create_async(
         message=message,
         effective=effective,
-        files=files,
+        files=selected_files,
         server_url=_group_server_url(resolved.config.base_url_str, target.group_id),
         timeout_ms=resolved.config.timeout_ms,
     )
@@ -1027,6 +1050,7 @@ async def collect_group_git_diff(
     if compare_to not in {"deployed", "head"}:
         msg = "compare_to must be exactly 'deployed' or 'head'."
         raise ValueError(msg)
+    validated_filename = validate_group_diff_filename(filename)
 
     async with connect_to_server(server) as resolved:
         target = await _get_target(resolved, product=product, selector=group)
@@ -1042,11 +1066,11 @@ async def collect_group_git_diff(
             resolved,
             target,
             commit=comparison_commit,
-            filename=filename,
+            filename=validated_filename,
             diff_line_limit=0,
         )
         pending = comparison
-        if comparison_commit is not None or filename is not None:
+        if comparison_commit is not None or validated_filename is not None:
             pending = await _fetch_diff(resolved, target, diff_line_limit=0)
 
         diff, page = bounded_diff(_diff_files(comparison["payload"]), line_limit=diff_line_limit, line_offset=line_offset)
@@ -1100,6 +1124,34 @@ async def collect_leader_git_diff(
         }
 
 
+def _missing_group_file_reasons(
+    target: GroupTarget,
+    selected_files: list[str] | None,
+    status_paths: set[str],
+    pending_diff: dict[str, Any],
+) -> list[str]:
+    """Return blocking reasons for requested group commit files absent from pending changes."""
+    if selected_files is None:
+        return []
+    diff_paths = {
+        path
+        for diff_file in _diff_files(cast("dict[str, Any]", pending_diff["payload"]))
+        for path in _diff_file_paths(diff_file)
+    }
+    pending_paths = status_paths | diff_paths
+    reasons: list[str] = []
+    for path in selected_files:
+        if path in pending_paths:
+            continue
+        if any(pending.startswith(f"{path}/") for pending in pending_paths):
+            reasons.append(f"'{path}' is a directory; select individual pending files.")
+        else:
+            reasons.append(
+                f"Requested file '{path}' is not in the pending changes for {target.product.value} target '{target.group_id}'."
+            )
+    return reasons
+
+
 async def _build_group_plan(
     resolved: ResolvedControlPlane,
     target: GroupTarget,
@@ -1111,7 +1163,8 @@ async def _build_group_plan(
     deploy: bool = True,
 ) -> dict[str, Any]:
     """Build a mutation plan for one group/fleet."""
-    git_status = await _group_status(resolved, target)
+    selected_files = validate_group_commit_files(files)
+    git_status, status_paths = await _group_status_with_paths(resolved, target)
     pending_diff = await _fetch_diff(resolved, target, diff_line_limit=0)
     has_pending = (
         not bool(git_status["clean"]) or bool(pending_diff["summary"]["file_count"]) or bool(git_status["local_changes"])
@@ -1124,7 +1177,7 @@ async def _build_group_plan(
     elif deploy and committed_version is not None and not _same_version(committed_version, deployed_version):
         action = "deploy"
 
-    blocked_reasons: list[str] = []
+    blocked_reasons = _missing_group_file_reasons(target, selected_files, status_paths, pending_diff)
     if git_status["conflicted"]:
         blocked_reasons.append("The group/fleet Git working tree contains conflicts.")
     leader_status = await _global_status(resolved)
@@ -1146,11 +1199,11 @@ async def _build_group_plan(
         "target": _target_ref(target),
         "action": action,
         "message": message,
-        "files": files,
+        "files": selected_files,
         "effective": effective,
         "push": push,
         "git": _compact_git_status(git_status, include_change_metadata=False),
-        "changes": _plan_change_summary(git_status, pending_diff, files=files),
+        "changes": _plan_change_summary(git_status, pending_diff, files=selected_files),
         "leader_git": _compact_git_status(leader_status),
         "leader_blocked_paths": [],
         "git_integration": git_info,
@@ -1175,24 +1228,69 @@ def _validate_execution_plan(plan: dict[str, Any], expected_plan_sha256: str | N
         raise ValueError(msg)
 
 
-def _validate_leader_files(files: list[str]) -> list[str]:
+def validate_relative_git_path(path: str, *, scope: Literal["group", "leader"] = "group") -> str:
+    """Validate one literal relative Git path for group or Leader operations."""
+    parts = path.split("/")
+    invalid = (
+        not path
+        or not path.strip()
+        or len(path) > _MAX_GIT_PATH_CHARS
+        or not path.isprintable()
+        or any(char in path for char in _GIT_PATHSPEC_METACHARS)
+        or any(part in {"", ".", ".."} or part.casefold() == ".git" or part.startswith("-") for part in parts)
+        or (scope == "leader" and parts[0] == "groups")
+    )
+    if invalid:
+        if scope == "leader":
+            msg = (
+                "Use explicit relative Leader file paths; group paths, directories, traversal segments, '.git' paths, "
+                "leading dashes, and Git pathspecs are not allowed."
+            )
+        else:
+            msg = (
+                "Use explicit relative file paths; traversal segments, '.git' paths, leading dashes, and Git pathspecs "
+                "are not allowed."
+            )
+        raise ValueError(msg)
+    return path
+
+
+def validate_group_diff_filename(filename: str | None) -> str | None:
+    """Validate an optional group/fleet diff filename."""
+    if filename is None:
+        return None
+    return validate_relative_git_path(filename, scope="group")
+
+
+def validate_group_commit_files(files: list[str] | None) -> list[str] | None:
+    """Validate and deduplicate an optional group/fleet commit file list."""
+    if files is None:
+        return None
+    if not files or len(files) > _MAX_SUMMARY_PATHS:
+        msg = (
+            f"Select between 1 and {_MAX_SUMMARY_PATHS} explicit relative file paths, "
+            "or omit files to commit all pending changes."
+        )
+        raise ValueError(msg)
+    return sorted({validate_relative_git_path(path, scope="group") for path in files})
+
+
+def validate_leader_diff_filename(filename: str) -> str:
+    """Validate one explicit Leader diff filename."""
+    return validate_relative_git_path(filename, scope="leader")
+
+
+def validate_leader_commit_files(files: list[str]) -> list[str]:
     """Require explicit literal Leader paths, never a broad Git pathspec."""
     if not files or len(files) > _MAX_SUMMARY_PATHS:
         msg = f"Select between 1 and {_MAX_SUMMARY_PATHS} explicit Leader file paths."
         raise ValueError(msg)
-    for path in files:
-        parts = path.split("/")
-        if (
-            not path
-            or len(path) > _MAX_LEADER_PATH_CHARS
-            or any(part in {"", ".", "..", ".git"} for part in parts)
-            or parts[0] == "groups"
-            or any(char in path for char in "*?[]:\\")
-            or not path.isprintable()
-        ):
-            msg = "Use explicit relative Leader file paths; group paths, directories, and Git pathspecs are not allowed."
-            raise ValueError(msg)
-    return sorted(set(files))
+    return sorted({validate_relative_git_path(path, scope="leader") for path in files})
+
+
+def _validate_leader_files(files: list[str]) -> list[str]:
+    """Require explicit literal Leader paths, never a broad Git pathspec."""
+    return validate_leader_commit_files(files)
 
 
 async def _build_leader_commit_plan(
@@ -1341,13 +1439,14 @@ async def commit_group_config(
 ) -> dict[str, Any]:
     """Plan or commit one group/fleet without deploying it."""
     normalized_message = _validate_message(message)
+    selected_files = validate_group_commit_files(files)
     async with connect_to_server(server) as resolved:
         target = await _get_target(resolved, product=product, selector=group)
         plan = await _build_group_plan(
             resolved,
             target,
             message=normalized_message,
-            files=files,
+            files=selected_files,
             effective=effective,
             push=push,
             deploy=False,
@@ -1370,7 +1469,7 @@ async def commit_group_config(
             target,
             message=normalized_message,
             effective=effective,
-            files=files,
+            files=selected_files,
         )
         try:
             if push:
@@ -1550,13 +1649,14 @@ async def commit_and_deploy_group(
 ) -> dict[str, Any]:
     """Plan or commit and deploy one Stream group or Edge fleet."""
     normalized_message = _validate_message(message)
+    selected_files = validate_group_commit_files(files)
     async with connect_to_server(server) as resolved:
         target = await _get_target(resolved, product=product, selector=group)
         plan = await _build_group_plan(
             resolved,
             target,
             message=normalized_message,
-            files=files,
+            files=selected_files,
             effective=effective,
             push=push,
         )
@@ -1583,7 +1683,7 @@ async def commit_and_deploy_group(
                     target,
                     message=normalized_message,
                     effective=effective,
-                    files=files,
+                    files=selected_files,
                 )
                 completed_steps.append("group_commit")
             except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - return a stable workflow failure payload

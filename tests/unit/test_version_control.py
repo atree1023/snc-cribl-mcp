@@ -2219,3 +2219,190 @@ def test_status_ignores_only_exact_groups_metadata_and_keeps_conflicts() -> None
     conflict = vc._status_summary({"conflicted": [path]}, ignore_groups_yml=True)
     assert not conflict["clean"]
     assert conflict["conflict_count"] == 1
+
+
+@pytest.mark.parametrize(
+    "invalid_path",
+    [
+        "",
+        "   ",
+        "a/" * 513,
+        "local/cribl/inputs\n.yml",
+        "local/\x00inputs.yml",
+        "/local/cribl/inputs.yml",
+        "local/cribl/",
+        "local//inputs.yml",
+        ".",
+        "./local/cribl/inputs.yml",
+        "../../local/cribl/groups.yml",
+        "local/../inputs.yml",
+        ".git/config",
+        "local/.git/HEAD",
+        "local/.GIT/config",
+        r"local\cribl\inputs.yml",
+        "*",
+        "local/*.yml",
+        "local/?.yml",
+        "local/[a].yml",
+        ":(top)local/inputs.yml",
+        "--stat",
+        "--all",
+        "-p",
+        "local/-flag.yml",
+        "local/cribl/--all",
+    ],
+)
+def test_validate_relative_git_path_rejects_unsafe_inputs(invalid_path: str) -> None:
+    """Shared Git path validator should reject traversal, .git, globs, and leading dashes."""
+    with pytest.raises(ValueError, match="relative file paths"):
+        vc.validate_relative_git_path(invalid_path, scope="group")
+    with pytest.raises(ValueError, match="relative Leader file paths"):
+        vc.validate_relative_git_path(invalid_path, scope="leader")
+
+
+def test_validate_relative_git_path_accepts_valid_paths_and_enforces_scope() -> None:
+    """Valid relative paths are preserved; Leader scope still rejects groups/ paths."""
+    assert vc.validate_relative_git_path("local/cribl/inputs.yml", scope="group") == "local/cribl/inputs.yml"
+    assert vc.validate_relative_git_path("groups/default/local/cribl/inputs.yml", scope="group") == (
+        "groups/default/local/cribl/inputs.yml"
+    )
+    assert vc.validate_relative_git_path("local/cribl/groups.yml", scope="leader") == "local/cribl/groups.yml"
+    with pytest.raises(ValueError, match="Leader"):
+        vc.validate_relative_git_path("groups/default/local/cribl/inputs.yml", scope="leader")
+
+
+@pytest.mark.parametrize("bad_filename", ["../../local/cribl/groups.yml", "*", "--stat", ".git/config", ""])
+async def test_group_git_diff_rejects_invalid_filename_before_api_call(
+    monkeypatch: pytest.MonkeyPatch, bad_filename: str
+) -> None:
+    """Group diff must reject invalid filenames before opening any Cribl connection."""
+    connect_mock = MagicMock(side_effect=AssertionError("connect_to_server must not be called"))
+    monkeypatch.setattr(vc, "connect_to_server", connect_mock)
+    with pytest.raises(ValueError, match="relative file paths"):
+        await vc.collect_group_git_diff(
+            "test",
+            product=ProductsCore.STREAM,
+            group="default",
+            filename=bad_filename,
+        )
+    connect_mock.assert_not_called()
+
+
+@pytest.mark.parametrize("bad_filename", ["--stat", "-p", "local/-flag.yml", "../../local/cribl/groups.yml", "*"])
+async def test_leader_git_diff_rejects_invalid_filename_before_api_call(
+    monkeypatch: pytest.MonkeyPatch, bad_filename: str
+) -> None:
+    """Leader diff must reject leading-dash flags and unsafe paths before opening any Cribl connection."""
+    connect_mock = MagicMock(side_effect=AssertionError("connect_to_server must not be called"))
+    monkeypatch.setattr(vc, "connect_to_server", connect_mock)
+    with pytest.raises(ValueError, match="Leader"):
+        await vc.collect_leader_git_diff("test", filename=bad_filename)
+    connect_mock.assert_not_called()
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+@pytest.mark.parametrize(
+    "bad_files",
+    [
+        [],
+        [f"local/cribl/file-{i}.yml" for i in range(101)],
+        ["../../local/cribl/groups.yml", "*", "--all"],
+        ["local/cribl/inputs.yml", "--stat"],
+        [".git/config"],
+    ],
+)
+async def test_group_commit_operations_reject_invalid_files_before_api_call(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    dry_run: bool,
+    bad_files: list[str],
+) -> None:
+    """Group commit and commit-and-deploy must reject invalid files in both dry_run modes before connecting."""
+    connect_mock = MagicMock(side_effect=AssertionError("connect_to_server must not be called"))
+    monkeypatch.setattr(vc, "connect_to_server", connect_mock)
+    with pytest.raises(ValueError, match=r"relative file paths"):
+        await vc.commit_group_config(
+            "test",
+            product=ProductsCore.STREAM,
+            group="default",
+            message="Commit test",
+            files=bad_files,
+            dry_run=dry_run,
+            expected_plan_sha256="dummy" if not dry_run else None,
+        )
+    with pytest.raises(ValueError, match=r"relative file paths"):
+        await vc.commit_and_deploy_group(
+            "test",
+            product=ProductsCore.STREAM,
+            group="default",
+            message="Commit and deploy test",
+            files=bad_files,
+            dry_run=dry_run,
+            expected_plan_sha256="dummy" if not dry_run else None,
+        )
+    connect_mock.assert_not_called()
+
+
+async def test_group_commit_deduplicates_files_and_blocks_unpending_or_directory_paths(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Group commit plans deduplicate valid pending paths and block unknown or directory paths."""
+    state = _group_payload("default", product=ProductsCore.STREAM)
+    harness = _Harness((ProductsCore.STREAM, state))
+    extra_paths = [f"local/cribl/file-{i:02d}.yml" for i in range(30)]
+    target_beyond_preview = extra_paths[-1]
+    harness.changed_paths_by_group["default"] = extra_paths
+    harness.diff_paths_by_group["default"] = [extra_paths[0], target_beyond_preview]
+    _install_harness(monkeypatch, harness)
+
+    # Deduplication and untruncated pending-path check (>25 files in Git status).
+    planned = await vc.commit_group_config(
+        "test",
+        product=ProductsCore.STREAM,
+        group="default",
+        message="Commit deduplicated",
+        files=[target_beyond_preview, extra_paths[0], target_beyond_preview],
+    )
+    assert planned["plan"]["blocked_reasons"] == []
+    assert planned["plan"]["files"] == [extra_paths[0], target_beyond_preview]
+    result = await vc.commit_group_config(
+        "test",
+        product=ProductsCore.STREAM,
+        group="default",
+        message="Commit deduplicated",
+        files=[target_beyond_preview, extra_paths[0], target_beyond_preview],
+        dry_run=False,
+        expected_plan_sha256=planned["plan"]["plan_sha256"],
+    )
+    assert result["status"] == "committed"
+    harness.client.versions.commits.create_async.assert_awaited_once()
+    assert harness.client.versions.commits.create_async.call_args.kwargs["files"] == [
+        extra_paths[0],
+        target_beyond_preview,
+    ]
+
+    # Reset and verify unpending file and directory prefix block both planning and execution.
+    harness.client.versions.commits.create_async.reset_mock()
+    state["git"]["localChanges"] = 1
+    blocked_plan = (
+        await vc.commit_group_config(
+            "test",
+            product=ProductsCore.STREAM,
+            group="default",
+            message="Commit unknown",
+            files=["local/cribl", "local/cribl/not-pending.yml"],
+        )
+    )["plan"]
+    assert any("directory" in reason for reason in blocked_plan["blocked_reasons"])
+    assert any("not-pending.yml" in reason for reason in blocked_plan["blocked_reasons"])
+    with pytest.raises(ValueError, match="blocked"):
+        await vc.commit_group_config(
+            "test",
+            product=ProductsCore.STREAM,
+            group="default",
+            message="Commit unknown",
+            files=["local/cribl", "local/cribl/not-pending.yml"],
+            dry_run=False,
+            expected_plan_sha256=blocked_plan["plan_sha256"],
+        )
+    harness.client.versions.commits.create_async.assert_not_awaited()
