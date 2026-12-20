@@ -41,7 +41,6 @@ _GROUP_GIT_FIELDS = "git.commit,git.localChanges"
 _MAX_SUMMARY_PATHS = 100
 _MAX_STATUS_PATHS = 25
 _MAX_GIT_PATH_CHARS = 1024
-_MAX_LEADER_PATH_CHARS = _MAX_GIT_PATH_CHARS
 _GIT_PATHSPEC_METACHARS = "*?[]:\\"
 _LEADER_METADATA_PATH = "local/cribl/groups.yml"
 # Abbreviated through full SHA-1/SHA-256 object names.
@@ -433,17 +432,12 @@ def _compact_git_status(
     status: dict[str, Any],
     *,
     include_change_metadata: bool = True,
-    include_changed_paths: bool = False,
 ) -> dict[str, Any]:
     """Return safety-relevant Git state without repeating changed path previews."""
     excluded = {"changed_paths", "changed_paths_truncated"}
     if not include_change_metadata:
         excluded.update({"changed_count", "changed_paths_sha256"})
-    compact = {key: value for key, value in status.items() if key not in excluded}
-    if include_changed_paths:
-        compact["changed_paths"] = status.get("changed_paths", [])
-        compact["changed_paths_truncated"] = bool(status.get("changed_paths_truncated"))
-    return compact
+    return {key: value for key, value in status.items() if key not in excluded}
 
 
 def _target_status_snapshot(target: GroupTarget, git_status: dict[str, Any]) -> dict[str, Any]:
@@ -489,11 +483,9 @@ def _plan_change_summary(
 def _execution_change_counts(
     git_status: dict[str, Any],
     pending_diff: dict[str, Any],
-    *,
-    files: list[str] | None = None,
 ) -> dict[str, Any]:
     """Return change counts for execution results without path previews."""
-    plan_summary = _plan_change_summary(git_status, pending_diff, files=files)
+    plan_summary = _plan_change_summary(git_status, pending_diff)
     return {
         key: value
         for key, value in plan_summary.items()
@@ -608,13 +600,12 @@ async def _fetch_diff(
     *,
     commit: str | None = None,
     filename: str | None = None,
-    diff_line_limit: int = 0,
 ) -> dict[str, Any]:
     """Retrieve and serialize a scoped Git diff."""
     response = await resolved.client.versions.commits.diff_async(
         commit=commit,
         filename=filename,
-        diff_line_limit=diff_line_limit,
+        diff_line_limit=0,
         server_url=_group_server_url(resolved.config.base_url_str, target.group_id),
         timeout_ms=resolved.config.timeout_ms,
     )
@@ -1157,11 +1148,10 @@ async def collect_group_git_diff(
             target,
             commit=comparison_commit,
             filename=validated_filename,
-            diff_line_limit=0,
         )
         pending = comparison
         if comparison_commit is not None or validated_filename is not None:
-            pending = await _fetch_diff(resolved, target, diff_line_limit=0)
+            pending = await _fetch_diff(resolved, target)
 
         diff, page = bounded_diff(_diff_files(comparison["payload"]), line_limit=diff_line_limit, line_offset=line_offset)
 
@@ -1255,7 +1245,7 @@ async def _build_group_plan(
     """Build a mutation plan for one group/fleet."""
     selected_files = validate_group_commit_files(files)
     git_status, status_paths = await _group_status_with_paths(resolved, target)
-    pending_diff = await _fetch_diff(resolved, target, diff_line_limit=0)
+    pending_diff = await _fetch_diff(resolved, target)
     has_pending = (
         not bool(git_status["clean"]) or bool(pending_diff["summary"]["file_count"]) or bool(git_status["local_changes"])
     )
@@ -1909,7 +1899,7 @@ async def _build_all_plan(
     async def _read_target(target: GroupTarget) -> tuple[dict[str, Any], dict[str, Any]]:
         git_status, pending = await asyncio.gather(
             _bounded_call(semaphore, _group_status(resolved, target)),
-            _bounded_call(semaphore, _fetch_diff(resolved, target, diff_line_limit=0)),
+            _bounded_call(semaphore, _fetch_diff(resolved, target)),
         )
         return git_status, pending
 
@@ -2080,7 +2070,7 @@ async def commit_and_deploy_all(  # ruff: ignore[complex-structure, too-many-bra
             try:
                 target, pending = await asyncio.gather(
                     _refresh_target(resolved, planned_target),
-                    _fetch_diff(resolved, planned_target, diff_line_limit=0),
+                    _fetch_diff(resolved, planned_target),
                 )
                 git_status = await _group_status(resolved, target)
                 initial_target_plan = initial_target_plans[target.product, target.group_id]

@@ -4,8 +4,8 @@
 Walks production source modules starting from the package console-script entry
 point declared in ``pyproject.toml`` (``snc_cribl_mcp.server:main``) without
 importing or scanning ``tests/``. Reports orphaned modules and unreachable
-top-level functions, classes, and type aliases with their repo-relative paths,
-line numbers, and fully qualified symbol names.
+top-level functions, classes, type aliases, and variables with their
+repo-relative paths, line numbers, and fully qualified symbol names.
 """
 
 import argparse
@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-type FindingKind = Literal["module", "function", "class", "type_alias"]
+type FindingKind = Literal["module", "function", "class", "type_alias", "variable"]
 type DefinitionKind = Literal["function", "class", "type_alias", "variable"]
 
 DEFAULT_REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -546,18 +546,16 @@ def _collect_unreachable_findings(
                 findings.append(UnreachableFinding(kind="module", path=rel_path, lineno=1, symbol=mod_name))
             continue
 
-        for sym_def in sorted(mod.definitions.values(), key=lambda item: (item.lineno, item.name)):
-            if sym_def.kind == "variable":
-                continue
-            if (mod_name, sym_def.name) not in reached_symbols:
-                findings.append(
-                    UnreachableFinding(
-                        kind=sym_def.kind,
-                        path=rel_path,
-                        lineno=sym_def.lineno,
-                        symbol=f"{mod_name}.{sym_def.name}",
-                    ),
-                )
+        findings.extend(
+            UnreachableFinding(
+                kind=sym_def.kind,
+                path=rel_path,
+                lineno=sym_def.lineno,
+                symbol=f"{mod_name}.{sym_def.name}",
+            )
+            for sym_def in sorted(mod.definitions.values(), key=lambda item: (item.lineno, item.name))
+            if (mod_name, sym_def.name) not in reached_symbols
+        )
     return tuple(findings)
 
 

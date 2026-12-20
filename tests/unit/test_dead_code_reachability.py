@@ -138,6 +138,51 @@ def test_unreachable_function_fails_even_when_imported_by_tests(tmp_path: Path) 
     assert "src/demo_pkg/helpers.py:4: unreachable function demo_pkg.helpers.dead_helper" in formatted
 
 
+def test_unreachable_module_variable_fails_while_referenced_constant_passes(tmp_path: Path) -> None:
+    """Detect unreachable top-level variables/constants while allowing referenced ones."""
+    _write_minimal_pyproject(tmp_path)
+    _write_file(tmp_path, "src/demo_pkg/__init__.py", "")
+    _write_file(
+        tmp_path,
+        "src/demo_pkg/server.py",
+        "from .constants import LIVE_LIMIT\n\ndef main() -> int:\n    return LIVE_LIMIT\n",
+    )
+    _write_file(
+        tmp_path,
+        "src/demo_pkg/constants.py",
+        "LIVE_LIMIT = 42\nDEAD_LIMIT = 99\n",
+    )
+
+    failing_report = CHECKER.analyze_reachability(
+        repo_root=tmp_path,
+        package_name="demo_pkg",
+        allowlist={},
+        baseline=frozenset(),
+    )
+
+    assert not failing_report.ok
+    assert [(f.path, f.lineno, f.kind, f.symbol) for f in failing_report.unexpected_unreachable] == [
+        ("src/demo_pkg/constants.py", 2, "variable", "demo_pkg.constants.DEAD_LIMIT"),
+    ]
+    formatted = CHECKER.format_report(failing_report)
+    assert "src/demo_pkg/constants.py:2: unreachable variable demo_pkg.constants.DEAD_LIMIT" in formatted
+
+    _write_file(
+        tmp_path,
+        "src/demo_pkg/constants.py",
+        "LIVE_LIMIT = 42\n",
+    )
+
+    passing_report = CHECKER.analyze_reachability(
+        repo_root=tmp_path,
+        package_name="demo_pkg",
+        allowlist={},
+        baseline=frozenset(),
+    )
+
+    assert passing_report.ok, CHECKER.format_report(passing_report)
+
+
 def test_orphaned_module_fails_even_when_reexported_in_init_and_tested(tmp_path: Path) -> None:
     """Detect orphaned modules even if __init__.py re-exports them and tests/ imports them."""
     _write_minimal_pyproject(tmp_path)
