@@ -10,7 +10,8 @@ import asyncio
 import hashlib
 import json
 import re
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol, cast
 from urllib.parse import urlsplit, urlunsplit
@@ -1337,6 +1338,58 @@ def _validate_execution_plan(plan: dict[str, Any], expected_plan_sha256: str | N
         raise ValueError(msg)
 
 
+def _gate_execution_plan(
+    plan: dict[str, Any],
+    *,
+    dry_run: bool,
+    expected_plan_sha256: str | None,
+    noop_extra: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Return a dry-run or noop response, or validate the plan for execution."""
+    if dry_run:
+        return {"status": "planned", "dry_run": True, "plan": plan}
+    _validate_execution_plan(plan, expected_plan_sha256)
+    if plan["action"] == "noop":
+        return {
+            "status": "noop",
+            "dry_run": False,
+            "action": "noop",
+            "executed_plan_sha256": plan["plan_sha256"],
+            "push": _push_result(requested=False),
+            **(noop_extra or {}),
+        }
+    return None
+
+
+@asynccontextmanager
+async def _prepare_group_mutation(
+    server: str | None,
+    *,
+    product: ProductsCore,
+    group: str,
+    message: str,
+    files: list[str] | None,
+    effective: bool,
+    push: bool,
+    deploy: bool,
+) -> AsyncGenerator[tuple[ResolvedControlPlane, GroupTarget, dict[str, Any], str, list[str] | None]]:
+    """Validate group commit inputs, connect to the server, and build the group plan."""
+    normalized_message = _validate_message(message)
+    selected_files = validate_group_commit_files(files)
+    async with connect_to_server(server) as resolved:
+        target = await _get_target(resolved, product=product, selector=group)
+        plan = await _build_group_plan(
+            resolved,
+            target,
+            message=normalized_message,
+            files=selected_files,
+            effective=effective,
+            push=push,
+            deploy=deploy,
+        )
+        yield resolved, target, plan, normalized_message, selected_files
+
+
 def validate_relative_git_path(path: str, *, scope: Literal["group", "leader"] = "group") -> str:
     """Validate one literal relative Git path for group or Leader operations."""
     parts = path.split("/")
@@ -1476,20 +1529,14 @@ async def commit_leader_config(
     normalized_message = _validate_message(message)
     async with connect_to_server(server) as resolved:
         plan = await _build_leader_commit_plan(resolved, message=normalized_message, files=selected, push=push)
-        if dry_run:
-            return {"status": "planned", "dry_run": True, "plan": plan}
-        _validate_execution_plan(plan, expected_plan_sha256)
-        result: dict[str, Any] = {
-            "status": "noop",
-            "dry_run": False,
-            "scope": "leader",
-            "action": plan["action"],
-            "executed_plan_sha256": plan["plan_sha256"],
-            "push": _push_result(requested=False),
-            "completed_steps": [],
-        }
-        if plan["action"] == "noop":
-            return result
+        gated = _gate_execution_plan(
+            plan,
+            dry_run=dry_run,
+            expected_plan_sha256=expected_plan_sha256,
+            noop_extra={"scope": "leader", "completed_steps": []},
+        )
+        if gated is not None:
+            return gated
         response = await resolved.client.versions.commits.create_async(
             message=normalized_message,
             files=plan["pending_files"],
@@ -1500,11 +1547,16 @@ async def commit_leader_config(
         if version is None:
             msg = "Cribl did not return a commit hash after committing the selected Leader files."
             raise RuntimeError(msg)
-        result.update(
-            status="committed",
-            commit=_commit_result_summary(payload, version=version, changes=plan["changes"]),
-            completed_steps=["leader_commit"],
-        )
+        result: dict[str, Any] = {
+            "status": "committed",
+            "dry_run": False,
+            "scope": "leader",
+            "action": plan["action"],
+            "executed_plan_sha256": plan["plan_sha256"],
+            "commit": _commit_result_summary(payload, version=version, changes=plan["changes"]),
+            "push": _push_result(requested=False),
+            "completed_steps": ["leader_commit"],
+        }
         try:
             if push:
                 await _push(resolved)
@@ -1547,31 +1599,19 @@ async def commit_group_config(
     expected_plan_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Plan or commit one group/fleet without deploying it."""
-    normalized_message = _validate_message(message)
-    selected_files = validate_group_commit_files(files)
-    async with connect_to_server(server) as resolved:
-        target = await _get_target(resolved, product=product, selector=group)
-        plan = await _build_group_plan(
-            resolved,
-            target,
-            message=normalized_message,
-            files=selected_files,
-            effective=effective,
-            push=push,
-            deploy=False,
-        )
-        if dry_run:
-            return {"status": "planned", "dry_run": True, "plan": plan}
-
-        _validate_execution_plan(plan, expected_plan_sha256)
-        if plan["action"] == "noop":
-            return {
-                "status": "noop",
-                "dry_run": False,
-                "action": "noop",
-                "executed_plan_sha256": plan["plan_sha256"],
-                "push": _push_result(requested=False),
-            }
+    async with _prepare_group_mutation(
+        server,
+        product=product,
+        group=group,
+        message=message,
+        files=files,
+        effective=effective,
+        push=push,
+        deploy=False,
+    ) as (resolved, target, plan, normalized_message, selected_files):
+        gated = _gate_execution_plan(plan, dry_run=dry_run, expected_plan_sha256=expected_plan_sha256)
+        if gated is not None:
+            return gated
 
         version, response = await _create_group_commit(
             resolved,
@@ -1716,19 +1756,14 @@ async def deploy_group_config(
             "blocked_reasons": blocked_reasons,
         }
         plan = {**plan_body, "plan_sha256": _canonical_digest(plan_body)}
-        if dry_run:
-            return {"status": "planned", "dry_run": True, "plan": plan}
-
-        _validate_execution_plan(plan, expected_plan_sha256)
-        if plan["action"] == "noop":
-            return {
-                "status": "noop",
-                "dry_run": False,
-                "action": "noop",
-                "executed_plan_sha256": plan["plan_sha256"],
-                "version": normalized_version,
-                "push": _push_result(requested=False),
-            }
+        gated = _gate_execution_plan(
+            plan,
+            dry_run=dry_run,
+            expected_plan_sha256=expected_plan_sha256,
+            noop_extra={"version": normalized_version},
+        )
+        if gated is not None:
+            return gated
         result = await _deploy_and_finalize(
             resolved,
             target,
@@ -1757,30 +1792,19 @@ async def commit_and_deploy_group(
     expected_plan_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Plan or commit and deploy one Stream group or Edge fleet."""
-    normalized_message = _validate_message(message)
-    selected_files = validate_group_commit_files(files)
-    async with connect_to_server(server) as resolved:
-        target = await _get_target(resolved, product=product, selector=group)
-        plan = await _build_group_plan(
-            resolved,
-            target,
-            message=normalized_message,
-            files=selected_files,
-            effective=effective,
-            push=push,
-        )
-        if dry_run:
-            return {"status": "planned", "dry_run": True, "plan": plan}
-
-        _validate_execution_plan(plan, expected_plan_sha256)
-        if plan["action"] == "noop":
-            return {
-                "status": "noop",
-                "dry_run": False,
-                "action": "noop",
-                "executed_plan_sha256": plan["plan_sha256"],
-                "push": _push_result(requested=False),
-            }
+    async with _prepare_group_mutation(
+        server,
+        product=product,
+        group=group,
+        message=message,
+        files=files,
+        effective=effective,
+        push=push,
+        deploy=True,
+    ) as (resolved, target, plan, normalized_message, selected_files):
+        gated = _gate_execution_plan(plan, dry_run=dry_run, expected_plan_sha256=expected_plan_sha256)
+        if gated is not None:
+            return gated
 
         commit_response: dict[str, Any] | None = None
         version = _optional_text(cast("dict[str, Any]", plan["git"]).get("committed_version"))
@@ -2313,18 +2337,9 @@ async def push_config_git(
             "blocked_reasons": blocked_reasons,
         }
         plan = {**plan_body, "plan_sha256": _canonical_digest(plan_body)}
-        if dry_run:
-            return {"status": "planned", "dry_run": True, "plan": plan}
-
-        _validate_execution_plan(plan, expected_plan_sha256)
-        if plan["action"] == "noop":
-            return {
-                "status": "noop",
-                "dry_run": False,
-                "action": "noop",
-                "executed_plan_sha256": plan["plan_sha256"],
-                "push": _push_result(requested=False),
-            }
+        gated = _gate_execution_plan(plan, dry_run=dry_run, expected_plan_sha256=expected_plan_sha256)
+        if gated is not None:
+            return gated
         push_readback = await _push_with_readback(resolved)
         return {
             "status": "pushed",
