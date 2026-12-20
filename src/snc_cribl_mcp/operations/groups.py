@@ -97,4 +97,4 @@ async def collect_product_groups(
     return result
 
 
-__all__ = ["HTTP_NOT_FOUND", "collect_product_groups", "serialize_config_group"]
+__all__ = ["collect_product_groups", "serialize_config_group"]

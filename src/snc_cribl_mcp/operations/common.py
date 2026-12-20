@@ -802,7 +802,6 @@ __all__ = [
     "HasItemsCount",
     "HttpCollectionContext",
     "ProductResult",
-    "SDKValidationError",
     "build_group_entry",
     "build_success_result",
     "build_unavailable_result",

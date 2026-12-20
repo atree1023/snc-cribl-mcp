@@ -26,10 +26,11 @@ from fastmcp import Context
 from pydantic import BaseModel, ValidationError
 
 import snc_cribl_mcp.config as config_module
+from snc_cribl_mcp.client.token_manager import TokenManager
+from snc_cribl_mcp.operations.groups import serialize_config_group
 from snc_cribl_mcp.server import (
     PRODUCTS,
     CriblConfig,
-    TokenManager,
     aclose_http_clients,
     app,
     collect_product_groups,
@@ -38,7 +39,6 @@ from snc_cribl_mcp.server import (
     handle_interrupt,
     list_groups_impl,
     main,
-    serialize_config_group,
 )
 
 

@@ -150,8 +150,6 @@ async def generic_list_tool(
 
 
 __all__ = [
-    "CollectorFunc",
-    "ProductResult",
     "ToolConfig",
     "build_tool_response",
     "collect_for_products",
