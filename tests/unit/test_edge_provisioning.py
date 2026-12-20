@@ -1229,3 +1229,39 @@ async def test_receipt_owned_existing_parent_changes_are_retryable(
     target.states[ProductsCore.EDGE, "parent"]["git"]["commit"] = "foreign"
     stale = await manifests.plan_config_manifest_replication("edge.yaml", state_store=store)
     assert stale["blocked_target_count"] == 1, stale
+
+
+def test_edge_fleet_accepts_aliases_and_field_names_and_forbids_extras() -> None:
+    """EdgeFleet should validate both camelCase aliases and snake_case names while serializing aliases."""
+    from_alias = EdgeFleet.model_validate(
+        {
+            "id": "edge-prod",
+            "workerRemoteAccess": True,
+            "isSearch": False,
+            "streamtags": ["prod"],
+        }
+    )
+    from_name = EdgeFleet.model_validate(
+        {
+            "id": "edge-prod",
+            "worker_remote_access": True,
+            "is_search": False,
+            "streamtags": ["prod"],
+        }
+    )
+
+    assert from_alias == from_name
+    assert from_alias.worker_remote_access is True
+    assert from_alias.is_search is False
+    expected_payload = {
+        "id": "edge-prod",
+        "workerRemoteAccess": True,
+        "isSearch": False,
+        "streamtags": ["prod"],
+        "type": "edge",
+    }
+    assert from_alias.payload() == expected_payload
+    assert from_name.payload() == expected_payload
+
+    with pytest.raises(ValidationError):
+        EdgeFleet.model_validate({"id": "edge-prod", "unknownField": True})

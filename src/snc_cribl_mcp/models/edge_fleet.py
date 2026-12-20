@@ -8,7 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field
 class EdgeFleet(BaseModel):
     """Create-only fleet declaration; inherits names an exact parent fleet ID."""
 
-    model_config = ConfigDict(extra="forbid", frozen=True, populate_by_name=True)
+    model_config = ConfigDict(extra="forbid", frozen=True, validate_by_name=True, validate_by_alias=True)
 
     id: str = Field(pattern=r"^[a-zA-Z0-9_-]+$", min_length=1, max_length=256)
     name: str | None = Field(default=None, min_length=1, max_length=256)
