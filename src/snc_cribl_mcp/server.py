@@ -171,7 +171,6 @@ async def list_groups_impl(ctx: Context, server: str | None = None) -> dict[str,
     }
 
 
-# Explicit re-exports for public API stability (and to satisfy linters)
 __all__ = [
     "PRODUCTS",
     "CriblConfig",
@@ -252,7 +251,6 @@ def _register_capabilities() -> None:
     resources.register(app, deps=deps)
 
 
-# Register all capabilities with the app instance (after function is defined)
 _register_capabilities()
 
 

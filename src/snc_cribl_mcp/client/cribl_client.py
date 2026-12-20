@@ -57,7 +57,7 @@ async def create_control_plane(
         "backoff",
         BackoffStrategy(1, 50, 1.1, 100),
         retry_connection_errors=True,
-    )  # Default retry strategy
+    )  # Custom backoff: 1 ms initial, 50 ms max, 1.1 exponent, 100 ms max elapsed; retries connection errors
     async with httpx.AsyncClient(verify=config.verify_ssl, timeout=timeout) as client:
         control_plane = CriblControlPlane(
             server_url=config.base_url_str,

@@ -54,7 +54,6 @@ async def collect_product_groups(
             timeout_ms=timeout_ms,
         )
     except ResponseValidationError as exc:
-        # Handle Pydantic validation errors from SDK
         await ctx.error(f"SDK validation error for groups in {product.value}: {exc}")
         cause = exc.cause
         body = exc.body if hasattr(exc, "body") else None

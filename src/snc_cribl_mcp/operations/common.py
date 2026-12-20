@@ -35,11 +35,9 @@ from .validation_errors import (
 
 logger = logging.getLogger("snc_cribl_mcp.operations.common")
 
-# HTTP status codes
 HTTP_NOT_FOUND = 404
 _MISSING = object()
 
-# Type aliases using Python 3.12+ syntax
 type GroupEntry = dict[str, Any]
 type ProductResult = dict[str, Any]
 # CollectorFunc is used by tools/common.py for collector function signatures
@@ -469,7 +467,6 @@ async def collect_items_via_sdk(
             timeout_ms=coll_ctx.timeout_ms,
         )
     except ResponseValidationError as exc:
-        # Handle Pydantic validation errors when listing groups
         await coll_ctx.ctx.error(f"SDK validation error listing {coll_ctx.product.value} groups: {exc}")
         cause = exc.cause
         body = exc.body if hasattr(exc, "body") else None
@@ -497,7 +494,6 @@ async def collect_items_via_sdk(
         msg = f"Network error while listing {coll_ctx.product.value} groups: {exception_detail(exc)}"
         raise RuntimeError(msg) from exc
 
-    # Keep groups with valid IDs inside the requested scope and fetch items in parallel
     group_ids = select_group_ids(groups, coll_ctx.group_id)
 
     if not group_ids:
@@ -516,7 +512,6 @@ async def collect_items_via_sdk(
     try:
         group_results: list[GroupEntry] = list(await asyncio.gather(*tasks))
     except SDKValidationError as exc:
-        # Return validation error response without partial results
         return exc.error_response
 
     return build_success_result([], is_grouped=True, groups=group_results)
@@ -547,7 +542,6 @@ def _handle_response_validation_error(
     cause = exc.cause
     body = exc.body if hasattr(exc, "body") else None
 
-    # Parse validation errors from Pydantic, or use empty list for unexpected cause types
     validation_errors = parse_validation_error(cause) if isinstance(cause, ValidationError) else []
 
     error_response = format_validation_error_response(
@@ -590,7 +584,6 @@ async def _collect_group_items_sdk(
             timeout_ms=coll_ctx.timeout_ms,
         )
     except ResponseValidationError as exc:
-        # Handle Pydantic validation errors from SDK
         await coll_ctx.ctx.error(
             f"SDK validation error for {coll_ctx.resource_type} in {coll_ctx.product.value} group '{group_id}': {exc}"
         )
@@ -671,7 +664,6 @@ async def collect_items_via_http(http_ctx: HttpCollectionContext) -> ProductResu
             timeout_ms=coll_ctx.timeout_ms,
         )
     except ResponseValidationError as exc:
-        # Handle Pydantic validation errors when listing groups
         await coll_ctx.ctx.error(f"SDK validation error listing {coll_ctx.product.value} groups: {exc}")
         cause = exc.cause
         body = exc.body if hasattr(exc, "body") else None
@@ -709,7 +701,6 @@ async def collect_items_via_http(http_ctx: HttpCollectionContext) -> ProductResu
     base_url = server_url.rstrip("/")
     headers = get_auth_headers(http_ctx.security)
 
-    # Keep groups with valid IDs inside the requested scope and fetch items in parallel
     group_ids = select_group_ids(groups, coll_ctx.group_id)
 
     if not group_ids:

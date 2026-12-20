@@ -15,10 +15,8 @@ from typing import Any, cast
 
 from pydantic import ValidationError
 
-# Type alias for JSON-compatible values
 type JsonValue = dict[str, Any] | list[Any] | str | int | float | bool | None
 
-# Maximum length for JSON values in error messages
 MAX_JSON_VALUE_LENGTH = 500
 REDACTED_VALUE = "[REDACTED]"
 
@@ -122,11 +120,9 @@ def _parse_error_location(loc: tuple[str | int, ...]) -> ParsedErrorLocation:
     field_path: list[str] = []
 
     i = 0
-    # Skip "body" prefix if present
     if i < len(loc_list) and loc_list[i] == "body":
         i += 1
 
-    # Look for "items" followed by an index
     if i < len(loc_list) and loc_list[i] == "items":
         i += 1
         if i < len(loc_list):
@@ -140,7 +136,6 @@ def _parse_error_location(loc: tuple[str | int, ...]) -> ParsedErrorLocation:
         object_type_field = str(loc_list[i])
         i += 1
 
-    # Remaining parts form the field path
     while i < len(loc_list):
         field_path.append(str(loc_list[i]))
         i += 1
@@ -219,7 +214,6 @@ def _extract_field_value(
     if item is None:
         return None
     try:
-        # Navigate to type-specific field first
         current: JsonValue = item.get(type_field) if type_field and type_field in item else item
 
         # Navigate the field path, stopping one level before the error field
@@ -228,7 +222,7 @@ def _extract_field_value(
             if isinstance(current, dict) and part in current:
                 current = current[part]
             elif isinstance(current, list):
-                idx = int(part)  # May raise ValueError
+                idx = int(part)
                 current = current[idx] if 0 <= idx < len(current) else None
             else:
                 current = None
@@ -325,7 +319,6 @@ def _build_user_friendly_message(ctx: ErrorMessageContext) -> str:
         A user-friendly error message string.
 
     """
-    # Build object description
     singular_resource = ctx.resource_type.rstrip("s")
     obj_desc = f'"{ctx.object_id}"' if ctx.object_id else f"a {singular_resource}"
     if ctx.object_type:
@@ -345,7 +338,6 @@ def _build_user_friendly_message(ctx: ErrorMessageContext) -> str:
         field_desc = ctx.type_field or "configuration"
         missing_field = "unknown"
 
-    # Determine error description based on type
     if ctx.error_type == "missing":
         error_desc = f'the "{field_desc}" field is missing the required "{missing_field}" property'
     elif "type" in ctx.error_type:
@@ -374,10 +366,8 @@ def parse_validation_error(validation_error: ValidationError) -> list[Validation
         error_type = error.get("type", "unknown")
         input_value = error.get("input", None)
 
-        # Parse location to extract object index and type
         parsed = _parse_error_location(loc)
 
-        # Build field path string including type field
         field_path_str = ".".join(parsed.field_path) if parsed.field_path else ""
         if parsed.object_type_field and field_path_str:
             field_path_str = f"{parsed.object_type_field}.{field_path_str}"
@@ -431,21 +421,17 @@ def format_validation_error_response(
         ]
     ] = []
     for error in validation_errors:
-        # Parse the error location
         loc = _parse_error_location(error.raw_location)
 
-        # Extract object info from body
         object_id: str | None = None
         object_type: str | None = None
         if loc.object_index is not None:
             object_id, object_type = _extract_object_info(body, loc.object_index)
 
-        # Extract the actual field value that caused the error
         field_value: JsonValue = None
         if loc.object_index is not None:
             field_value = _extract_field_value(body, loc.object_index, loc.object_type_field, loc.field_path)
 
-        # Build user-friendly message
         msg_ctx = ErrorMessageContext(
             resource_type=resource_type,
             group_id=group_id,
@@ -498,7 +484,6 @@ def format_validation_error_response(
         if primary_message is None:
             primary_message = user_message
 
-        # Build detailed error entry
         error_entry: dict[str, Any] = {
             "message": user_message,
             "object_id": object_id,
