@@ -3,7 +3,8 @@
 import asyncio
 import json
 import re
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from typing import Any, Literal, cast
@@ -936,23 +937,42 @@ async def _execute_copy_inspection(
     return result
 
 
-async def validate_resource_sync(
+@dataclass(frozen=True, slots=True)
+class _SyncScopeContext:
+    """Resolved connection, filter, and group scope for a sync operation."""
+
+    kind: ResourceKind
+    spec: ResourceSpec
+    source: ResolvedControlPlane
+    target: ResolvedControlPlane
+    product: ProductsCore | None
+    source_group_selector: str | None
+    target_group_selector: str | None
+    resolved_source_group_id: str | None
+    resolved_target_group_id: str | None
+    source_group: ResolvedGroupSelector | None
+    target_group: ResolvedGroupSelector | None
+    item_filter: ItemPredicate
+    item_selection: dict[str, Any]
+
+
+@asynccontextmanager
+async def _open_sync_scope(
     kind: ResourceKind,
     source_server: str,
     target_server: str,
     *,
-    product: ProductsCore | None = None,
-    group_id: str | None = None,
-    target_group_id: str | None = None,
-    item_id: str | None = None,
-    item_pattern: str | None = None,
-    item_regex: str | None = None,
-    exclude_item_pattern: str | None = None,
-    exclude_item_regex: str | None = None,
-    case_sensitive: bool = False,
-    include_payloads: bool | Literal["different"] = False,
-) -> dict[str, Any]:
-    """Validate whether two leaders are in sync for a resource scope."""
+    product: ProductsCore | None,
+    group_id: str | None,
+    target_group_id: str | None,
+    item_id: str | None,
+    item_pattern: str | None,
+    item_regex: str | None,
+    exclude_item_pattern: str | None,
+    exclude_item_regex: str | None,
+    case_sensitive: bool,
+) -> AsyncGenerator[_SyncScopeContext]:
+    """Resolve resource spec, item filters, server connections, and group selectors."""
     spec = get_resource_spec(kind)
     effective_target_group = target_group_id or group_id
     item_filter, item_selection = _build_item_filter(
@@ -971,35 +991,106 @@ async def validate_resource_sync(
         resolved_target_group_id = effective_target_group
         if spec.scope == "group":
             source_group, target_group = await asyncio.gather(
-                _resolve_group_selector(
-                    source,
-                    selector=group_id,
-                    product=product,
-                ),
-                _resolve_group_selector(
-                    target,
-                    selector=effective_target_group,
-                    product=product,
-                ),
+                _resolve_group_selector(source, selector=group_id, product=product),
+                _resolve_group_selector(target, selector=effective_target_group, product=product),
             )
             resolved_source_group_id = source_group.group_id
             resolved_target_group_id = target_group.group_id
 
+        yield _SyncScopeContext(
+            kind=kind,
+            spec=spec,
+            source=source,
+            target=target,
+            product=product,
+            source_group_selector=group_id,
+            target_group_selector=effective_target_group,
+            resolved_source_group_id=resolved_source_group_id,
+            resolved_target_group_id=resolved_target_group_id,
+            source_group=source_group,
+            target_group=target_group,
+            item_filter=item_filter,
+            item_selection=item_selection,
+        )
+
+
+def _build_sync_response_metadata(
+    scope: _SyncScopeContext,
+    *,
+    matched_count: int,
+    include_config_scope: bool = False,
+) -> dict[str, Any]:
+    """Build common response metadata for sync validation and copy payloads."""
+    metadata: dict[str, Any] = {
+        "resource_kind": scope.kind,
+        "scope": scope.spec.scope,
+    }
+    if include_config_scope:
+        metadata["config_scope"] = "effective" if scope.spec.scope == "group" else "leader"
+    metadata.update(
+        {
+            "source_server": scope.source.server_name,
+            "target_server": scope.target.server_name,
+            "product": scope.product.value if scope.product else None,
+            "source_group_selector": scope.source_group_selector,
+            "target_group_selector": scope.target_group_selector,
+            "group_id": scope.resolved_source_group_id,
+            "target_group_id": scope.resolved_target_group_id,
+            "source_group": scope.source_group.as_dict() if scope.source_group else None,
+            "target_group": scope.target_group.as_dict() if scope.target_group else None,
+            "item_selection": scope.item_selection,
+            "matched_count": matched_count,
+        }
+    )
+    return metadata
+
+
+async def validate_resource_sync(
+    kind: ResourceKind,
+    source_server: str,
+    target_server: str,
+    *,
+    product: ProductsCore | None = None,
+    group_id: str | None = None,
+    target_group_id: str | None = None,
+    item_id: str | None = None,
+    item_pattern: str | None = None,
+    item_regex: str | None = None,
+    exclude_item_pattern: str | None = None,
+    exclude_item_regex: str | None = None,
+    case_sensitive: bool = False,
+    include_payloads: bool | Literal["different"] = False,
+) -> dict[str, Any]:
+    """Validate whether two leaders are in sync for a resource scope."""
+    async with _open_sync_scope(
+        kind,
+        source_server,
+        target_server,
+        product=product,
+        group_id=group_id,
+        target_group_id=target_group_id,
+        item_id=item_id,
+        item_pattern=item_pattern,
+        item_regex=item_regex,
+        exclude_item_pattern=exclude_item_pattern,
+        exclude_item_regex=exclude_item_regex,
+        case_sensitive=case_sensitive,
+    ) as scope:
         if item_id is not None:
             source_item, target_item = await asyncio.gather(
                 _maybe_get_item(
-                    source,
+                    scope.source,
                     kind,
                     item_id=item_id,
                     product=product,
-                    group_id=resolved_source_group_id,
+                    group_id=scope.resolved_source_group_id,
                 ),
                 _maybe_get_item(
-                    target,
+                    scope.target,
                     kind,
                     item_id=item_id,
                     product=product,
-                    group_id=resolved_target_group_id,
+                    group_id=scope.resolved_target_group_id,
                 ),
             )
             item_result = _compare_items(
@@ -1011,20 +1102,7 @@ async def validate_resource_sync(
             )
             return _apply_validate_response_limit(
                 {
-                    "resource_kind": kind,
-                    "scope": spec.scope,
-                    "config_scope": "effective" if spec.scope == "group" else "leader",
-                    "source_server": source.server_name,
-                    "target_server": target.server_name,
-                    "product": product.value if product else None,
-                    "source_group_selector": group_id,
-                    "target_group_selector": effective_target_group,
-                    "group_id": resolved_source_group_id,
-                    "target_group_id": resolved_target_group_id,
-                    "source_group": source_group.as_dict() if source_group else None,
-                    "target_group": target_group.as_dict() if target_group else None,
-                    "item_selection": item_selection,
-                    "matched_count": 1,
+                    **_build_sync_response_metadata(scope, matched_count=1, include_config_scope=True),
                     "in_sync": item_result["status"] == "in_sync",
                     "items": [item_result],
                 }
@@ -1032,21 +1110,21 @@ async def validate_resource_sync(
 
         source_items, target_items = await asyncio.gather(
             _list_scope_items(
-                source,
+                scope.source,
                 kind,
                 product=product,
-                group_id=resolved_source_group_id,
+                group_id=scope.resolved_source_group_id,
             ),
             _list_scope_items(
-                target,
+                scope.target,
                 kind,
                 product=product,
-                group_id=resolved_target_group_id,
+                group_id=scope.resolved_target_group_id,
             ),
         )
         source_index = _index_items(source_items)
         target_index = _index_items(target_items)
-        compared_ids = sorted(item_id for item_id in set(source_index) | set(target_index) if item_filter(item_id))
+        compared_ids = sorted(item_id for item_id in set(source_index) | set(target_index) if scope.item_filter(item_id))
 
         results = [
             _compare_items(
@@ -1060,20 +1138,7 @@ async def validate_resource_sync(
         ]
 
         response: dict[str, Any] = {
-            "resource_kind": kind,
-            "scope": spec.scope,
-            "config_scope": "effective" if spec.scope == "group" else "leader",
-            "source_server": source.server_name,
-            "target_server": target.server_name,
-            "product": product.value if product else None,
-            "source_group_selector": group_id,
-            "target_group_selector": effective_target_group,
-            "group_id": resolved_source_group_id,
-            "target_group_id": resolved_target_group_id,
-            "source_group": source_group.as_dict() if source_group else None,
-            "target_group": target_group.as_dict() if target_group else None,
-            "item_selection": item_selection,
-            "matched_count": len(compared_ids),
+            **_build_sync_response_metadata(scope, matched_count=len(compared_ids), include_config_scope=True),
             "in_sync": all(result["status"] == "in_sync" for result in results),
             "counts": {
                 "source": sum(compared_id in source_index for compared_id in compared_ids),
@@ -1085,7 +1150,7 @@ async def validate_resource_sync(
             },
             "items": results,
         }
-        warnings = _selection_warnings(item_selection, matched_count=len(compared_ids))
+        warnings = _selection_warnings(scope.item_selection, matched_count=len(compared_ids))
         if warnings:
             response["warnings"] = warnings
         return _apply_validate_response_limit(response)
@@ -1117,48 +1182,38 @@ async def copy_resource_config(  # ruff: ignore[complex-structure, too-many-bran
     ``plan_sha256`` for execution. Internal aggregate workflows may omit the
     digest while they retain their existing orchestration semantics.
     """
-    spec = get_resource_spec(kind)
-    effective_target_group = target_group_id or group_id
-    item_filter, item_selection = _build_item_filter(
+    async with _open_sync_scope(
+        kind,
+        source_server,
+        target_server,
+        product=product,
+        group_id=group_id,
+        target_group_id=target_group_id,
         item_id=item_id,
         item_pattern=item_pattern,
         item_regex=item_regex,
         exclude_item_pattern=exclude_item_pattern,
         exclude_item_regex=exclude_item_regex,
         case_sensitive=case_sensitive,
-    )
-
-    async with connect_server_pair(source_server, target_server) as (source, target):
-        source_group = None
-        target_group = None
-        resolved_source_group_id = group_id
-        resolved_target_group_id = effective_target_group
-        if spec.scope == "group":
-            source_group, target_group = await asyncio.gather(
-                _resolve_group_selector(source, selector=group_id, product=product),
-                _resolve_group_selector(target, selector=effective_target_group, product=product),
-            )
-            resolved_source_group_id = source_group.group_id
-            resolved_target_group_id = target_group.group_id
-
+    ) as scope:
         target_items_by_id: dict[str, dict[str, Any]] = {}
         target_read_error: Exception | None = None
         if item_id is not None:
             source_item, (single_target_item, target_read_error) = await asyncio.gather(
                 _get_scope_item(
-                    source,
+                    scope.source,
                     kind,
                     item_id=item_id,
                     product=product,
-                    group_id=resolved_source_group_id,
+                    group_id=scope.resolved_source_group_id,
                     hydrate_lookup_content=kind == "lookups",
                 ),
                 _inspect_target_item_for_plan(
-                    target,
+                    scope.target,
                     kind,
                     item_id=item_id,
                     product=product,
-                    group_id=resolved_target_group_id,
+                    group_id=scope.resolved_target_group_id,
                 ),
             )
             source_items = {item_id: source_item}
@@ -1167,20 +1222,20 @@ async def copy_resource_config(  # ruff: ignore[complex-structure, too-many-bran
         else:
             raw_source_items, (raw_target_items, target_read_error) = await asyncio.gather(
                 _list_scope_items(
-                    source,
+                    scope.source,
                     kind,
                     product=product,
-                    group_id=resolved_source_group_id,
+                    group_id=scope.resolved_source_group_id,
                     hydrate_lookup_content=kind == "lookups",
                 ),
                 _list_target_items_for_plan(
-                    target,
+                    scope.target,
                     kind,
                     product=product,
-                    group_id=resolved_target_group_id,
+                    group_id=scope.resolved_target_group_id,
                 ),
             )
-            source_items = _filter_indexed_items(_index_items(raw_source_items), item_filter)
+            source_items = _filter_indexed_items(_index_items(raw_source_items), scope.item_filter)
             if raw_target_items is not None:
                 target_items_by_id = _index_items(raw_target_items)
 
@@ -1198,7 +1253,7 @@ async def copy_resource_config(  # ruff: ignore[complex-structure, too-many-bran
                 target_item = target_items_by_id.get(current_item_id)
                 plan_result = _plan_copy_item(
                     kind,
-                    spec,
+                    scope.spec,
                     item_id=current_item_id,
                     source_item=source_item,
                     target_item=target_item,
@@ -1218,19 +1273,7 @@ async def copy_resource_config(  # ruff: ignore[complex-structure, too-many-bran
             )
 
         response_base: dict[str, Any] = {
-            "resource_kind": kind,
-            "scope": spec.scope,
-            "source_server": source.server_name,
-            "target_server": target.server_name,
-            "product": product.value if product else None,
-            "source_group_selector": group_id,
-            "target_group_selector": effective_target_group,
-            "group_id": resolved_source_group_id,
-            "target_group_id": resolved_target_group_id,
-            "source_group": source_group.as_dict() if source_group else None,
-            "target_group": target_group.as_dict() if target_group else None,
-            "item_selection": item_selection,
-            "matched_count": len(source_items),
+            **_build_sync_response_metadata(scope, matched_count=len(source_items)),
             "overwrite": overwrite,
             "validate_after": validate_after,
             "append_routes": append_routes,
@@ -1259,7 +1302,7 @@ async def copy_resource_config(  # ruff: ignore[complex-structure, too-many-bran
                 "planned_skipped_count": sum(result.get("action") == "would_skip" for result in plan_items),
                 "items": [plan_result for _, _, _, plan_result in inspections],
             }
-            warnings = _selection_warnings(item_selection, matched_count=len(source_items))
+            warnings = _selection_warnings(scope.item_selection, matched_count=len(source_items))
             if warnings:
                 response["warnings"] = warnings
             return response
@@ -1274,10 +1317,10 @@ async def copy_resource_config(  # ruff: ignore[complex-structure, too-many-bran
         async def _execute_one(inspection: CopyInspection) -> dict[str, Any]:
             return await _execute_copy_inspection(
                 inspection,
-                target=target,
+                target=scope.target,
                 kind=kind,
                 product=product,
-                resolved_target_group_id=resolved_target_group_id,
+                resolved_target_group_id=scope.resolved_target_group_id,
             )
 
         item_results = await _bounded_map(
@@ -1291,23 +1334,23 @@ async def copy_resource_config(  # ruff: ignore[complex-structure, too-many-bran
             try:
                 if item_id is not None:
                     persisted_target = await _maybe_get_item(
-                        target,
+                        scope.target,
                         kind,
                         item_id=item_id,
                         product=product,
-                        group_id=resolved_target_group_id,
+                        group_id=scope.resolved_target_group_id,
                         hydrate_lookup_content=kind == "lookups",
                     )
                     target_validation_items = {item_id: persisted_target} if persisted_target is not None else {}
                 else:
                     target_validation_items = _index_items(
                         await list_resource(
-                            target.client,
+                            scope.target.client,
                             kind,
-                            timeout_ms=target.config.timeout_ms,
+                            timeout_ms=scope.target.config.timeout_ms,
                             product=product,
-                            group_id=resolved_target_group_id,
-                            security=await resolve_optional_security(target),
+                            group_id=scope.resolved_target_group_id,
+                            security=await resolve_optional_security(scope.target),
                             hydrate_lookup_content=kind == "lookups",
                         )
                     )
@@ -1338,7 +1381,7 @@ async def copy_resource_config(  # ruff: ignore[complex-structure, too-many-bran
             "failed_count": sum(result.get("action") == "failed" for result in item_results),
             "items": item_results,
         }
-        warnings = _selection_warnings(item_selection, matched_count=len(source_items))
+        warnings = _selection_warnings(scope.item_selection, matched_count=len(source_items))
         if warnings:
             response["warnings"] = warnings
         return response
