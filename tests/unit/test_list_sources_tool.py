@@ -4,6 +4,7 @@ Validates JSON shape, dependency injection, and error handling through the
 tool registration layer (without requiring a running FastMCP app).
 """
 
+import asyncio
 from collections.abc import Awaitable, Callable
 from types import SimpleNamespace
 from typing import Any, cast
@@ -188,3 +189,67 @@ async def test_list_sources_tool_handles_unavailable_product(
     edge = cast("dict[str, Any]", sources["edge"])
     assert stream["status"] == "ok"
     assert edge["status"] == "unavailable"
+    assert mock_client.groups.list_async.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_list_sources_runs_products_concurrently_and_preserves_order(
+    deps_base: SimpleNamespace,
+    mock_ctx: Context,
+) -> None:
+    """Dual-product list_sources must query STREAM and EDGE concurrently with 1 group call each."""
+    security = Security(bearer_auth="test-token")
+    token_manager = SimpleNamespace(get_security=AsyncMock(return_value=security))
+
+    mock_client = MagicMock()
+    mock_client.sdk_configuration = MagicMock(server_url=deps_base.config.base_url_str)
+
+    groups_barrier = asyncio.Barrier(2)
+    edge_finished = asyncio.Event()
+
+    async def groups_list_async(product: ProductsCore, timeout_ms: int) -> MagicMock:
+        _ = timeout_ms
+        await asyncio.wait_for(groups_barrier.wait(), timeout=1.0)
+        group = MagicMock()
+        group.model_dump.return_value = {"id": "g1" if product == ProductsCore.STREAM else "e1"}
+        return MagicMock(items=[group], count=1)
+
+    async def sources_list_async(*_args: object, **kwargs: object) -> MagicMock:
+        server_url = str(kwargs.get("server_url", ""))
+        if server_url.endswith("/m/g1"):
+            # Force STREAM to finish after EDGE so deterministic key ordering is exercised.
+            await asyncio.wait_for(edge_finished.wait(), timeout=1.0)
+        item = MagicMock()
+        item.model_dump.return_value = {"id": "src"}
+        return MagicMock(items=[item], count=1)
+
+    async def collectors_list_async(*_args: object, **kwargs: object) -> MagicMock:
+        server_url = str(kwargs.get("server_url", ""))
+        if server_url.endswith("/m/e1"):
+            edge_finished.set()
+        return MagicMock(items=[], count=0)
+
+    mock_client.groups.list_async = AsyncMock(side_effect=groups_list_async)
+    mock_client.sources = MagicMock(list_async=AsyncMock(side_effect=sources_list_async))
+    mock_client.collectors = MagicMock(list_async=AsyncMock(side_effect=collectors_list_async))
+
+    mock_cm = MagicMock()
+    mock_cm.__aenter__ = AsyncMock(return_value=mock_client)
+    mock_cm.__aexit__ = AsyncMock(return_value=None)
+
+    deps = SimpleNamespace(
+        resolve_config=MagicMock(return_value=deps_base.config),
+        get_token_manager=MagicMock(return_value=token_manager),
+        products=deps_base.products,
+        create_cp=MagicMock(return_value=mock_cm),
+        collect_product_sources=_collect_product_sources,
+    )
+
+    app = _FakeApp()
+    register_list_sources(app, deps=deps)  # ty: ignore[invalid-argument-type]
+
+    data = await app.tools["list_sources"](mock_ctx)
+    sources = cast("dict[str, Any]", data["sources"])
+
+    assert list(sources.keys()) == ["stream", "edge"]
+    assert mock_client.groups.list_async.await_count == 2

@@ -8,11 +8,9 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
 
-from cribl_control_plane import CriblControlPlane
-from cribl_control_plane.models.security import Security
 from fastmcp import Context, FastMCP
 
-from .tools.common import resolve_tool_deps
+from .tools.common import collect_for_products, resolve_tool_deps
 
 
 def register(app: FastMCP, *, deps: SimpleNamespace) -> None:  # ruff: ignore[complex-structure] (many nested resource definitions)
@@ -31,7 +29,7 @@ def register(app: FastMCP, *, deps: SimpleNamespace) -> None:  # ruff: ignore[co
         collect_fn: Callable[..., Awaitable[dict[str, Any]]],
         resolved_deps: SimpleNamespace,
     ) -> dict[str, Any]:
-        """Collect per-product data while guarding against collector errors.
+        """Collect per-product data concurrently while guarding against collector errors.
 
         Args:
             ctx: FastMCP context for logging.
@@ -42,20 +40,23 @@ def register(app: FastMCP, *, deps: SimpleNamespace) -> None:  # ruff: ignore[co
             Dictionary mapping product names to their collected results.
 
         """
-        results: dict[str, Any] = {}
-        security = await resolved_deps.token_manager.get_security()
-        async with resolved_deps.create_cp(resolved_deps.config, security=security) as client:
-            for product in resolved_deps.products:
-                results[product.value] = await _run_collect_fn(
-                    collect_fn,
-                    client=client,
-                    product=product,
-                    ctx=ctx,
-                    security=security,
-                    timeout_ms=resolved_deps.config.timeout_ms,
-                )
-
-        return results
+        direct_http_collectors = tuple(
+            collector
+            for collector in (
+                getattr(deps, "collect_product_breakers", None),
+                getattr(deps, "collect_product_lookups", None),
+                getattr(deps, "collect_product_routes", None),
+                getattr(deps, "collect_product_variables", None),
+            )
+            if collector is not None
+        )
+        deps_with_ctx = SimpleNamespace(**vars(resolved_deps), ctx=ctx)
+        return await collect_for_products(
+            deps_with_ctx,
+            collect_fn,
+            requires_security=collect_fn in direct_http_collectors,
+            downgrade_errors=True,
+        )
 
     async def _collect_top_level_resource_payload(
         *,
@@ -85,61 +86,6 @@ def register(app: FastMCP, *, deps: SimpleNamespace) -> None:  # ruff: ignore[co
                     "error": str(exc),
                     "error_type": exc.__class__.__name__,
                 }
-
-    async def _run_collect_fn(
-        collect_fn: Callable[..., Awaitable[dict[str, Any]]],
-        *,
-        client: CriblControlPlane,
-        product: object,
-        ctx: Context,
-        security: Security,
-        timeout_ms: int,
-    ) -> dict[str, Any]:
-        """Execute a collector and downgrade failures to structured errors.
-
-        Args:
-            collect_fn: Async collector function to invoke.
-            client: The Cribl Control Plane client.
-            product: The product type (Stream or Edge).
-            ctx: FastMCP context for logging.
-            security: Security configuration with bearer token.
-            timeout_ms: Request timeout in milliseconds.
-
-        Returns:
-            Collected result dictionary, or an error payload on failure.
-
-        """
-        try:
-            direct_http_collectors = tuple(
-                collector
-                for collector in (
-                    getattr(deps, "collect_product_breakers", None),
-                    getattr(deps, "collect_product_lookups", None),
-                    getattr(deps, "collect_product_routes", None),
-                    getattr(deps, "collect_product_variables", None),
-                )
-                if collector is not None
-            )
-            if collect_fn in direct_http_collectors:
-                return await collect_fn(
-                    client,
-                    security=security,
-                    product=product,
-                    timeout_ms=timeout_ms,
-                    ctx=ctx,
-                )
-            return await collect_fn(
-                client,
-                product=product,
-                timeout_ms=timeout_ms,
-                ctx=ctx,
-            )
-        except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - propagated as JSON error payload
-            return {
-                "status": "error",
-                "error": str(exc),
-                "error_type": exc.__class__.__name__,
-            }
 
     def _build_response(section: str, data: dict[str, Any], *, base_url: str) -> dict[str, Any]:
         """Build a standard resource response with metadata.

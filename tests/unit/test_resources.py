@@ -1,11 +1,13 @@
 """Unit tests for MCP resources."""
 
+import asyncio
 import json
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from cribl_control_plane.models.productscore import ProductsCore
 from fastmcp import Client, FastMCP
 
 from snc_cribl_mcp import resources
@@ -277,3 +279,81 @@ async def test_groups_resource_handles_collector_error(mock_deps: SimpleNamespac
     assert product_result["status"] == "error"
     assert product_result["error"] == "boom"
     assert product_result["error_type"] == "RuntimeError"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("uri", "section", "collector_attr"),
+    [
+        ("cribl://groups", "groups", "collect_product_groups"),
+        ("cribl://sources", "sources", "collect_product_sources"),
+        ("cribl://destinations", "destinations", "collect_product_destinations"),
+        ("cribl://pipelines", "pipelines", "collect_product_pipelines"),
+        ("cribl://routes", "routes", "collect_product_routes"),
+        ("cribl://breakers", "breakers", "collect_product_breakers"),
+        ("cribl://lookups", "lookups", "collect_product_lookups"),
+        ("cribl://variables", "variables", "collect_product_variables"),
+    ],
+)
+async def test_per_product_resources_run_concurrently_and_preserve_order(
+    uri: str,
+    section: str,
+    collector_attr: str,
+    mock_deps: SimpleNamespace,
+) -> None:
+    """All 8 per-product MCP resources must run STREAM and EDGE concurrently in deterministic order."""
+    mock_deps.products = (ProductsCore.STREAM, ProductsCore.EDGE)
+    barrier = asyncio.Barrier(2)
+    edge_finished = asyncio.Event()
+
+    async def concurrent_collector(*_args: object, product: ProductsCore, **_kwargs: object) -> dict[str, Any]:
+        await asyncio.wait_for(barrier.wait(), timeout=1.0)
+        if product == ProductsCore.STREAM:
+            await asyncio.wait_for(edge_finished.wait(), timeout=1.0)
+        else:
+            edge_finished.set()
+        return {"status": "ok", "product": product.value}
+
+    setattr(mock_deps, collector_attr, AsyncMock(side_effect=concurrent_collector))
+
+    app = FastMCP("test")
+    resources.register(app, deps=mock_deps)
+
+    async with Client(app) as mcp_client:
+        contents = await mcp_client.read_resource(uri)
+    data = cast("dict[str, Any]", json.loads(contents[0].text))
+
+    assert list(data[section].keys()) == ["stream", "edge"]
+    assert data[section]["stream"] == {"status": "ok", "product": "stream"}
+    assert data[section]["edge"] == {"status": "ok", "product": "edge"}
+
+
+@pytest.mark.asyncio
+async def test_per_product_resource_isolates_single_product_error(mock_deps: SimpleNamespace) -> None:
+    """When one product collector raises, the other product still completes and order is preserved."""
+    mock_deps.products = (ProductsCore.STREAM, ProductsCore.EDGE)
+    barrier = asyncio.Barrier(2)
+
+    async def failing_stream_collector(*_args: object, product: ProductsCore, **_kwargs: object) -> dict[str, Any]:
+        await asyncio.wait_for(barrier.wait(), timeout=1.0)
+        if product == ProductsCore.STREAM:
+            msg = "stream boom"
+            raise RuntimeError(msg)
+        return {"status": "ok", "items": []}
+
+    mock_deps.collect_product_groups = AsyncMock(side_effect=failing_stream_collector)
+
+    app = FastMCP("test")
+    resources.register(app, deps=mock_deps)
+
+    async with Client(app) as mcp_client:
+        contents = await mcp_client.read_resource("cribl://groups")
+    data = cast("dict[str, Any]", json.loads(contents[0].text))
+
+    assert list(data["groups"].keys()) == ["stream", "edge"]
+    assert data["groups"]["stream"] == {
+        "status": "error",
+        "error": "stream boom",
+        "error_type": "RuntimeError",
+    }
+    assert data["groups"]["edge"] == {"status": "ok", "items": []}
