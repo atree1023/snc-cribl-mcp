@@ -502,7 +502,7 @@ class VersionControlJobManager:
 
             try:
                 result = await asyncio.to_thread(_run_in_worker_loop, _runner)
-            except Exception as exc:  # ruff: ignore[blind-except] - jobs report bounded failures for polling
+            except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - jobs report bounded failures for polling
                 with self._state_lock:
                     record.status = "failed"
                     record.error = _job_error(exc)

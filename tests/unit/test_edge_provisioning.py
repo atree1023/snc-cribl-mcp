@@ -83,7 +83,7 @@ class _EdgeHarness(_Harness):
             return _Counted(*({key: value for key, value in item.payload.items() if key != "git"} for item in result.items))
         return result
 
-    async def _create(self, *, id: str, **kwargs: Any) -> _Counted:  # ruff: ignore[builtin-argument-shadowing, any-type]
+    async def _create(self, *, id: str, **kwargs: Any) -> _Counted:  # ruff: ignore[builtin-parameter-shadowing, any-type]
         assert kwargs["product"] == ProductsCore.EDGE
         assert kwargs["type_"] == "edge"
         self.events.append(f"fleet:{id}")
@@ -96,7 +96,7 @@ class _EdgeHarness(_Harness):
         self.global_dirty = True
         return _Counted(item)
 
-    async def _get_destination(self, *, id: str, server_url: str, **_: object) -> _Counted:  # ruff: ignore[builtin-argument-shadowing]
+    async def _get_destination(self, *, id: str, server_url: str, **_: object) -> _Counted:  # ruff: ignore[builtin-parameter-shadowing]
         key = f"{self._scope_group(server_url)}/{id}"
         if key not in self.destinations:
             response = httpx.Response(404, request=httpx.Request("GET", server_url))
@@ -893,7 +893,7 @@ async def _partial_manifest_apply(
     plan = await manifests.plan_config_manifest_replication("edge.yaml", state_store=state)
     target = leaders["target"]
 
-    async def _fail_child(*, id: str, **kwargs: Any) -> _Counted:  # ruff: ignore[builtin-argument-shadowing, any-type]
+    async def _fail_child(*, id: str, **kwargs: Any) -> _Counted:  # ruff: ignore[builtin-parameter-shadowing, any-type]
         if id == "child":
             message = "temporary create failure"
             raise RuntimeError(message)

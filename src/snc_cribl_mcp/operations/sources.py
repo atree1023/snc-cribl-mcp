@@ -79,7 +79,7 @@ async def collect_product_sources(
             coll_ctx,
             collector_list_method=collector_list_method,
         )
-    except Exception as exc:  # ruff: ignore[blind-except] - graceful degradation on collector failure
+    except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - graceful degradation on collector failure
         await ctx.warning(f"Failed to fetch collector sources: {exc}; returning regular sources only.")
         return regular_result
 

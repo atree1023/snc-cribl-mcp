@@ -79,7 +79,7 @@ def register(app: FastMCP, *, deps: SimpleNamespace) -> None:  # ruff: ignore[co
                     client,
                     timeout_ms=resolved_deps.config.timeout_ms,
                 )
-            except Exception as exc:  # ruff: ignore[blind-except] - propagated as JSON error payload
+            except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - propagated as JSON error payload
                 return {
                     "status": "error",
                     "error": str(exc),
@@ -134,7 +134,7 @@ def register(app: FastMCP, *, deps: SimpleNamespace) -> None:  # ruff: ignore[co
                 timeout_ms=timeout_ms,
                 ctx=ctx,
             )
-        except Exception as exc:  # ruff: ignore[blind-except] - propagated as JSON error payload
+        except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - propagated as JSON error payload
             return {
                 "status": "error",
                 "error": str(exc),

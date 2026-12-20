@@ -1023,7 +1023,7 @@ async def copy_resource_config(  # ruff: ignore[complex-structure, too-many-bran
                             "action": "would_update",
                             "semantic_changes": _semantic_change_summary(kind, source_item, target_item),
                         }
-            except Exception as exc:  # ruff: ignore[blind-except] - include target read failures in the reviewed plan
+            except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - include target read failures in the reviewed plan
                 plan_result = _build_failed_copy_result(
                     current_item_id,
                     attempted_action="inspect_target",
@@ -1141,7 +1141,7 @@ async def copy_resource_config(  # ruff: ignore[complex-structure, too-many-bran
                         security=await _resolved_security(target),
                     )
                     action = "updated"
-            except Exception as exc:  # ruff: ignore[blind-except] - accumulate per-item failures in batch copy results
+            except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - accumulate per-item failures in batch copy results
                 item_results.append(_build_failed_copy_result(current_item_id, attempted_action=attempted_action, exc=exc))
                 continue
 
@@ -1176,7 +1176,7 @@ async def copy_resource_config(  # ruff: ignore[complex-structure, too-many-bran
                             hydrate_lookup_content=kind == "lookups",
                         )
                     )
-            except Exception as exc:  # ruff: ignore[blind-except] - preserve successful writes even if validation lookup fails
+            except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - preserve successful writes even if validation lookup fails
                 validation_error = _serialize_copy_error(exc)
                 for result in successful_results:
                     result["validation_error"] = validation_error

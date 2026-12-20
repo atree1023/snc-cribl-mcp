@@ -52,21 +52,21 @@ convention = "google"
 select = ["ALL"]
 ignore = [
   "missing-copyright-notice", # copyright notice
-  "incorrect-blank-line-before-class", # one-blank-line-before-class
-  "multi-line-summary-second-line", # multi-line-summary-second-line
+  "incorrect-blank-line-before-class-docstring", # one-blank-line-before-class
+  "multiline-docstring-summary-on-first-line", # multi-line-summary-second-line
   "typing-only-first-party-import", # typing-only-first-party-import
   "typing-only-third-party-import", # typing-only-third-party-import
   "typing-only-standard-library-import", # typing-only-standard-library-import
   "missing-trailing-comma", # missing-trailing-comma (conflicts with formatter)
   "single-line-implicit-string-concatenation", # single-line-implicit-string-concatenation (conflicts with formatter)
   "relative-imports", # relative-imports - allowed within package
-  "too-many-arguments",
-  "too-many-positional-arguments",
+  "too-many-parameters",
+  "too-many-positional-parameters",
   # Keep concise Google-style summaries; validate documented sections when present.
-  "docstring-missing-returns",
-  "docstring-missing-yields",
-  "docstring-missing-exception",
-  "docstring-extraneous-exception", # exceptions may propagate from called helpers
+  "missing-docstring-returns-section",
+  "missing-docstring-yields-section",
+  "undocumented-raised-exception",
+  "extraneous-docstring-exception", # exceptions may propagate from called helpers
 ]
 preview = true
 
@@ -75,11 +75,11 @@ preview = true
   "assert", # assert allowed in tests
   "magic-value-comparison", # magic values allowed in tests
   "hardcoded-password-string", # hardcoded passwords ok in tests
-  "hardcoded-password-func-arg", # hardcoded passwords ok in tests
+  "hardcoded-password-argument", # hardcoded passwords ok in tests
   "private-member-access", # private member access allowed in tests
-  "unused-function-argument", # unused function arguments allowed in tests (fixtures)
-  "unused-method-argument", # unused method arguments allowed in tests (fixtures)
-  "no-self-use", # pytest groups tests in classes without instance state
+  "unused-function-parameter", # unused function arguments allowed in tests (fixtures)
+  "unused-method-parameter", # unused method arguments allowed in tests (fixtures)
+  "unused-self", # pytest groups tests in classes without instance state
   "unused-async", # async test doubles preserve the API they replace
   "import-private-name", # unit tests exercise internal helpers
 ]

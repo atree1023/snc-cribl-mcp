@@ -5,7 +5,7 @@ parameter documentation a client model sees. Keep every description a precise st
 code does with the value; update it in the same change that alters the behavior.
 """
 
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any
 
 from pydantic import Field
 
@@ -20,15 +20,6 @@ from .sync_common import ProductName
 # Leaders
 
 type Server = Annotated[str | None, Field(description="Configured leader name; omit for the first configured leader.")]
-type EdgeServer = Annotated[
-    str | None,
-    Field(
-        description=(
-            "Configured leader name. Omit to pick the leader whose name or URL matches the datacenter taken from "
-            "datacenter or edge_host."
-        ),
-    ),
-]
 type TargetLeader = Annotated[
     str | None,
     Field(description="Configured leader name that receives the change. Omit to use the first configured leader."),
@@ -427,60 +418,6 @@ type PackMinor = Annotated[
 type PackSpec = Annotated[
     str | None,
     Field(description="Semver range constraint used to choose the Pack version to install."),
-]
-
-# Edge teleport
-
-type EdgeHost = Annotated[
-    str,
-    Field(
-        description=(
-            "Edge node hostname such as 'cribl01.fra0' or its full service-now.com name ('.service-now.com' is "
-            "appended to dotted names that lack it), matched exactly and case-insensitively against node hostnames."
-        ),
-    ),
-]
-type EdgeFile = Annotated[str, Field(description="Absolute path of the file on the Edge node.")]
-type EdgeQuery = Annotated[
-    str | None,
-    Field(
-        description=(
-            "Search text. Omit or leave empty to read the file from offset instead of searching. Text containing "
-            "punctuation is quoted automatically."
-        ),
-    ),
-]
-type EdgeOffset = Annotated[
-    int,
-    Field(description="Read position; pass next_offset from a previous response to continue."),
-]
-type EdgeLimit = Annotated[int, Field(description="Maximum results to return, 1-1000.")]
-type EdgeEarliestTime = Annotated[
-    int | None,
-    Field(description="Search start as Unix epoch seconds; overrides search_window_seconds."),
-]
-type EdgeSearchWindow = Annotated[
-    int,
-    Field(description="When query is set and earliest_time is omitted, search this many seconds back from now."),
-]
-type EdgeRulesets = Annotated[
-    list[str] | None,
-    Field(
-        description=(
-            "Event-breaker ruleset ids sent with the file request. Leave unset unless replaying a request captured "
-            "from the Edge UI."
-        ),
-    ),
-]
-type EdgeInfoType = Annotated[Literal["file"], Field(description="Kind of Edge information; 'file' is the only value.")]
-type EdgeDatacenter = Annotated[
-    str | None,
-    Field(
-        description=(
-            "Datacenter label such as 'fra0'. Its first three letters select the leader when server is omitted, and "
-            "a dotless edge_host becomes '<edge_host>.<datacenter>.service-now.com'."
-        ),
-    ),
 ]
 
 # Edge fleet mappings

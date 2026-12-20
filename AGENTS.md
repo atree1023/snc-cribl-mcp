@@ -85,7 +85,6 @@ Before writing code:
 src/snc_cribl_mcp/
 ├── server.py              # FastMCP app, entry point
 ├── config.py              # Environment config loading
-├── prompts.py             # MCP prompt definitions
 ├── resources.py           # MCP resource definitions
 ├── client/                # Token management, client factory
 ├── models/                # Pydantic models (collectors, pipeline functions)
@@ -97,11 +96,9 @@ tests/unit/                # pytest tests
 
 ## MCP Capabilities
 
-**Tools:** get_leader_overview, get_edge_info, create_edge_fleet, replicate_fleet_mapping_ruleset, list_groups, list_sources, list_destinations, list_pipelines, list_routes, list_breakers, list_lookups, list_variables, list_packs, get_pack, install_pack, upload_pack, update_pack, delete_pack, get_config_objects, validate_config_objects, copy_resource_config, validate_resource_sync, sync_user, replicate_group_config, validate_group_config, replicate_system_settings, validate_system_settings, write_manifest, delete_manifest, replicate_config_manifest, validate_config_manifest, check_manifest_receipt_validity, commit_and_deploy_manifest, get_manifest_git_status, get_group_git_status, get_group_git_diff, get_leader_git_diff, get_config_deployment_job, commit_group_config, commit_leader_config, deploy_group_config, commit_and_deploy_group, commit_and_deploy_all, push_config_git
+**Tools:** get_leader_overview, create_edge_fleet, replicate_fleet_mapping_ruleset, list_groups, list_sources, list_destinations, list_pipelines, list_routes, list_breakers, list_lookups, list_variables, list_packs, get_pack, install_pack, upload_pack, update_pack, delete_pack, get_config_objects, validate_config_objects, copy_resource_config, validate_resource_sync, sync_user, replicate_group_config, validate_group_config, replicate_system_settings, validate_system_settings, write_manifest, delete_manifest, replicate_config_manifest, validate_config_manifest, check_manifest_receipt_validity, commit_and_deploy_manifest, get_manifest_git_status, get_group_git_status, get_group_git_diff, get_leader_git_diff, get_config_deployment_job, commit_group_config, commit_leader_config, deploy_group_config, commit_and_deploy_group, commit_and_deploy_all, push_config_git
 
 **Resources:** cribl://groups, cribl://sources, cribl://destinations, cribl://pipelines, cribl://routes, cribl://breakers, cribl://lookups, cribl://variables, cribl://packs
-
-**Prompts:** Summarize Cribl Configuration, Find Broken Sources, Analyze Pipeline, Troubleshoot Destination
 
 **Subset sync:** `copy_resource_config`, `validate_resource_sync`, and `validate_config_objects` support item ID filters with `item_pattern` wildcard boolean expressions such as `oodp-* but not oodp-source-*`, `item_regex`, exclude filters, and `case_sensitive`. Copy calls default to `dry_run=true`; return the exact `plan_sha256` as `expected_plan_sha256` with `dry_run=false` to execute.
 

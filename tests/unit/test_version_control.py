@@ -144,7 +144,7 @@ class _Harness:
     async def _list_groups(self, *, product: ProductsCore, **_: object) -> _Counted:
         return _Counted(*(payload for (candidate, _), payload in self.states.items() if candidate == product))
 
-    async def _get_group(self, *, product: ProductsCore, id: str, **_: object) -> _Counted:  # ruff: ignore[builtin-argument-shadowing]
+    async def _get_group(self, *, product: ProductsCore, id: str, **_: object) -> _Counted:  # ruff: ignore[builtin-parameter-shadowing]
         return _Counted(self.states[product, id])
 
     def _global_changed_paths(self) -> list[str]:
@@ -339,7 +339,7 @@ class _Harness:
         self,
         *,
         product: ProductsCore,
-        id: str,  # ruff: ignore[builtin-argument-shadowing]
+        id: str,  # ruff: ignore[builtin-parameter-shadowing]
         version: str,
         **_: object,
     ) -> _Counted:

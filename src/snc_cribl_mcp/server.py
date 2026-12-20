@@ -22,7 +22,6 @@ Registered tools:
 - ``upload_pack``: upload a Pack file
 - ``update_pack``: upgrade a Pack
 - ``delete_pack``: uninstall a Pack
-- ``get_edge_info``: query an Edge node through the leader-proxied teleport API
 - ``get_config_objects``: query supported config objects with bounded responses
 - ``validate_config_objects``: semantically compare supported configs between leaders
 - ``copy_resource_config``: copy supported configs between configured leaders
@@ -62,13 +61,12 @@ from typing import Any
 from cribl_control_plane.models.productscore import ProductsCore
 from fastmcp import Context, FastMCP
 
-from . import prompts, resources
+from . import resources
 from .client.cribl_client import create_control_plane
 from .client.token_manager import TokenManager, get_token_manager
 from .config import CriblConfig, job_poll_interval_seconds, state_database_path
 from .operations.breakers import collect_product_breakers
 from .operations.destinations import collect_product_destinations
-from .operations.edge_teleport import collect_edge_info
 from .operations.group_sync import replicate_group_config, validate_group_config_sync
 from .operations.groups import collect_product_groups, serialize_config_group
 from .operations.leader_overview import collect_leader_overview
@@ -96,7 +94,6 @@ from .operations.version_control import (
 from .operations.version_control_jobs import VersionControlJobManager
 from .tools.config_manifest import register as register_config_manifest_tools
 from .tools.copy_resource_config import register as register_copy_resource_config
-from .tools.edge_info import register as register_edge_info
 from .tools.edge_provisioning import register as register_edge_provisioning
 from .tools.get_config_objects import register as register_get_config_objects
 from .tools.group_sync import register as register_group_sync_tools
@@ -134,7 +131,7 @@ app = FastMCP(
         "Operates one or more Cribl Stream and Edge leaders (on-prem or Cribl.Cloud). Each leader is a named section in "
         "config.toml: pass that name as server, source_server, or target_server, or omit server to use the first configured "
         "leader. An unknown name returns an error that lists the configured names. Read tools inspect configuration, runtime "
-        "health, Edge node files, and Git and deployment state. Mutating tools copy configuration between leaders, manage "
+        "health, and Git and deployment state. Mutating tools copy configuration between leaders, manage "
         "Packs, local users, and Edge fleets, and commit, deploy, and push configuration. Tools that take dry_run default to "
         "dry_run=true and return a plan with plan_sha256; they change nothing until called with dry_run=false and that exact "
         "hash as expected_plan_sha256. Pack installs, upgrades, and removals, local-user sync, and whole-group or "
@@ -180,7 +177,6 @@ __all__ = [
     "CriblConfig",
     "TokenManager",
     "app",
-    "collect_edge_info",
     "collect_product_groups",
     "create_control_plane",
     "get_token_manager",
@@ -192,11 +188,10 @@ __all__ = [
 
 
 def _register_capabilities() -> None:
-    """Import tool, resource, and prompt modules and register them with the app instance."""
+    """Import tool and resource modules and register them with the app instance."""
     register_list_groups(app, impl=list_groups_impl)
     deps = SimpleNamespace(
         resolve_config=CriblConfig.resolve,
-        resolve_config_for_datacenter=CriblConfig.resolve_for_datacenter,
         get_token_manager=get_token_manager,
         products=PRODUCTS,
         create_cp=create_control_plane,
@@ -210,10 +205,8 @@ def _register_capabilities() -> None:
         collect_product_variables=collect_product_variables,
         collect_packs=collect_packs,
         collect_leader_overview=collect_leader_overview,
-        collect_edge_info=collect_edge_info,
     )
     register_leader_overview(app, deps=deps)
-    register_edge_info(app, deps=deps)
     register_list_sources(app, deps=deps)
     register_list_destinations(app, deps=deps)
     register_list_pipelines(app, deps=deps)
@@ -257,14 +250,13 @@ def _register_capabilities() -> None:
         job_manager=version_control_jobs,
     )
     resources.register(app, deps=deps)
-    prompts.register(app)
 
 
 # Register all capabilities with the app instance (after function is defined)
 _register_capabilities()
 
 
-def handle_interrupt(signum: int, frame: object) -> None:  # ruff: ignore[unused-function-argument]
+def handle_interrupt(signum: int, frame: object) -> None:  # ruff: ignore[unused-function-parameter]
     """Handle keyboard interrupt gracefully."""
     logger.info("Received interrupt signal, shutting down...")
     sys.exit(0)

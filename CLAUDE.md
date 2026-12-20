@@ -8,9 +8,8 @@ MCP server exposing Cribl deployment metadata through tools. Uses FastMCP 4 and 
 
 **Key components:**
 
-- Forty-four tools: get_leader_overview, get_edge_info, create_edge_fleet, replicate_fleet_mapping_ruleset, list_groups, list_sources, list_destinations, list_pipelines, list_routes, list_breakers, list_lookups, list_variables, list_packs, get_pack, install_pack, upload_pack, update_pack, delete_pack, get_config_objects, validate_config_objects, copy_resource_config, validate_resource_sync, sync_user, replicate_group_config, validate_group_config, replicate_system_settings, validate_system_settings, write_manifest, delete_manifest, replicate_config_manifest, validate_config_manifest, check_manifest_receipt_validity, commit_and_deploy_manifest, get_manifest_git_status, get_group_git_status, get_group_git_diff, get_leader_git_diff, get_config_deployment_job, commit_group_config, commit_leader_config, deploy_group_config, commit_and_deploy_group, commit_and_deploy_all, push_config_git
+- Forty-three tools: get_leader_overview, create_edge_fleet, replicate_fleet_mapping_ruleset, list_groups, list_sources, list_destinations, list_pipelines, list_routes, list_breakers, list_lookups, list_variables, list_packs, get_pack, install_pack, upload_pack, update_pack, delete_pack, get_config_objects, validate_config_objects, copy_resource_config, validate_resource_sync, sync_user, replicate_group_config, validate_group_config, replicate_system_settings, validate_system_settings, write_manifest, delete_manifest, replicate_config_manifest, validate_config_manifest, check_manifest_receipt_validity, commit_and_deploy_manifest, get_manifest_git_status, get_group_git_status, get_group_git_diff, get_leader_git_diff, get_config_deployment_job, commit_group_config, commit_leader_config, deploy_group_config, commit_and_deploy_group, commit_and_deploy_all, push_config_git
 - Nine resources mirroring read-oriented tools (cribl://groups, cribl://sources, cribl://destinations, cribl://pipelines, cribl://routes, cribl://breakers, cribl://lookups, cribl://variables, cribl://packs)
-- Four prompts for common Cribl workflows
 - Token-based authentication with automatic refresh
 
 ## Before Making Changes
@@ -82,7 +81,6 @@ uv run ty check                             # then type check
 
 - `get_config_objects` is the preferred read path for broad queries because it returns bounded summaries, cursors, and optional dependency references.
 - `get_leader_overview` is the compact operational summary path for leader health, Cribl version, Stream/Edge node counts, active groups/fleets, and source/destination runtime status. It retries transient per-group status reads with bounded backoff and distinguishes exhausted transient failures from permanent errors. It uses SDK surfaces where available and direct `/system/info` HTTP only for leader version until the Python SDK exposes that endpoint.
-- `get_edge_info` is the Edge teleport path. It resolves the leader from the three-letter datacenter token in hosts such as `cribl01.fra0` when `server` is omitted, resolves the Edge node GUID via SDK node inventory, then calls direct HTTP under `/w/{nodeId}` for undocumented teleport endpoints.
 - `validate_config_objects` wraps the existing sync validation path with semantic comparison so environment identity differences are visible but non-blocking. Group-scoped reads explicitly report `config_scope: effective`; semantic counts split true missing objects from response-limited `not_evaluated` objects.
 - Keep using SDK-backed collectors when available; use direct HTTP collectors for unsupported SDK endpoints such as breakers, lookups, and variables, and for routes, where the SDK model drops a stored field.
 - Semantic validation should preserve target-local identity values such as hostnames, endpoint server lists, generated IDs, credential references, and volatile metadata.
@@ -207,7 +205,7 @@ Configuration file (`config.toml`) loaded by `src/snc_cribl_mcp/config.py`:
 
 When you need to find something:
 
-- **Tool definitions**: `src/snc_cribl_mcp/tools/*.py` (list tools are `list_*.py`; non-list tools include `packs.py`, `edge_info.py`, `leader_overview.py`, `group_sync.py`, `config_manifest.py`, `version_control.py`, `system_settings.py`, `users.py`, `get_config_objects.py`, `copy_resource_config.py`, `validate_config_objects.py`, `validate_resource_sync.py`)
+- **Tool definitions**: `src/snc_cribl_mcp/tools/*.py` (list tools are `list_*.py`; non-list tools include `packs.py`, `leader_overview.py`, `group_sync.py`, `config_manifest.py`, `version_control.py`, `system_settings.py`, `users.py`, `get_config_objects.py`, `copy_resource_config.py`, `validate_config_objects.py`, `validate_resource_sync.py`)
 - **API logic**: `src/snc_cribl_mcp/operations/*.py`
 - **Pydantic models**: `src/snc_cribl_mcp/models/`
 - **Tests**: `tests/unit/test_*.py`

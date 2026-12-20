@@ -211,7 +211,7 @@ async def validate_group_config_sync(
                 target_group_id=effective_target_group,
                 include_payloads=include_payloads,
             )
-        except Exception as exc:  # ruff: ignore[blind-except] - report per-section validation failures
+        except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - report per-section validation failures
             content_results[kind] = {
                 "resource_kind": kind,
                 "scope": "group",

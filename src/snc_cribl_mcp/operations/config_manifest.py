@@ -393,7 +393,7 @@ async def _target_replication_plan(  # ruff: ignore[complex-structure, too-many-
                 if action == "update" and target_item is not None:
                     plan_item["semantic_changes"] = _semantic_change_summary(kind, source_item, target_item)
                 plan_items.append(plan_item)
-            except Exception as exc:  # ruff: ignore[blind-except] - retain per-item planning failures
+            except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - retain per-item planning failures
                 blocked.append(f"Could not inspect {group_id}/{kind}/{item_id}: {exc}")
                 plan_items.append(
                     {
@@ -426,7 +426,7 @@ async def _bounded_map(
                 await progress_callback("started", value, None)
             try:
                 result = await operation(value)
-            except Exception as exc:  # ruff: ignore[blind-except] - aggregate operations preserve partial target results
+            except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - aggregate operations preserve partial target results
                 body = {"server": value, "blocked_reasons": [str(exc)], "error": _error(exc)}
                 result = {**body, "target_plan_sha256": _digest(body)}
             if progress_callback is not None:
@@ -473,7 +473,7 @@ async def collect_manifest_git_status(
                 try:
                     status = await _group_status(resolved, item)
                     results.append({"target": _target_status_snapshot(item, status), "status": "ok", "git": status})
-                except Exception as exc:  # ruff: ignore[blind-except] - preserve other groups and Leaders
+                except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - preserve other groups and Leaders
                     results.append({"target": item.as_dict(), "status": "error", "error": _error(exc)})
             return {
                 "server": server,
@@ -783,7 +783,7 @@ async def _write_target(  # ruff: ignore[complex-structure, too-many-branches, t
                 results.append({"group_id": group_id, "kind": kind, "item_id": item_id, "action": action})
                 if progress_callback is not None:
                     await progress_callback(action, 1)
-            except Exception as exc:  # ruff: ignore[blind-except] - stop this target at the first dependency failure
+            except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - stop this target at the first dependency failure
                 results.append(
                     {
                         "group_id": group_id,
@@ -804,7 +804,7 @@ async def _write_target(  # ruff: ignore[complex-structure, too-many-branches, t
     receipt_groups: dict[str, Any] = {}
     try:
         receipt_fleets = await _fleet_receipt_snapshot(target_server, manifest)
-    except Exception as exc:  # ruff: ignore[blind-except] - fail closed if ownership cannot be recorded
+    except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - fail closed if ownership cannot be recorded
         receipt_fleets = {"error": _error(exc)}
     for group_id in sorted(set(cast("dict[str, str]", source_snapshot["groups"]).values())):
         if receipt_fleets.get(group_id, {}).get("missing"):
@@ -823,13 +823,13 @@ async def _write_target(  # ruff: ignore[complex-structure, too-many-branches, t
                 "changed_paths_sha256": diff["summary"]["paths_sha256"],
                 "file_count": diff["summary"]["file_count"],
             }
-        except Exception as exc:  # ruff: ignore[blind-except] - a missing receipt guard makes this target unusable for deployment
+        except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - a missing receipt guard makes this target unusable for deployment
             receipt_groups[group_id] = {"error": _error(exc)}
 
     receipt_leader: dict[str, Any] = {}
     try:
         receipt_leader = await edge.leader_file_snapshot(target_server, _manifest_leader_files(manifest))
-    except Exception as exc:  # ruff: ignore[blind-except] - an incomplete receipt must never authorize commits
+    except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - an incomplete receipt must never authorize commits
         receipt_leader = {"error": _error(exc)}
     failed = sum(result["action"] == "failed" for result in results) + int("error" in receipt_leader)
     receipt_failed = sum("error" in value for value in receipt_groups.values()) + int("error" in receipt_fleets)
@@ -1608,7 +1608,7 @@ async def execute_manifest_commit_deploy(  # ruff: ignore[complex-structure, too
                             "errors": result["errors"],
                             "leader_commit": result.get("leader_commit"),
                         }
-                except Exception as exc:  # ruff: ignore[blind-except] - preserve one leader failure without aborting peer leaders
+                except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - preserve one leader failure without aborting peer leaders
                     detail = {"server": target, "status": "failed", "error": _error(exc)}
                     remaining = max(fleet_counts[target] - fleet_completed, 0)
                     await _update_progress(completed=remaining, failed=remaining)

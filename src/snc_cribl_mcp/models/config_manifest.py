@@ -41,7 +41,7 @@ class _UniqueKeyLoader(yaml.SafeLoader):
 def _construct_unique_mapping(
     loader: _UniqueKeyLoader,
     node: MappingNode,
-    deep: bool = False,  # ruff: ignore[boolean-type-hint-positional-argument, boolean-default-value-positional-argument] - PyYAML callback signature
+    deep: bool = False,  # ruff: ignore[boolean-annotated-positional-parameter, boolean-positional-parameter-default] - PyYAML callback signature
 ) -> dict[object, object]:
     """Construct a mapping while rejecting keys that would otherwise be overwritten."""
     loader.flatten_mapping(node)
