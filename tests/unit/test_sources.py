@@ -18,6 +18,7 @@ from pydantic import BaseModel, ValidationError
 from snc_cribl_mcp.operations.sources import (
     _merge_source_results,
     collect_product_sources,
+    filter_collector_jobs,
 )
 
 
@@ -752,3 +753,41 @@ class TestMergeSourceResults:
         assert result["status"] == "ok"
         assert len(result["groups"]) == 1
         assert result["groups"][0]["group_id"] == "g1"
+
+
+# =============================================================================
+# Direct unit tests for filter_collector_jobs helper
+# =============================================================================
+
+
+class TestFilterCollectorJobs:
+    """Tests for filter_collector_jobs utility function."""
+
+    def test_filters_only_collection_type(self) -> None:
+        """Should filter jobs to include only type='collection'."""
+        rest_collector = {"type": "rest", "collectUrl": "u", "collectMethod": "get", "authentication": "none"}
+        jobs = [
+            {"id": "job1", "type": "collection", "collector": {"type": "s3", "bucket": "b"}},
+            {"id": "job2", "type": "executor", "executor": {"command": "run"}},
+            {"id": "job3", "type": "collection", "collector": rest_collector},
+            {"id": "job4", "type": "scheduledSearch", "savedQueryId": "q"},
+        ]
+        result = filter_collector_jobs(jobs)
+        assert len(result) == 2
+        assert all(j["type"] == "collection" for j in result)
+        assert result[0]["id"] == "job1"
+        assert result[1]["id"] == "job3"
+
+    def test_empty_list_returns_empty(self) -> None:
+        """Should return empty list for empty input."""
+        result = filter_collector_jobs([])
+        assert result == []
+
+    def test_no_collectors_returns_empty(self) -> None:
+        """Should return empty list when no collectors present."""
+        jobs = [
+            {"id": "job1", "type": "executor"},
+            {"id": "job2", "type": "scheduledSearch"},
+        ]
+        result = filter_collector_jobs(jobs)
+        assert result == []

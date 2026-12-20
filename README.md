@@ -587,7 +587,6 @@ snc-cribl-mcp/
 │   │   ├── cribl_client.py   # Control plane client factory
 │   │   └── token_manager.py  # Bearer token lifecycle management
 │   ├── models/           # Pydantic models for Cribl data structures
-│   │   ├── collectors.py     # Typed models for 9 collector source types
 │   │   ├── config_manifest.py  # Strict models and safe manifest loading
 │   │   └── edge_fleet.py     # Typed creation fields for Edge fleets and subfleets
 │   ├── operations/       # Core business logic
