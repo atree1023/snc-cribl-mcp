@@ -107,12 +107,12 @@ class TestBuildSuccessResult:
     """Tests for build_success_result helper."""
 
     def test_success_grouped_with_groups(self) -> None:
-        """is_grouped=True with groups aggregates counts."""
+        """Aggregates counts across provided groups."""
         groups: list[dict[str, Any]] = [
             {"group_id": "g1", "count": 3, "items": []},
             {"group_id": "g2", "count": 2, "items": []},
         ]
-        result = build_success_result([], is_grouped=True, groups=groups)
+        result = build_success_result(groups)
 
         assert result["status"] == "ok"
         assert result["total_count"] == 5
@@ -120,46 +120,25 @@ class TestBuildSuccessResult:
         assert "count" not in result
         assert "items" not in result
 
-    def test_success_grouped_no_groups(self) -> None:
-        """is_grouped=True without groups falls through to non-grouped path."""
-        items = [{"id": "i1"}, {"id": "i2"}]
-        result = build_success_result(items, is_grouped=True, groups=None)
+    def test_success_empty_groups(self) -> None:
+        """Empty groups list returns zero total_count and empty groups."""
+        result = build_success_result([])
 
-        # Falls through to non-grouped branch since groups is None
-        assert result["status"] == "ok"
-        assert result["count"] == 2
-        assert result["items"] == items
+        assert result == {"status": "ok", "total_count": 0, "groups": []}
+        assert "count" not in result
+        assert "items" not in result
 
-    def test_success_non_grouped(self) -> None:
-        """is_grouped=False returns count and items."""
-        items = [{"id": "i1"}, {"id": "i2"}, {"id": "i3"}]
-        result = build_success_result(items, is_grouped=False)
-
-        assert result["status"] == "ok"
-        assert result["count"] == 3
-        assert result["items"] == items
-        assert "total_count" not in result
-        assert "groups" not in result
-
-    def test_success_non_grouped_with_reported_count(self) -> None:
-        """is_grouped=False includes reported_count when provided."""
-        items = [{"id": "i1"}]
-        result = build_success_result(items, reported_count=10, is_grouped=False)
+    def test_success_groups_missing_count_key(self) -> None:
+        """Group entries without a count key default to zero when totaling."""
+        groups: list[dict[str, Any]] = [
+            {"group_id": "g1", "items": []},
+            {"group_id": "g2", "count": 4, "items": []},
+        ]
+        result = build_success_result(groups)
 
         assert result["status"] == "ok"
-        assert result["count"] == 1
-        assert result["items"] == items
-        assert result["reported_count"] == 10
-
-    def test_success_non_grouped_no_reported_count(self) -> None:
-        """is_grouped=False omits reported_count when None."""
-        items = [{"id": "i1"}]
-        result = build_success_result(items, reported_count=None, is_grouped=False)
-
-        assert result["status"] == "ok"
-        assert result["count"] == 1
-        assert result["items"] == items
-        assert "reported_count" not in result
+        assert result["total_count"] == 4
+        assert result["groups"] == groups
 
 
 class TestBuildGroupEntry:
