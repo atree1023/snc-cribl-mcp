@@ -30,6 +30,8 @@ from snc_cribl_mcp.server import (
     PRODUCTS,
     CriblConfig,
     TokenManager,
+    aclose_http_clients,
+    app,
     collect_product_groups,
     create_control_plane,
     get_token_manager,
@@ -824,3 +826,27 @@ class TestMainFunction:
 
             # Verify app.run() was called
             mock_run.assert_called_once()
+
+
+class TestAppLifespan:
+    """Tests for the FastMCP server lifespan resource cleanup."""
+
+    @pytest.mark.asyncio
+    async def test_lifespan_closes_pooled_http_clients_on_shutdown(self) -> None:
+        """Exiting the FastMCP lifespan must close pooled HTTP clients for the active loop."""
+        config = CriblConfig(
+            url="https://cribl.example.com/api/v1",
+            username="user",
+            password="pass",
+        )
+        security = Security(bearer_auth="test-token")
+
+        async with app._lifespan_manager():
+            async with create_control_plane(config, security=security) as client:
+                pooled = client.sdk_configuration.async_client
+                assert isinstance(pooled, httpx.AsyncClient)
+            assert not pooled.is_closed
+
+        assert pooled.is_closed
+        # Calling the exported helper after lifespan exit should be a safe no-op.
+        await aclose_http_clients()

@@ -138,10 +138,11 @@ class TestTokenManagerRequestToken:
         """Successful token request should return the token."""
         manager = TokenManager(_config_with_credentials())
 
-        with patch("snc_cribl_mcp.client.token_manager.httpx.AsyncClient") as mock_client_class:
-            mock_client = AsyncMock()
-            mock_client_class.return_value.__aenter__.return_value = mock_client
-
+        with patch(
+            "snc_cribl_mcp.client.token_manager.get_http_client",
+            new_callable=AsyncMock,
+            return_value=AsyncMock(),
+        ):
             mock_control_plane = MagicMock()
             mock_control_plane.__aenter__ = AsyncMock(return_value=mock_control_plane)
             mock_control_plane.__aexit__ = AsyncMock(return_value=None)

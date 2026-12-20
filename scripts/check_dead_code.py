@@ -42,9 +42,6 @@ TEST_HOOK_ALLOWLIST: dict[str, str] = {
 LEGACY_DEAD_CODE_BASELINE: frozenset[str] = frozenset(
     {
         "snc_cribl_mcp.config._load_configs",
-        "snc_cribl_mcp.operations.resource_actions.build_sdk_capability_matrix",
-        "snc_cribl_mcp.operations.resource_actions.delete_resource",
-        "snc_cribl_mcp.operations.resource_actions.deploy_group",
     },
 )
 

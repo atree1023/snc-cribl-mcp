@@ -8,12 +8,12 @@ from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 
-import httpx
 from cribl_control_plane import CriblControlPlane
 from cribl_control_plane.models.security import Security
 from cribl_control_plane.utils import BackoffStrategy, RetryConfig
 
 from ..config import CriblConfig
+from .http_pool import aclose_http_clients, get_http_client
 from .token_manager import get_token_manager
 
 type SecurityProvider = Callable[[], Awaitable[Security]]
@@ -52,21 +52,20 @@ async def create_control_plane(
         Configured CriblControlPlane client instance.
 
     """
-    timeout = httpx.Timeout(config.timeout_ms / 1000)
     retry_config = RetryConfig(
         "backoff",
         BackoffStrategy(1, 50, 1.1, 100),
         retry_connection_errors=True,
     )  # Custom backoff: 1 ms initial, 50 ms max, 1.1 exponent, 100 ms max elapsed; retries connection errors
-    async with httpx.AsyncClient(verify=config.verify_ssl, timeout=timeout) as client:
-        control_plane = CriblControlPlane(
-            server_url=config.base_url_str,
-            security=security,
-            async_client=client,
-            retry_config=retry_config,
-        )
-        async with control_plane:
-            yield control_plane
+    client = await get_http_client(verify_ssl=config.verify_ssl, timeout_ms=config.timeout_ms)
+    control_plane = CriblControlPlane(
+        server_url=config.base_url_str,
+        security=security,
+        async_client=client,
+        retry_config=retry_config,
+    )
+    async with control_plane:
+        yield control_plane
 
 
 @asynccontextmanager
@@ -98,6 +97,7 @@ async def connect_server_pair(
 
 __all__ = [
     "ResolvedControlPlane",
+    "aclose_http_clients",
     "connect_server_pair",
     "connect_to_server",
     "create_control_plane",

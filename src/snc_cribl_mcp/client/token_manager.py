@@ -10,11 +10,11 @@ from datetime import UTC, datetime, timedelta
 from types import TracebackType
 from typing import Self
 
-import httpx
 from cribl_control_plane import CriblControlPlane
 from cribl_control_plane.models import Security
 
 from ..config import CriblConfig
+from .http_pool import get_http_client
 
 logger = logging.getLogger("snc_cribl_mcp.token_manager")
 
@@ -195,17 +195,19 @@ class TokenManager:
             Bearer token string from the authentication response.
 
         """
-        timeout = httpx.Timeout(self._config.timeout_ms / 1000)
-        async with httpx.AsyncClient(verify=self._config.verify_ssl, timeout=timeout) as http_client:
-            control_plane = CriblControlPlane(
-                server_url=self._config.base_url_str,
-                async_client=http_client,
+        http_client = await get_http_client(
+            verify_ssl=self._config.verify_ssl,
+            timeout_ms=self._config.timeout_ms,
+        )
+        control_plane = CriblControlPlane(
+            server_url=self._config.base_url_str,
+            async_client=http_client,
+        )
+        async with control_plane:
+            response = await control_plane.auth.tokens.get_async(
+                username=username,
+                password=password,
             )
-            async with control_plane:
-                response = await control_plane.auth.tokens.get_async(
-                    username=username,
-                    password=password,
-                )
 
         token: str | None = None
         result = getattr(response, "result", None)
@@ -235,7 +237,6 @@ class TokenManager:
         """
         token_url = self._config.oauth_token_url or DEFAULT_OAUTH_TOKEN_URL
         audience = self._config.oauth_audience or DEFAULT_OAUTH_AUDIENCE
-        timeout = httpx.Timeout(self._config.timeout_ms / 1000)
         payload = {
             "grant_type": "client_credentials",
             "client_id": client_id,
@@ -243,10 +244,13 @@ class TokenManager:
             "audience": audience,
         }
 
-        async with httpx.AsyncClient(verify=self._config.verify_ssl, timeout=timeout) as http_client:
-            response = await http_client.post(token_url, data=payload)
-            response.raise_for_status()
-            data = response.json()
+        http_client = await get_http_client(
+            verify_ssl=self._config.verify_ssl,
+            timeout_ms=self._config.timeout_ms,
+        )
+        response = await http_client.post(token_url, data=payload)
+        response.raise_for_status()
+        data = response.json()
 
         if not isinstance(data, dict):
             msg = "Cribl OAuth response must be a JSON object."

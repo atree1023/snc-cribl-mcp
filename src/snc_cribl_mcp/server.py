@@ -27,6 +27,8 @@ import logging
 import os
 import signal
 import sys
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
@@ -36,6 +38,7 @@ from fastmcp import Context, FastMCP
 
 from . import resources
 from .client.cribl_client import create_control_plane
+from .client.http_pool import aclose_http_clients
 from .client.token_manager import TokenManager, get_token_manager
 from .config import CriblConfig, job_poll_interval_seconds, state_database_path
 from .operations.breakers import collect_product_breakers
@@ -98,6 +101,16 @@ PRODUCTS: tuple[ProductsCore, ...] = (
     ProductsCore.EDGE,
 )
 
+
+@asynccontextmanager
+async def _app_lifespan(_server: FastMCP) -> AsyncGenerator[dict[str, Any]]:
+    """Manage server-wide async resources across the FastMCP lifecycle."""
+    try:
+        yield {}
+    finally:
+        await aclose_http_clients()
+
+
 app = FastMCP(
     name="snc-cribl-mcp",
     instructions=(
@@ -111,6 +124,7 @@ app = FastMCP(
         "system-settings replication have no dry run and apply immediately. Copied configuration stays uncommitted on the "
         "target until it is committed and deployed."
     ),
+    lifespan=_app_lifespan,
 )
 _STATE_DATABASE_PATH = state_database_path()
 version_control_jobs = VersionControlJobManager(database_path=_STATE_DATABASE_PATH, poll_interval=job_poll_interval_seconds)
@@ -148,6 +162,7 @@ __all__ = [
     "PRODUCTS",
     "CriblConfig",
     "TokenManager",
+    "aclose_http_clients",
     "app",
     "collect_product_groups",
     "create_control_plane",
