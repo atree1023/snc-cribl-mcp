@@ -39,12 +39,7 @@ TEST_HOOK_ALLOWLIST: dict[str, str] = {
 # Pre-existing unreachable modules and symbols recorded when the reachability
 # gate was introduced. Removing dead code triggers a stale-baseline failure
 # prompting removal from this set so dead code only shrinks over time.
-LEGACY_DEAD_CODE_BASELINE: frozenset[str] = frozenset(
-    {
-        "snc_cribl_mcp.operations.common.HasItemsCount",
-        "snc_cribl_mcp.operations.config_manifest.ManifestOperation",
-    },
-)
+LEGACY_DEAD_CODE_BASELINE: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)

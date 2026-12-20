@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import logging
 from asyncio import sleep
 from collections import Counter
 from collections.abc import Awaitable, Callable
@@ -34,8 +33,6 @@ from .common import (
 )
 from .groups import collect_product_groups
 from .validation_errors import format_validation_error_response, parse_validation_error
-
-logger = logging.getLogger("snc_cribl_mcp.operations.leader_overview")
 
 STATUS_PAGE_LIMIT = 500
 STATUS_RETRY_ATTEMPTS = 3

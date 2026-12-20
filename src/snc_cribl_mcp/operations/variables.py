@@ -1,15 +1,11 @@
 """Helpers for listing configured variables across products and groups."""
 
-import logging
-
 from cribl_control_plane import CriblControlPlane
 from cribl_control_plane.models.productscore import ProductsCore
 from cribl_control_plane.models.security import Security
 from fastmcp import Context
 
 from .common import CollectionContext, HttpCollectionContext, ProductResult, collect_items_via_http
-
-logger = logging.getLogger("snc_cribl_mcp.operations.variables")
 
 
 async def collect_product_variables(

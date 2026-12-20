@@ -1,6 +1,5 @@
 """Helpers for listing configured pipelines across products and groups."""
 
-import logging
 from functools import partial
 
 from cribl_control_plane import CriblControlPlane
@@ -13,8 +12,6 @@ from .common import (
     collect_items_via_sdk,
 )
 from .pipeline_api import collect_pipelines
-
-logger = logging.getLogger("snc_cribl_mcp.operations.pipelines")
 
 
 async def collect_product_pipelines(

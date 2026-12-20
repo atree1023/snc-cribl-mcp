@@ -631,7 +631,6 @@ class TestFormatValidationErrorResponse:
                 field_path="tcpjson.connections.0.output",
                 error_type="missing",
                 error_message="Field required",
-                input_value=None,
                 raw_location=("body", "items", 0, "tcpjson", "connections", "0", "output"),
             )
         ]
@@ -662,7 +661,6 @@ class TestFormatValidationErrorResponse:
                 field_path="syslog.host",
                 error_type="missing",
                 error_message="Field required",
-                input_value=None,
                 raw_location=("body", "items", 0, "syslog", "host"),
             )
         ]
@@ -688,7 +686,6 @@ class TestFormatValidationErrorResponse:
                 field_path="tcpjson.host",
                 error_type="missing",
                 error_message="Field required",
-                input_value=None,
                 raw_location=("body", "items", 0, "tcpjson", "host"),
             ),
             ValidationErrorDetails(
@@ -697,7 +694,6 @@ class TestFormatValidationErrorResponse:
                 field_path="syslog.port",
                 error_type="int_type",
                 error_message="Input should be a valid integer",
-                input_value="abc",
                 raw_location=("body", "items", 1, "syslog", "port"),
             ),
         ]
@@ -723,7 +719,6 @@ class TestFormatValidationErrorResponse:
                 field_path="aws.enabled",
                 error_type="bool_type",
                 error_message="Input should be a valid boolean",
-                input_value={"tags": {"environment": "test"}},
                 raw_location=("body", "items", index, "aws", "enabled"),
             )
             for index in range(13)
@@ -772,7 +767,6 @@ class TestFormatValidationErrorResponse:
                 field_path="tcpjson.connections.0.output",
                 error_type="missing",
                 error_message="Field required",
-                input_value=None,
                 raw_location=("body", "items", 0, "tcpjson", "connections", "0", "output"),
             )
         ]
@@ -800,7 +794,6 @@ class TestFormatValidationErrorResponse:
                 field_path="tcpjson.connections.0.output",
                 error_type="missing",
                 error_message="Field required",
-                input_value=None,
                 raw_location=("body", "items", 0, "tcpjson", "connections", "0", "output"),
             )
         ]
@@ -891,7 +884,6 @@ class TestFormatValidationErrorResponse:
                 field_path="config.setting",
                 error_type="missing",
                 error_message="Field required",
-                input_value=None,
                 raw_location=("body", "config", "setting"),  # No items array
             )
         ]
