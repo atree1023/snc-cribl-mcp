@@ -6,12 +6,6 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 MCP server exposing Cribl deployment metadata through tools. Uses FastMCP 4 and the cribl-control-plane SDK.
 
-**Key components:**
-
-- Forty-three tools: get_leader_overview, create_edge_fleet, replicate_fleet_mapping_ruleset, list_groups, list_sources, list_destinations, list_pipelines, list_routes, list_breakers, list_lookups, list_variables, list_packs, get_pack, install_pack, upload_pack, update_pack, delete_pack, get_config_objects, validate_config_objects, copy_resource_config, validate_resource_sync, sync_user, replicate_group_config, validate_group_config, replicate_system_settings, validate_system_settings, write_manifest, delete_manifest, replicate_config_manifest, validate_config_manifest, check_manifest_receipt_validity, commit_and_deploy_manifest, get_manifest_git_status, get_group_git_status, get_group_git_diff, get_leader_git_diff, get_config_deployment_job, commit_group_config, commit_leader_config, deploy_group_config, commit_and_deploy_group, commit_and_deploy_all, push_config_git
-- Nine resources mirroring read-oriented tools (cribl://groups, cribl://sources, cribl://destinations, cribl://pipelines, cribl://routes, cribl://breakers, cribl://lookups, cribl://variables, cribl://packs)
-- Token-based authentication with automatic refresh
-
 ## Before Making Changes
 
 **Always do these first:**
@@ -43,6 +37,7 @@ uv run pytest --cov=src/snc_cribl_mcp     # with coverage report
 uv run ruff format                         # format first
 uv run ruff check --fix                    # then fix lint issues
 uv run ty check                             # then type check
+# pyproject's ruff `ignore` uses rule names, not codes; after a ruff upgrade, check them for renames (0.17 renamed 12)
 ```
 
 ## Architecture Decisions
@@ -71,11 +66,11 @@ uv run ty check                             # then type check
 - `get_pack` is the single Pack inspection surface: without `kind`, it returns a bounded summary of Pack metadata, sources, destinations, pipelines, routes, settings, and knowledge; with a concrete `kind`, `object_id`, and `detail`, it drills into a Pack section or object. Use `cursor` and `limit` only with concrete section/category kinds.
 - Prefer SDK Pack subresources for `sources`, `destinations`, and `routes`; use read-only direct HTTP against `/p/{pack}/...` for Pack knowledge/settings categories that are missing from the installed SDK.
 - SDK 0.14 list responses can wrap counted payloads under `result`; exhaust `next()` through the shared pagination helper for top-level Packs, Pack subresources, nodes, groups, and version-control target discovery.
-- SDK 0.14 has incomplete pipeline function schemas that can discard nested config (for example, `local_search_datatype_schema_mapper`). Keep group and Pack pipeline reads and pipeline writes on the lossless `operations/pipeline_api.py` HTTP path, using the SDK-owned client and bearer security. Preserve every page, arbitrary fields, and explicit null values; do not restore generated pipeline serialization without round-trip contract tests.
-- SDK 0.14 fixes the routing-table id inside its request models (`routes.get_async()` takes no `id`, `update_async` has no `id_param`, `append_async` has no `id`), and its route-group model has no `disabled` field. Keep routes on the direct HTTP transport in `operations/resource_actions.py` (`GET`/`PATCH /m/{group}/routes/default`, `POST .../routes/default/append`): a routes update replaces the whole table, so an SDK round trip silently re-enables a disabled route group. Route comparison treats absent `comments`/`groups` as empty and compares every other stored field. `list_routes`, `get_config_objects`, and `cribl://routes` read the same endpoint through `collect_items_via_http`, so `collect_product_routes` takes `security` like the breaker, lookup, and variable collectors.
+- SDK 0.14–0.15 have incomplete pipeline function schemas that can discard nested config (for example, `local_search_datatype_schema_mapper`). Keep group and Pack pipeline reads and pipeline writes on the lossless `operations/pipeline_api.py` HTTP path, using the SDK-owned client and bearer security. Preserve every page, arbitrary fields, and explicit null values; do not restore generated pipeline serialization without round-trip contract tests.
+- SDK 0.14–0.15 fix the routing-table id inside their request models (`routes.get_async()` takes no `id`, `update_async` has no `id_param` and its `id` argument only sets the body field, `append_async` has no `id`), and the route-group model has no `disabled` field. Keep routes on the direct HTTP transport in `operations/resource_actions.py` (`GET`/`PATCH /m/{group}/routes/default`, `POST .../routes/default/append`): a routes update replaces the whole table, so an SDK round trip silently re-enables a disabled route group. Route comparison treats absent `comments`/`groups` as empty and compares every other stored field. `list_routes`, `get_config_objects`, and `cribl://routes` read the same endpoint through `collect_items_via_http`, so `collect_product_routes` takes `security` like the breaker, lookup, and variable collectors.
 - SDK `versions.commits.push_async` returns `CountedString` with string items. Successful completion of the SDK call signals push success; preserve raised errors and discard the unused raw output without model-item serialization.
 - Manifest/all-target and standalone pushes return one post-push API status observation separately from mutation success. Cached ahead counts or failed observations do not trigger retries or imply push failure. `remote_sync_verified=false` reflects that this is not an independent remote check.
-- The `cribl-control-plane` SDK is a Preview feature, and generated minor releases can contain breaking model and response changes. `pyproject.toml` allows `>=0.14.0`; when `uv.lock` moves to a new SDK minor line, give it the same contract and live-tool validation pass before relying on it.
+- The `cribl-control-plane` SDK is a Preview feature, and generated minor releases can contain breaking model and response changes. `pyproject.toml` allows `>=0.15.0` (`uv.lock` is gitignored, so that floor is the only committed pin); when the SDK moves to a new minor line, give it the same contract and live-tool validation pass before relying on it.
 
 **Consolidated config object tooling:**
 
@@ -111,37 +106,6 @@ uv run ty check                             # then type check
 - Fleet provisioning requests `git.commit,git.localChanges` on target inventory reads, matching the status tools. Unprojected inventory omits `git.commit`; history returns a full hash while `configVersion` is abbreviated, causing false undeployed-parent blocks. Missing projected commits block as unavailable. Keep unpushed `ahead` informational and return signal-specific blockers, bounded parent snapshots with complete digests, and separate existing/planned fleet counts.
 - Deployment completion confirms the Leader's `configVersion`, not immediate convergence of every worker/Edge node; preserve and report rollout node counts for follow-up status checks.
 
-## Adding a New Tool
-
-Follow this checklist:
-
-1. **Create operations function** in `src/snc_cribl_mcp/operations/<resource>.py`
-   - Make it async
-   - Accept: client factory, product, timeout_ms, ctx
-   - Return: list of serialized items or error response dict
-
-2. **Create tool registration** in `src/snc_cribl_mcp/tools/list_<resource>.py`
-   - Import `ToolConfig` and `generic_list_tool` from `tools/common.py`
-   - Define `register(app, deps)` function using `@app.tool()` decorator
-   - Reference `tools/list_sources.py` as the canonical example
-   - Type every parameter with a described alias from `tools/params.py` (add one when none fits); the description is the
-     only parameter documentation a client model sees, and `test_tool_param_descriptions.py` fails without it
-
-3. **Register the tool** in `src/snc_cribl_mcp/server.py`
-   - Add import in the tools section
-   - Call `register()` in `_register_capabilities()`
-
-4. **Add tests** in `tests/unit/test_<resource>.py`
-   - Test successful collection with mocked HTTP responses
-   - Test error handling (validation errors, timeouts)
-   - Test edge cases (empty responses, missing fields)
-
-5. **Verify before committing:**
-
-   ```bash
-   uv run ruff format && uv run ruff check --fix && uv run ty check && uv run pytest
-   ```
-
 ## Error Handling Patterns
 
 **SDK validation errors** (when API response doesn't match SDK schema):
@@ -152,63 +116,10 @@ Follow this checklist:
 - Leader overview can recover raw counted node items while retaining compact schema warnings
 - Never raises to caller; always returns gracefully
 
-**Authentication errors:**
-
-- TokenManager handles refresh automatically
-- If token refresh fails, operation fails with clear error message
-
-**Timeout handling:**
-
-- All operations accept `timeout_ms` parameter
-- Default: 10000ms (from `config.toml` defaults or per-server overrides)
-
 ## Testing Patterns
 
-- Use `pytest-asyncio` (mode=auto configured in pyproject.toml)
-- Use `pytest-httpx` to mock all Cribl API calls
 - Never make real HTTP calls in tests
 - `MagicMock`/`AsyncMock` SDK clients accept any keyword argument, so they cannot see a generated SDK release rename or drop one. Cover SDK-backed call paths with a contract test that autospecs the installed SDK component (`create_autospec(client.<component>)`), as `test_resource_actions.py` does for the generic CRUD layer.
-- Place tests in `tests/unit/test_<module>.py` mirroring source structure
-
-**Example mock pattern:**
-
-```python
-@pytest.mark.asyncio
-async def test_collect_sources(httpx_mock):
-    httpx_mock.add_response(
-        url="https://cribl.example.com/api/v1/m/default/system/inputs",
-        json={"items": [{"id": "syslog:in_syslog", "type": "syslog"}]},
-    )
-    # ... test logic
-```
-
-## Configuration
-
-Configuration file (`config.toml`) loaded by `src/snc_cribl_mcp/config.py`:
-
-- `config.toml` must live at the repository root.
-- `[defaults]` provides shared values that are overridden per server section.
-- Each server section name (for example, `[golden.oak]`) is the server name used in tool calls.
-- When no server is provided, the first non-`[defaults]` section is used as the default.
-- `url` is used as the base URL and auto-appends `/api/v1` if missing.
-- Cribl.Cloud URLs (ending in `.cribl.cloud`) require `client_id`/`client_secret`.
-- On-prem URLs ultimately require a resolved `username`/`password`, but `username` defaults to the local macOS user and
-  `password` defaults to the configured `keychain_name` from `[defaults]` or the server section before per-server env
-  fallbacks such as `GOLDEN_OAK_PASS`. If `keychain_name` is omitted, the macOS Keychain service defaults to
-  `snc-cribl-mcp:<server-name>`.
-- `${VAR}` placeholders in `config.toml` expand using `.env` or environment variables and take precedence when set
-  explicitly.
-- Logging remains controlled via the `LOG_LEVEL` environment variable.
-- `[defaults].manifest_root` (or `SNC_CRIBL_MANIFEST_ROOT`) selects the safe YAML manifest root. `SNC_CRIBL_STATE_DATABASE` overrides the default `.snc-cribl-mcp/state.sqlite3` durable job/plan/receipt database.
-
-## File Locations
-
-When you need to find something:
-
-- **Tool definitions**: `src/snc_cribl_mcp/tools/*.py` (list tools are `list_*.py`; non-list tools include `packs.py`, `leader_overview.py`, `group_sync.py`, `config_manifest.py`, `version_control.py`, `system_settings.py`, `users.py`, `get_config_objects.py`, `copy_resource_config.py`, `validate_config_objects.py`, `validate_resource_sync.py`)
-- **API logic**: `src/snc_cribl_mcp/operations/*.py`
-- **Pydantic models**: `src/snc_cribl_mcp/models/`
-- **Tests**: `tests/unit/test_*.py`
 
 ## Manifest operational controls
 

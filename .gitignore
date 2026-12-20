@@ -26,5 +26,6 @@ docs/
 .snc-cribl-mcp/
 
 TODO.md
+**/settings.json
 
 manifests/

@@ -549,9 +549,7 @@ versions to the Leader's `local/cribl/groups.yml`; it does not call `/version/pu
 `push_config_git` call pushes the committed repository. `ahead` means local commits waiting to be
 pushed; `behind` means remote commits missing locally. These counts come from Cribl's API, not an
 independent read of the remote. A stale API count can therefore affect push planning; a clean working
-tree or a missing UI Push button is not proof that the remote is synchronized. See the
-[Issue #28 investigation](docs/issue-28-investigation.md) for the verified guard defect and the separate
-unresolved UI/API push-state report.
+tree or a missing UI Push button is not proof that the remote is synchronized.
 
 All version-control and manifest mutation tools default to `dry_run=true`. Review the plan and diff, then pass the returned `plan_sha256` as `expected_plan_sha256` with `dry_run=false`. The execution call returns an accepted `job_id` immediately; poll `get_config_deployment_job` for completion. Mutations are serialized per configured server while read-only tools remain responsive. `copy_resource_config` uses the same review-and-confirm contract but executes synchronously.
 
@@ -638,20 +636,18 @@ snc_cribl_mcp/
 │   └── server.py         # FastMCP app entry point
 ├── tests/
 │   └── unit/             # Unit tests with pytest
-├── docs/                 # Additional documentation
 ├── pyproject.toml        # Project dependencies and tool config
 └── .env                  # Local configuration (not committed)
 ```
 
 ## Development
 
-The validated toolchain is Python 3.15, FastMCP 4.2.7, cribl-control-plane 0.14.0,
-Astral ty 1.2.0, and Ruff 0.17.6. Use `uv sync --locked` to reproduce it.
+The current toolchain is Python 3.15, FastMCP 4.2.10, cribl-control-plane 0.15.0,
+Astral ty 1.5.0, and Ruff 0.17.8. Use `uv sync` to reproduce it.
 Generated SDK minor versions need contract and live-tool validation before adoption.
-See the [December 2026 dependency review](docs/dependency-review-2026-12-05.md) for findings and validation boundaries.
 
 Pipeline reads and writes preserve raw JSON through the SDK-owned HTTP client because
-SDK 0.14 has incomplete function schemas that can silently discard configuration.
+SDK 0.14–0.15 have incomplete function schemas that can silently discard configuration.
 This also covers Pack pipeline inspection and follows pagination to exhaustion.
 
 ### Running Tests
