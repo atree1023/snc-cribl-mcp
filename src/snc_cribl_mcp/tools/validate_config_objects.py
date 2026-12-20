@@ -20,7 +20,7 @@ from .params import (
     TargetGroup,
     TargetServer,
 )
-from .sync_common import parse_product
+from .sync_common import parse_product, validate_group_scope
 
 type ValidateResourceSyncFunc = Callable[..., Awaitable[dict[str, Any]]]
 
@@ -63,16 +63,7 @@ def register(app: FastMCP, *, impl: ValidateResourceSyncFunc) -> None:
         """Validate whether two config scopes are functionally equivalent."""
         await ctx.info(f"Semantically validating Cribl {resource_kind} between '{source_server}' and '{target_server}'.")
 
-        if resource_kind == "groups":
-            if source_group is not None or target_group is not None:
-                msg = (
-                    "source_group and target_group only apply to sources, destinations, pipelines, and routes, "
-                    "plus breakers, lookups, and variables."
-                )
-                raise ValueError(msg)
-        elif source_group is None:
-            msg = "source_group is required for sources, destinations, pipelines, routes, breakers, lookups, and variables."
-            raise ValueError(msg)
+        validate_group_scope(resource_kind, source_group=source_group, target_group=target_group)
 
         sync_result = await impl(
             resource_kind,
