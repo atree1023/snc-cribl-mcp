@@ -2,6 +2,10 @@
 
 from typing import Any
 
+import pytest
+
+import snc_cribl_mcp.operations.semantic_diff as semantic_diff_module
+from snc_cribl_mcp.operations.config_objects import ConfigObjectKind
 from snc_cribl_mcp.operations.semantic_diff import compare_config_objects, semantic_validation_from_sync_result
 
 
@@ -272,3 +276,59 @@ def test_semantic_validation_from_sync_result_is_not_in_sync_when_omitted_items_
     assert result["warnings"] == [
         "Semantic validation was incomplete because 2 item result(s) were omitted from the sync response."
     ]
+
+
+def test_semantic_validation_skips_compare_config_objects_for_in_sync_items_with_payloads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """in_sync items should short-circuit without re-running compare_config_objects even when payloads are present."""
+    compared_ids: list[str] = []
+    original_compare = semantic_diff_module.compare_config_objects
+
+    def _tracking_compare(kind: ConfigObjectKind, source: dict[str, Any], target: dict[str, Any]) -> dict[str, Any]:
+        compared_ids.append(str(source.get("id", "")))
+        return original_compare(kind, source, target)
+
+    monkeypatch.setattr(semantic_diff_module, "compare_config_objects", _tracking_compare)
+
+    result = semantic_validation_from_sync_result(
+        "destinations",
+        {
+            "resource_kind": "destinations",
+            "in_sync": False,
+            "items": [
+                {
+                    "item_id": "same-dest",
+                    "status": "in_sync",
+                    "source": {"id": "same-dest", "type": "splunk_hec", "conf": {"maxBatchSize": 500}},
+                    "target": {"id": "same-dest", "type": "splunk_hec", "conf": {"maxBatchSize": 500}},
+                },
+                {
+                    "item_id": "diff-dest",
+                    "status": "different",
+                    "source": {"id": "diff-dest", "type": "splunk_hec", "host": "phx"},
+                    "target": {"id": "diff-dest", "type": "splunk_hec", "host": "aus"},
+                },
+                {
+                    "item_id": "only-on-source",
+                    "status": "missing_on_target",
+                },
+            ],
+        },
+    )
+
+    assert compared_ids == ["diff-dest"]
+    assert result["semantic_in_sync"] is False
+    assert result["semantic_counts"]["functionally_equivalent"] == 2
+    assert result["semantic_counts"]["missing_on_target"] == 1
+    assert result["items"][0] == {
+        "item_id": "same-dest",
+        "sync_status": "in_sync",
+        "semantic_status": "functionally_equivalent",
+        "functional_differences": [],
+        "identity_differences": [],
+        "volatile_differences": [],
+    }
+    assert result["items"][1]["semantic_status"] == "functionally_equivalent"
+    assert result["items"][1]["identity_differences"] == [{"path": "host", "reason": "environment hostname"}]
+    assert result["items"][2]["semantic_status"] == "missing_on_target"

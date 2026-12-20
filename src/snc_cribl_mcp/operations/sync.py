@@ -534,7 +534,7 @@ def _compare_items(
     source_item: dict[str, Any] | None,
     target_item: dict[str, Any] | None,
     *,
-    include_payloads: bool = False,
+    include_payloads: bool | Literal["different"] = False,
 ) -> dict[str, Any]:
     """Compare source and target items and return a JSON-friendly diff summary."""
     if source_item is None and target_item is None:
@@ -564,7 +564,7 @@ def _compare_items(
         "status": "in_sync" if not differing_paths else "different",
         "differing_paths": differing_paths,
     }
-    if include_payloads:
+    if include_payloads is True or (include_payloads == "different" and differing_paths):
         result["source"] = source_payload
         result["target"] = target_payload
     return result
@@ -969,7 +969,7 @@ async def validate_resource_sync(
     exclude_item_pattern: str | None = None,
     exclude_item_regex: str | None = None,
     case_sensitive: bool = False,
-    include_payloads: bool = False,
+    include_payloads: bool | Literal["different"] = False,
 ) -> dict[str, Any]:
     """Validate whether two leaders are in sync for a resource scope."""
     spec = get_resource_spec(kind)
