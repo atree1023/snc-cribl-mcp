@@ -1,7 +1,5 @@
 """Build a compact operational overview for a configured Cribl leader."""
 
-from __future__ import annotations
-
 import asyncio
 import json
 from asyncio import sleep

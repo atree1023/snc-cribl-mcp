@@ -1,7 +1,5 @@
 """Unit tests for the validate_resource_sync MCP tool wrapper."""
 
-from __future__ import annotations
-
 from collections.abc import Awaitable, Callable
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock

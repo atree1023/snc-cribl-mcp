@@ -1,7 +1,5 @@
 """MCP tools for Cribl configuration commits, deployments, and Git push."""
 
-from __future__ import annotations
-
 from collections.abc import Awaitable, Callable
 from typing import Any
 

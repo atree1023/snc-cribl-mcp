@@ -1,7 +1,5 @@
 """Bound public Git diffs independently of upstream line-limit behavior."""
 
-from __future__ import annotations
-
 import json
 from typing import Any
 

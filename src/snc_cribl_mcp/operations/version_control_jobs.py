@@ -1,7 +1,5 @@
 """Durable, non-blocking execution jobs for Cribl configuration mutations."""
 
-from __future__ import annotations
-
 import asyncio
 import json
 import sqlite3

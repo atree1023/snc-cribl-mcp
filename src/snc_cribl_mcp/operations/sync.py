@@ -1,7 +1,5 @@
 """Aggregate copy and sync-validation helpers for Cribl leaders."""
 
-from __future__ import annotations
-
 import asyncio
 import hashlib
 import json

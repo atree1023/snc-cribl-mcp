@@ -1,7 +1,5 @@
 """Unit tests for config.toml parsing and validation helpers."""
 
-from __future__ import annotations
-
 import textwrap
 from pathlib import Path
 from typing import Any, cast

@@ -1,7 +1,5 @@
 """MCP tool: copy_resource_config."""
 
-from __future__ import annotations
-
 from collections.abc import Awaitable, Callable
 from typing import Any
 

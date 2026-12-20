@@ -11,8 +11,6 @@ deploying it leaves ``configVersion`` permanently different from the group's
 deployed.
 """
 
-from __future__ import annotations
-
 from typing import Any, cast
 
 from ..client.cribl_client import ResolvedControlPlane

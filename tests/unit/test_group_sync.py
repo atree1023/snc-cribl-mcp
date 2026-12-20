@@ -1,7 +1,5 @@
 """Unit tests for whole group/fleet sync workflows."""
 
-from __future__ import annotations
-
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from types import SimpleNamespace

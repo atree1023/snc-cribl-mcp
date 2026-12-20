@@ -5,8 +5,6 @@ from ``config.toml``. Server sections (for example, ``[golden.oak]``) are merged
 with ``[defaults]`` and selected by name at runtime.
 """
 
-from __future__ import annotations
-
 import getpass
 import logging
 import os

@@ -1,7 +1,5 @@
 """Strict models and safe loading for multi-leader configuration manifests."""
 
-from __future__ import annotations
-
 import hashlib
 import json
 from collections.abc import Iterable

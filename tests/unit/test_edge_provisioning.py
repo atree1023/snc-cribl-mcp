@@ -1,7 +1,5 @@
 """Regression tests for reviewed fleet creation and mapping replication."""
 
-from __future__ import annotations
-
 import json
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager

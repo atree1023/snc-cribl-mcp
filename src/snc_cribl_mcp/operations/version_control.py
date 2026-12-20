@@ -6,8 +6,6 @@ the caller then supplies that plan hash to guard against configuration drift
 between review and execution.
 """
 
-from __future__ import annotations
-
 import asyncio
 import hashlib
 import json

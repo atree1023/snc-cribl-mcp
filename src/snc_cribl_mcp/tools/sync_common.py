@@ -1,7 +1,5 @@
 """Shared helpers for sync and validation MCP tools."""
 
-from __future__ import annotations
-
 from typing import Literal
 
 from cribl_control_plane.models.productscore import ProductsCore

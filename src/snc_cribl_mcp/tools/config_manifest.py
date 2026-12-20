@@ -1,7 +1,5 @@
 """MCP tools for parallel configuration-manifest workflows."""
 
-from __future__ import annotations
-
 from typing import Any, cast
 
 from fastmcp import Context, FastMCP
