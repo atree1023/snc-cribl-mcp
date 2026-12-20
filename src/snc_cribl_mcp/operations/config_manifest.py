@@ -276,7 +276,7 @@ async def _target_git_snapshot(
             )
             continue
         status = await _group_status(resolved, target)
-        pending = await _fetch_diff(resolved, target, diff_line_limit=0)
+        pending = await _fetch_diff(resolved, target)
         git[selector] = {
             "group_id": target.group_id,
             "clean": status["clean"],
