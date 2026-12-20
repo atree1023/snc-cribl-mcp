@@ -9,9 +9,12 @@ from unittest.mock import ANY, AsyncMock, MagicMock
 
 import pytest
 from cribl_control_plane.models.productscore import ProductsCore
-from fastmcp import Context
+from fastmcp import Client, Context
+from fastmcp.exceptions import ToolError
 
+from snc_cribl_mcp.operations import version_control as vc
 from snc_cribl_mcp.operations.version_control_jobs import VersionControlJobManager
+from snc_cribl_mcp.server import app as mcp_app
 from snc_cribl_mcp.tools.version_control import register
 
 
@@ -363,3 +366,86 @@ async def test_mutation_dry_run_returns_plan_inline_without_creating_job(mock_ct
         dry_run=True,
         expected_plan_sha256=None,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool_name", "arguments"),
+    [
+        (
+            "get_group_git_diff",
+            {"server": "mock", "product": "stream", "group": "default", "filename": "../../local/cribl/groups.yml"},
+        ),
+        (
+            "get_group_git_diff",
+            {"server": "mock", "product": "stream", "group": "default", "filename": "*"},
+        ),
+        (
+            "get_group_git_diff",
+            {"server": "mock", "product": "stream", "group": "default", "filename": "--stat"},
+        ),
+        (
+            "commit_group_config",
+            {
+                "server": "mock",
+                "product": "stream",
+                "group": "default",
+                "message": "inert-test-commit",
+                "files": ["../../local/cribl/groups.yml", "*", "--all"],
+                "dry_run": True,
+            },
+        ),
+        (
+            "commit_group_config",
+            {
+                "server": "mock",
+                "product": "stream",
+                "group": "default",
+                "message": "inert-test-commit",
+                "files": ["../../local/cribl/groups.yml", "*", "--all"],
+                "dry_run": False,
+                "expected_plan_sha256": "dummy",
+            },
+        ),
+        (
+            "commit_and_deploy_group",
+            {
+                "server": "mock",
+                "product": "stream",
+                "group": "default",
+                "message": "inert-test-commit-deploy",
+                "files": ["../../local/cribl/groups.yml", "*"],
+                "dry_run": True,
+            },
+        ),
+        (
+            "commit_and_deploy_group",
+            {
+                "server": "mock",
+                "product": "stream",
+                "group": "default",
+                "message": "inert-test-commit-deploy",
+                "files": ["../../local/cribl/groups.yml", "*", "--all"],
+                "dry_run": False,
+                "expected_plan_sha256": "dummy",
+            },
+        ),
+        (
+            "get_leader_git_diff",
+            {"server": "mock", "filename": "--stat"},
+        ),
+    ],
+)
+async def test_mcp_version_control_tools_reject_unsafe_git_paths(
+    monkeypatch: pytest.MonkeyPatch,
+    tool_name: str,
+    arguments: dict[str, Any],
+) -> None:
+    """FastMCP tool calls must reject traversal, globs, and Git flags before connecting to Cribl."""
+    connect_mock = MagicMock(side_effect=AssertionError("connect_to_server must not be called"))
+    monkeypatch.setattr(vc, "connect_to_server", connect_mock)
+
+    async with Client(mcp_app) as client:
+        with pytest.raises(ToolError):
+            await client.call_tool(tool_name, arguments)
+    connect_mock.assert_not_called()

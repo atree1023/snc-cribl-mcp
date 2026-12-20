@@ -7,6 +7,12 @@ from typing import Any
 
 from fastmcp import Context, FastMCP
 
+from ..operations.version_control import (
+    validate_group_commit_files,
+    validate_group_diff_filename,
+    validate_leader_commit_files,
+    validate_leader_diff_filename,
+)
 from ..operations.version_control_jobs import JobContext, VersionControlJobManager
 from ..operations.version_control_progress import FleetJobProgress
 from .params import (
@@ -148,13 +154,14 @@ def register(  # ruff: ignore[complex-structure]
         line_offset: DiffLineOffset = 0,
     ) -> dict[str, Any]:
         """Get one group/fleet diff with deployed and pending baselines."""
+        validated_filename = validate_group_diff_filename(filename)
         await ctx.info(f"Getting the Cribl {product} configuration diff for '{group}'.")
         return await diff_impl(
             server,
             product=parse_product(product),
             group=group,
             compare_to=compare_to,
-            filename=filename,
+            filename=validated_filename,
             diff_line_limit=diff_line_limit,
             line_offset=line_offset,
         )
@@ -182,8 +189,14 @@ def register(  # ruff: ignore[complex-structure]
         line_offset: DiffLineOffset = 0,
     ) -> dict[str, Any]:
         """Get a bounded diff of one explicitly selected Leader file."""
+        validated_filename = validate_leader_diff_filename(filename)
         await ctx.info("Getting the Cribl Leader deployment-metadata diff.")
-        return await leader_diff_impl(server, diff_line_limit=diff_line_limit, filename=filename, line_offset=line_offset)
+        return await leader_diff_impl(
+            server,
+            diff_line_limit=diff_line_limit,
+            filename=validated_filename,
+            line_offset=line_offset,
+        )
 
     @app.tool(
         name="get_config_deployment_job",
@@ -247,6 +260,7 @@ def register(  # ruff: ignore[complex-structure]
         expected_plan_sha256: ExpectedPlanSha256 = None,
     ) -> dict[str, Any]:
         """Plan or commit one group/fleet configuration."""
+        validated_files = validate_group_commit_files(files)
         await ctx.info(f"Planning or committing Cribl {product} configuration for '{group}'.")
         return await _plan_or_submit(
             operation="commit_group_config",
@@ -257,7 +271,7 @@ def register(  # ruff: ignore[complex-structure]
             product=parse_product(product),
             group=group,
             message=message,
-            files=files,
+            files=validated_files,
             effective=effective,
             push=push,
         )
@@ -289,6 +303,7 @@ def register(  # ruff: ignore[complex-structure]
         expected_plan_sha256: ExpectedPlanSha256 = None,
     ) -> dict[str, Any]:
         """Plan or commit selected Leader files with a full drift guard."""
+        validated_files = validate_leader_commit_files(files)
         await ctx.info("Planning or committing selected Cribl Leader configuration files.")
         return await _plan_or_submit(
             operation="commit_leader_config",
@@ -297,7 +312,7 @@ def register(  # ruff: ignore[complex-structure]
             expected_plan_sha256=expected_plan_sha256,
             impl=leader_commit_impl,
             message=message,
-            files=files,
+            files=validated_files,
             push=push,
         )
 
@@ -369,6 +384,7 @@ def register(  # ruff: ignore[complex-structure]
         expected_plan_sha256: ExpectedPlanSha256 = None,
     ) -> dict[str, Any]:
         """Plan or commit and deploy one group/fleet."""
+        validated_files = validate_group_commit_files(files)
         await ctx.info(f"Planning or committing and deploying Cribl {product} target '{group}'.")
         return await _plan_or_submit(
             operation="commit_and_deploy_group",
@@ -379,7 +395,7 @@ def register(  # ruff: ignore[complex-structure]
             product=parse_product(product),
             group=group,
             message=message,
-            files=files,
+            files=validated_files,
             effective=effective,
             push=push,
         )

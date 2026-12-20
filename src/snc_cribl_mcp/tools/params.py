@@ -7,14 +7,21 @@ code does with the value; update it in the same change that alters the behavior.
 
 from typing import Annotated, Any
 
-from pydantic import Field
+from pydantic import AfterValidator, Field
 
 from ..models.config_manifest import DriftPolicy
 from ..operations.config_manifest import ValidationDetailScope
 from ..operations.config_objects import ConfigObjectDetail, ConfigObjectKind
 from ..operations.packs import PackObjectDetail, PackObjectKind
 from ..operations.resource_actions import ResourceKind
-from ..operations.version_control import CompareTo, ProductScope
+from ..operations.version_control import (
+    CompareTo,
+    ProductScope,
+    validate_group_commit_files,
+    validate_group_diff_filename,
+    validate_leader_commit_files,
+    validate_leader_diff_filename,
+)
 from .sync_common import ProductName
 
 # Leaders
@@ -550,7 +557,13 @@ type CompareToParam = Annotated[
 ]
 type DiffFilename = Annotated[
     str | None,
-    Field(description="Return only this file's diff, using a path from the diff summary."),
+    Field(
+        description=(
+            "Return only this file's diff, using a literal relative path from the diff summary (for example "
+            "'local/cribl/inputs.yml'). Traversal segments, '.git', leading dashes, and Git pathspecs are rejected."
+        ),
+    ),
+    AfterValidator(validate_group_diff_filename),
 ]
 type DiffLineLimit = Annotated[
     int,
@@ -562,7 +575,13 @@ type DiffLineOffset = Annotated[
 ]
 type LeaderDiffFilename = Annotated[
     str,
-    Field(description="Leader file to diff; the default, local/cribl/groups.yml, records deployments."),
+    Field(
+        description=(
+            "Literal relative Leader file path to diff; the default, local/cribl/groups.yml, records deployments. "
+            "Group paths, traversal segments, '.git', leading dashes, and Git pathspecs are rejected."
+        ),
+    ),
+    AfterValidator(validate_leader_diff_filename),
 ]
 type JobId = Annotated[
     str | None,
@@ -594,19 +613,22 @@ type CommitFiles = Annotated[
     list[str] | None,
     Field(
         description=(
-            "Only commit these files, as paths shown in get_group_git_diff (for example 'local/cribl/inputs.yml'). "
+            "Only commit 1-100 explicit pending relative file paths as shown in get_group_git_diff (for example "
+            "'local/cribl/inputs.yml'). Traversal segments, '.git', leading dashes, and Git pathspecs are rejected. "
             "Omit to commit all pending changes."
         ),
     ),
+    AfterValidator(validate_group_commit_files),
 ]
 type LeaderFiles = Annotated[
     list[str],
     Field(
         description=(
             "1-100 individual Leader file paths such as 'local/cribl/groups.yml'. Directories, wildcards, '..', "
-            "'.git', and group paths are rejected."
+            "'.git', leading dashes, and group paths are rejected."
         ),
     ),
+    AfterValidator(validate_leader_commit_files),
 ]
 type CommitEffective = Annotated[
     bool,
