@@ -4,6 +4,8 @@ from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from typing import Any, Literal, cast
 
+from .common import coerce_cursor, coerce_limit, enabled_state, optional_str
+
 type ConfigObjectKind = Literal[
     "breakers",
     "destinations",
@@ -15,9 +17,6 @@ type ConfigObjectKind = Literal[
     "variables",
 ]
 type ConfigObjectDetail = Literal["summary", "refs", "full"]
-
-_DEFAULT_LIMIT = 50
-_MAX_LIMIT = 250
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,44 +70,9 @@ class _ConfigObjectRecord:
     item: dict[str, Any]
 
 
-def _coerce_limit(limit: int | None) -> int:
-    if limit is None:
-        return _DEFAULT_LIMIT
-    if limit < 1:
-        return _DEFAULT_LIMIT
-    return min(limit, _MAX_LIMIT)
-
-
-def _coerce_cursor(cursor: str | None) -> int:
-    if cursor is None:
-        return 0
-    try:
-        parsed = int(cursor)
-    except ValueError:
-        return 0
-    return max(parsed, 0)
-
-
 def _item_id(item: dict[str, Any]) -> str | None:
     value = item.get("id") or item.get("groupId")
     return str(value) if value is not None else None
-
-
-def _optional_str(value: object) -> str | None:
-    if value is None:
-        return None
-    text = str(value)
-    return text or None
-
-
-def _enabled_state(item: dict[str, Any]) -> bool | None:
-    enabled = item.get("enabled")
-    if isinstance(enabled, bool):
-        return enabled
-    disabled = item.get("disabled")
-    if isinstance(disabled, bool):
-        return not disabled
-    return None
 
 
 def _selector_matches(item: dict[str, Any], selector: str | None) -> bool:
@@ -117,11 +81,11 @@ def _selector_matches(item: dict[str, Any], selector: str | None) -> bool:
     needle = selector.casefold()
     wildcard = any(character in selector for character in "*?[")
     haystack = [
-        _optional_str(item.get("id")),
-        _optional_str(item.get("groupId")),
-        _optional_str(item.get("name")),
-        _optional_str(item.get("type")),
-        _optional_str(item.get("description")),
+        optional_str(item.get("id")),
+        optional_str(item.get("groupId")),
+        optional_str(item.get("name")),
+        optional_str(item.get("type")),
+        optional_str(item.get("description")),
     ]
     if wildcard:
         return any(fnmatchcase(value.casefold(), needle) for value in haystack if value)
@@ -211,10 +175,10 @@ def _summarize_record(
         "product": record.product,
         "group_id": record.group_id,
         "id": _item_id(item),
-        "name": _optional_str(item.get("name")),
-        "type": _optional_str(item.get("type")),
-        "enabled": _enabled_state(item),
-        "description": _optional_str(item.get("description")),
+        "name": optional_str(item.get("name")),
+        "type": optional_str(item.get("type")),
+        "enabled": enabled_state(item),
+        "description": optional_str(item.get("description")),
         "refs": extract_config_object_refs(kind, item) if include_dependencies or detail == "refs" else {},
     }
     if detail == "full":
@@ -237,7 +201,7 @@ def _iter_product_records(
             group = _as_dict(group_value)
             if group is None:
                 continue
-            group_id = _optional_str(group.get("group_id"))
+            group_id = optional_str(group.get("group_id"))
             items_value = group.get("items", [])
             if not isinstance(items_value, list):
                 continue
@@ -300,8 +264,8 @@ def shape_config_object_response(
         msg = f"Unsupported config object kind '{kind}'. Supported kinds: {supported}."
         raise ValueError(msg)
 
-    offset = _coerce_cursor(cursor)
-    page_size = _coerce_limit(limit)
+    offset = coerce_cursor(cursor)
+    page_size = coerce_limit(limit)
     product_filter = product.casefold() if product else None
     group_filter = group_id.casefold() if group_id else None
 

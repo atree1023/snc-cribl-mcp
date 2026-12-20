@@ -7,7 +7,9 @@ client instance with shared HTTP settings.
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from typing import cast
 
+import httpx
 from cribl_control_plane import CriblControlPlane
 from cribl_control_plane.models.security import Security
 from cribl_control_plane.utils import BackoffStrategy, RetryConfig
@@ -34,6 +36,32 @@ class ResolvedControlPlane:
         if self.security_provider is None:
             return self.security
         return await self.security_provider()
+
+
+def sdk_http_client(client: CriblControlPlane) -> httpx.AsyncClient:
+    """Return the SDK's underlying httpx client for direct HTTP requests."""
+    http_client = client.sdk_configuration.async_client
+    if not isinstance(http_client, httpx.AsyncClient):
+        msg = "Cribl SDK client does not expose an httpx.AsyncClient."
+        raise TypeError(msg)
+    return http_client
+
+
+async def resolve_security(resolved: ResolvedControlPlane) -> Security:
+    """Return fresh bearer security for direct API calls when available."""
+    get_security = cast("SecurityProvider | None", getattr(resolved, "get_security", None))
+    if get_security is not None:
+        return await get_security()
+    return resolved.security
+
+
+async def resolve_optional_security(resolved: ResolvedControlPlane) -> Security | None:
+    """Return fresh bearer security when the resolved client provides one."""
+    get_security = cast("SecurityProvider | None", getattr(resolved, "get_security", None))
+    if get_security is not None:
+        return await get_security()
+    security = getattr(resolved, "security", None)
+    return security if isinstance(security, Security) else None
 
 
 @asynccontextmanager
@@ -101,4 +129,7 @@ __all__ = [
     "connect_server_pair",
     "connect_to_server",
     "create_control_plane",
+    "resolve_optional_security",
+    "resolve_security",
+    "sdk_http_client",
 ]

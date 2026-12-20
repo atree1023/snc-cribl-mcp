@@ -13,6 +13,7 @@ from cribl_control_plane.models.productscore import ProductsCore
 from cribl_control_plane.models.security import Security
 
 from snc_cribl_mcp.operations import packs
+from snc_cribl_mcp.operations.common import coerce_cursor, coerce_limit, enabled_state, optional_str
 
 
 def _counted_response(*items: dict[str, Any], count: int | None = None) -> MagicMock:
@@ -90,10 +91,15 @@ def test_pack_serializers_and_summary_helpers_cover_edge_shapes() -> None:
         "error_type": "str",
     }
     assert packs._pack_scope_label(None) == "top-level"
-    assert packs._coerce_cursor("not-an-int") == 0
+    assert coerce_cursor("not-an-int") == 0
+    assert coerce_limit(None) == 50
+    assert coerce_limit(0) == 50
+    assert coerce_limit(500) == 250
+    assert optional_str("") is None
+    assert optional_str("value") == "value"
     assert packs._pack_item_id({"display": "none"}) is None
-    assert packs._enabled_state({"enabled": True}) is True
-    assert packs._enabled_state({"disabled": True}) is False
+    assert enabled_state({"enabled": True}) is True
+    assert enabled_state({"disabled": True}) is False
 
     summary = packs._summarize_pack_item("pipelines", {"id": "pipe", "conf": {"functions": "bad"}}, detail="summary")
     assert summary == {"id": "pipe", "refs": {}}

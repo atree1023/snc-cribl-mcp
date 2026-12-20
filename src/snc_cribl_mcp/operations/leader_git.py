@@ -14,6 +14,7 @@ deployed.
 from typing import Any, cast
 
 from ..client.cribl_client import ResolvedControlPlane
+from ..models.json_types import canonical_json_digest
 from . import version_control as vc
 
 _GROUP_PATH_PREFIX = "groups/"
@@ -56,7 +57,7 @@ async def pending_leader_files(
     return {
         "paths": paths,
         "metadata_pending": vc._LEADER_METADATA_PATH in pending,
-        "digests": {path: vc._canonical_digest(entries[path]) if entries[path] else None for path in paths},
+        "digests": {path: canonical_json_digest(entries[path]) if entries[path] else None for path in paths},
         "added_lines": sum(vc._optional_int(file.get("addedLines") or file.get("added_lines")) or 0 for file in files),
         "deleted_lines": sum(vc._optional_int(file.get("deletedLines") or file.get("deleted_lines")) or 0 for file in files),
         "incomplete": sorted(
@@ -105,7 +106,7 @@ async def plan_leader_commit(
         "action": "commit" if paths or metadata_pending or deploy_planned else "noop",
         **_preview(paths),
         # Complete content guard: a change to any reviewed Leader file invalidates the plan.
-        "files_sha256": vc._canonical_digest(sorted(digests.items())),
+        "files_sha256": canonical_json_digest(sorted(digests.items())),
         "added_lines": pending["added_lines"],
         "deleted_lines": pending["deleted_lines"],
         # Always committed with the reviewed files, and deliberately outside the digest.

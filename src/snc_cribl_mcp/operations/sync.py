@@ -1,7 +1,6 @@
 """Aggregate copy and sync-validation helpers for Cribl leaders."""
 
 import asyncio
-import hashlib
 import json
 import re
 from collections.abc import Awaitable, Callable, Iterable
@@ -12,9 +11,9 @@ from typing import Any, Literal, cast
 import httpx
 from cribl_control_plane.errors import CriblControlPlaneError
 from cribl_control_plane.models.productscore import ProductsCore
-from cribl_control_plane.models.security import Security
 
-from ..client.cribl_client import ResolvedControlPlane, connect_server_pair
+from ..client.cribl_client import ResolvedControlPlane, connect_server_pair, resolve_optional_security
+from ..models.json_types import JsonValue, canonical_json_digest
 from .common import HTTP_NOT_FOUND, exception_detail
 from .resource_actions import (
     ResourceKind,
@@ -33,7 +32,6 @@ _MAX_VALIDATE_RESPONSE_BYTES = 900_000
 _DEFAULT_COPY_CONCURRENCY = 5
 _SELECTOR_TOKEN_RE = re.compile(r"\(|\)|\bAND\b|\bOR\b|\bNOT\b|[^\s()]+", re.IGNORECASE)
 type GroupMatchField = Literal["description", "id", "name", "passthrough"]
-type JsonValue = dict[str, JsonValue] | list[JsonValue] | str | int | float | bool | None
 type CompareKind = ResourceKind | Literal["raw"]
 type ItemPredicate = Callable[[str], bool]
 type CopyInspection = tuple[str, dict[str, Any], dict[str, Any] | None, dict[str, Any]]
@@ -508,15 +506,6 @@ async def _resolve_group_selector(
     )
 
 
-async def _resolved_security(resolved: ResolvedControlPlane) -> Security | None:
-    """Return fresh security for direct HTTP calls when the resolved client supports it."""
-    get_security = cast("Callable[[], Awaitable[Security]] | None", getattr(resolved, "get_security", None))
-    if get_security is not None:
-        return await get_security()
-    security = getattr(resolved, "security", None)
-    return security if isinstance(security, Security) else None
-
-
 def _canonical_compare_payload(kind: CompareKind, item: dict[str, Any]) -> dict[str, Any]:
     """Return the payload shape used for sync comparisons."""
     if kind == "raw":
@@ -707,7 +696,7 @@ async def _maybe_get_item(
             timeout_ms=resolved.config.timeout_ms,
             product=product,
             group_id=group_id,
-            security=await _resolved_security(resolved),
+            security=await resolve_optional_security(resolved),
             hydrate_lookup_content=hydrate_lookup_content,
         )
     except CriblControlPlaneError as exc:
@@ -728,12 +717,6 @@ def _index_items(items: Iterable[dict[str, Any]]) -> dict[str, dict[str, Any]]:
         if item_id:
             indexed[item_id] = item
     return indexed
-
-
-def _copy_plan_digest(payload: object) -> str:
-    """Return a deterministic digest for a copy plan or config snapshot."""
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
-    return hashlib.sha256(encoded).hexdigest()
 
 
 def _copy_plan_snapshot(kind: ResourceKind, item: dict[str, Any]) -> dict[str, Any]:
@@ -778,7 +761,7 @@ async def _list_scope_items(
         timeout_ms=resolved.config.timeout_ms,
         product=product,
         group_id=group_id,
-        security=await _resolved_security(resolved),
+        security=await resolve_optional_security(resolved),
         hydrate_lookup_content=hydrate_lookup_content,
     )
 
@@ -800,7 +783,7 @@ async def _get_scope_item(
         timeout_ms=resolved.config.timeout_ms,
         product=product,
         group_id=group_id,
-        security=await _resolved_security(resolved),
+        security=await resolve_optional_security(resolved),
         hydrate_lookup_content=hydrate_lookup_content,
     )
 
@@ -917,7 +900,7 @@ async def _execute_copy_inspection(
                 timeout_ms=target.config.timeout_ms,
                 product=product,
                 group_id=resolved_target_group_id,
-                security=await _resolved_security(target),
+                security=await resolve_optional_security(target),
             )
             action = "created"
         elif planned_action == "would_append":
@@ -928,7 +911,7 @@ async def _execute_copy_inspection(
                 item=source_item,
                 timeout_ms=target.config.timeout_ms,
                 group_id=_require_resolved_target_group_id(resolved_target_group_id),
-                security=await _resolved_security(target),
+                security=await resolve_optional_security(target),
             )
             action = "appended"
         else:
@@ -940,7 +923,7 @@ async def _execute_copy_inspection(
                 timeout_ms=target.config.timeout_ms,
                 product=product,
                 group_id=resolved_target_group_id,
-                security=await _resolved_security(target),
+                security=await resolve_optional_security(target),
             )
             action = "updated"
     except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - accumulate per-item failures in batch copy results
@@ -1227,9 +1210,9 @@ async def copy_resource_config(  # ruff: ignore[complex-structure, too-many-bran
             plan_items.append(
                 {
                     **plan_result,
-                    "source_sha256": _copy_plan_digest(_copy_plan_snapshot(kind, source_item)),
+                    "source_sha256": canonical_json_digest(_copy_plan_snapshot(kind, source_item)),
                     "target_sha256": (
-                        _copy_plan_digest(_copy_plan_snapshot(kind, target_item)) if target_item is not None else None
+                        canonical_json_digest(_copy_plan_snapshot(kind, target_item)) if target_item is not None else None
                     ),
                 }
             )
@@ -1253,7 +1236,7 @@ async def copy_resource_config(  # ruff: ignore[complex-structure, too-many-bran
             "append_routes": append_routes,
         }
         stable_plan_items = sorted(plan_items, key=lambda result: str(result["item_id"]))
-        plan_sha256 = _copy_plan_digest({**response_base, "items": stable_plan_items})
+        plan_sha256 = canonical_json_digest({**response_base, "items": stable_plan_items})
 
         if dry_run:
             response: dict[str, Any] = {
@@ -1324,7 +1307,7 @@ async def copy_resource_config(  # ruff: ignore[complex-structure, too-many-bran
                             timeout_ms=target.config.timeout_ms,
                             product=product,
                             group_id=resolved_target_group_id,
-                            security=await _resolved_security(target),
+                            security=await resolve_optional_security(target),
                             hydrate_lookup_content=kind == "lookups",
                         )
                     )

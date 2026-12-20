@@ -34,6 +34,9 @@ from .validation_errors import SDKValidationError, report_response_validation_er
 logger = logging.getLogger("snc_cribl_mcp.operations.common")
 
 HTTP_NOT_FOUND = 404
+MAX_ERROR_MESSAGE_CHARS = 2000
+_DEFAULT_PAGE_LIMIT = 50
+_MAX_PAGE_LIMIT = 250
 _MISSING = object()
 _FORBIDDEN_PATH_SEGMENT_CHARS = frozenset("/\\?#")
 
@@ -93,6 +96,58 @@ def exception_detail(exc: BaseException) -> str:
     """
     message = str(exc).strip()
     return message or type(exc).__name__
+
+
+def build_bounded_error_payload(exc: Exception) -> dict[str, Any]:
+    """Return a bounded structured error payload with optional status code."""
+    message = str(exc)
+    payload: dict[str, Any] = {
+        "type": type(exc).__name__,
+        "message": message[:MAX_ERROR_MESSAGE_CHARS],
+    }
+    if len(message) > MAX_ERROR_MESSAGE_CHARS:
+        payload["message_truncated"] = True
+    status_code = getattr(exc, "status_code", None)
+    if isinstance(status_code, int):
+        payload["status_code"] = status_code
+    return payload
+
+
+def coerce_limit(limit: int | None) -> int:
+    """Return a bounded page limit (default 50, max 250)."""
+    if limit is None or limit < 1:
+        return _DEFAULT_PAGE_LIMIT
+    return min(limit, _MAX_PAGE_LIMIT)
+
+
+def coerce_cursor(cursor: str | None) -> int:
+    """Return a non-negative integer cursor offset."""
+    if cursor is None:
+        return 0
+    try:
+        parsed = int(cursor)
+    except ValueError:
+        return 0
+    return max(parsed, 0)
+
+
+def optional_str(value: object) -> str | None:
+    """Return a non-empty string representation when available."""
+    if value is None:
+        return None
+    text = str(value)
+    return text or None
+
+
+def enabled_state(item: dict[str, Any]) -> bool | None:
+    """Return enabled/disabled state when the item exposes a boolean flag."""
+    enabled = item.get("enabled")
+    if isinstance(enabled, bool):
+        return enabled
+    disabled = item.get("disabled")
+    if isinstance(disabled, bool):
+        return not disabled
+    return None
 
 
 def _has_explicit_attribute(value: object, name: str) -> bool:
@@ -779,21 +834,26 @@ async def _collect_group_items_http(
 
 __all__ = [
     "HTTP_NOT_FOUND",
+    "MAX_ERROR_MESSAGE_CHARS",
     "CollectionContext",
     "CollectorFunc",
     "GroupDiscoveryResult",
     "GroupEntry",
     "HttpCollectionContext",
     "ProductResult",
+    "build_bounded_error_payload",
     "build_group_entry",
     "build_success_result",
     "build_unavailable_result",
+    "coerce_cursor",
+    "coerce_limit",
     "collect_items_via_http",
     "collect_items_via_sdk",
     "collect_paginated_sdk_response_items",
     "counted_sdk_response_count",
     "counted_sdk_response_items",
     "discover_product_group_ids",
+    "enabled_state",
     "encode_path_segment",
     "exception_detail",
     "extract_group_id",
@@ -802,6 +862,7 @@ __all__ = [
     "handle_product_unavailable",
     "is_counted_sdk_response",
     "list_groups_minimal",
+    "optional_str",
     "select_group_ids",
     "serialize_model",
     "unwrap_sdk_response",

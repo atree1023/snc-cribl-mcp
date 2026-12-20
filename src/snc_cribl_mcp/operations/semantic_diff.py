@@ -6,9 +6,8 @@ that identify a specific leader, datacenter, or runtime revision.
 
 from typing import Any, cast
 
+from ..models.json_types import JsonValue
 from .config_objects import ConfigObjectKind
-
-type JsonValue = dict[str, JsonValue] | list[JsonValue] | str | int | float | bool | None
 
 _MAX_DIFFERENCES = 100
 _IDENTITY_LEAVES = {

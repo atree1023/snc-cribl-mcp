@@ -16,6 +16,7 @@ from cribl_control_plane.models.security import Security
 
 import snc_cribl_mcp.operations.resource_actions as resource_actions_module
 import snc_cribl_mcp.operations.sync as sync_module
+from snc_cribl_mcp.client.cribl_client import ResolvedControlPlane, resolve_optional_security
 
 
 def _resolved(name: str) -> SimpleNamespace:
@@ -404,8 +405,9 @@ async def test_resolved_security_uses_fresh_provider_when_available() -> None:
     fresh_security = Security(bearer_auth="fresh-token")
     resolved = SimpleNamespace(get_security=AsyncMock(return_value=fresh_security), security=Security(bearer_auth="old"))
 
-    assert await sync_module._resolved_security(cast("sync_module.ResolvedControlPlane", resolved)) is fresh_security
+    assert await resolve_optional_security(cast("ResolvedControlPlane", resolved)) is fresh_security
     resolved.get_security.assert_awaited_once()
+    assert await resolve_optional_security(cast("ResolvedControlPlane", SimpleNamespace(security=None))) is None
 
 
 @pytest.mark.asyncio

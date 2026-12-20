@@ -8,9 +8,11 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
+from cribl_control_plane import CriblControlPlane
 from cribl_control_plane.models.security import Security
 
 import snc_cribl_mcp.operations.system_settings as system_settings_module
+from snc_cribl_mcp.client.cribl_client import ResolvedControlPlane, resolve_security, sdk_http_client
 
 
 def _settings(worker_count: int) -> dict[str, object]:
@@ -48,10 +50,10 @@ def _direct_resolved(name: str, base_url: str, http_client: httpx.AsyncClient) -
 
 def test_system_settings_http_client_requires_httpx_client() -> None:
     """Direct settings calls should reject non-httpx SDK clients."""
-    resolved = SimpleNamespace(client=SimpleNamespace(sdk_configuration=SimpleNamespace(async_client=object())))
+    client = SimpleNamespace(sdk_configuration=SimpleNamespace(async_client=object()))
 
     with pytest.raises(TypeError, match=r"does not expose an httpx\.AsyncClient"):
-        system_settings_module._http_client(cast("system_settings_module.ResolvedControlPlane", resolved))
+        sdk_http_client(cast("CriblControlPlane", client))
 
 
 @pytest.mark.asyncio
@@ -60,10 +62,7 @@ async def test_system_settings_resolved_security_prefers_provider() -> None:
     fresh_security = Security(bearer_auth="fresh-token")
     resolved = SimpleNamespace(get_security=AsyncMock(return_value=fresh_security), security=Security(bearer_auth="old"))
 
-    assert (
-        await system_settings_module._resolved_security(cast("system_settings_module.ResolvedControlPlane", resolved))
-        is fresh_security
-    )
+    assert await resolve_security(cast("ResolvedControlPlane", resolved)) is fresh_security
     resolved.get_security.assert_awaited_once()
 
 

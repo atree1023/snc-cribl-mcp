@@ -19,15 +19,19 @@ from cribl_control_plane.models.security import Security
 from .common import (
     HTTP_NOT_FOUND,
     build_unavailable_result,
+    coerce_cursor,
+    coerce_limit,
     collect_paginated_sdk_response_items,
     counted_sdk_response_count,
     counted_sdk_response_items,
+    enabled_state,
     encode_path_segment,
     extract_group_id,
     get_auth_headers,
     get_group_url,
     is_counted_sdk_response,
     list_groups_minimal,
+    optional_str,
     serialize_model,
     unwrap_sdk_response,
     validate_path_segment,
@@ -66,8 +70,6 @@ type PackObjectKind = Literal[
 type PackApiCall = Callable[[], Awaitable[object]]
 type PackSerializer = Callable[[object], dict[str, Any] | Awaitable[dict[str, Any]]]
 
-_DEFAULT_OBJECT_LIMIT = 50
-_MAX_OBJECT_LIMIT = 250
 _DEFAULT_HTTPS_PORT = 443
 _ASCII_CONTROL_LIMIT = 32
 _ALLOWED_PACK_SOURCE_SCHEMES = frozenset({"https", "git+https"})
@@ -289,50 +291,12 @@ def _pack_scope_label(server_url: str | None) -> str:
     return "group-scoped" if server_url is not None else "top-level"
 
 
-def _coerce_limit(limit: int | None) -> int:
-    """Return a bounded Pack object limit."""
-    if limit is None or limit < 1:
-        return _DEFAULT_OBJECT_LIMIT
-    return min(limit, _MAX_OBJECT_LIMIT)
-
-
-def _coerce_cursor(cursor: str | None) -> int:
-    """Return a non-negative integer cursor offset."""
-    if cursor is None:
-        return 0
-    try:
-        parsed = int(cursor)
-    except ValueError:
-        # MCP callers may retry stale or typoed cursors; fall back to the first page instead of failing the read.
-        return 0
-    return max(parsed, 0)
-
-
-def _optional_str(value: object) -> str | None:
-    """Return a non-empty string value when available."""
-    if value is None:
-        return None
-    text = str(value)
-    return text or None
-
-
 def _pack_item_id(item: dict[str, Any]) -> str | None:
     """Return the most useful identifier for a Pack object."""
     for key in ("id", "name", "fileName", "filename", "path"):
         value = item.get(key)
         if value is not None:
             return str(value)
-    return None
-
-
-def _enabled_state(item: dict[str, Any]) -> bool | None:
-    """Return enabled/disabled state when the item has a familiar flag."""
-    enabled = item.get("enabled")
-    if isinstance(enabled, bool):
-        return enabled
-    disabled = item.get("disabled")
-    if isinstance(disabled, bool):
-        return not disabled
     return None
 
 
@@ -354,10 +318,10 @@ def _summarize_pack_item(
     """Return a compact Pack object summary, optionally including the full payload."""
     summary: dict[str, Any] = {
         "id": _pack_item_id(item),
-        "name": _optional_str(item.get("name")),
-        "type": _optional_str(item.get("type")),
-        "enabled": _enabled_state(item),
-        "description": _optional_str(item.get("description")),
+        "name": optional_str(item.get("name")),
+        "type": optional_str(item.get("type")),
+        "enabled": enabled_state(item),
+        "description": optional_str(item.get("description")),
     }
     if section_kind in _SDK_SECTION_TO_CONFIG_KIND:
         config_kind = _SDK_SECTION_TO_CONFIG_KIND[section_kind]
@@ -399,8 +363,8 @@ def _shape_pack_objects(
     items_value = raw_result.get("items", [])
     items = cast("list[object]", items_value) if isinstance(items_value, list) else []
     dict_items = [cast("dict[str, Any]", item) for item in items if isinstance(item, dict)]
-    start = _coerce_cursor(cursor)
-    bounded_limit = _coerce_limit(limit)
+    start = coerce_cursor(cursor)
+    bounded_limit = coerce_limit(limit)
     end = start + bounded_limit
     selected_items = dict_items[start:end]
     next_cursor = str(end) if end < len(dict_items) else None

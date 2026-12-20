@@ -1,12 +1,8 @@
 """Validate and replicate Cribl global system settings."""
 
-from collections.abc import Awaitable, Callable
 from typing import Any, cast
 
-import httpx
-from cribl_control_plane.models.security import Security
-
-from ..client.cribl_client import ResolvedControlPlane, connect_server_pair
+from ..client.cribl_client import ResolvedControlPlane, connect_server_pair, resolve_security, sdk_http_client
 from .common import get_auth_headers
 from .sync import _apply_validate_response_limit, _compare_items, _serialize_copy_error
 
@@ -16,23 +12,6 @@ def _settings_url(resolved: ResolvedControlPlane) -> str:
     return f"{resolved.config.base_url_str.rstrip('/')}/system/settings/conf"
 
 
-def _http_client(resolved: ResolvedControlPlane) -> httpx.AsyncClient:
-    """Return the SDK-owned HTTP client for direct system-settings calls."""
-    http_client = resolved.client.sdk_configuration.async_client
-    if not isinstance(http_client, httpx.AsyncClient):
-        msg = "Cribl SDK client does not expose an httpx.AsyncClient."
-        raise TypeError(msg)
-    return http_client
-
-
-async def _resolved_security(resolved: ResolvedControlPlane) -> Security:
-    """Return fresh security for direct system-settings API calls when available."""
-    get_security = cast("Callable[[], Awaitable[Security]] | None", getattr(resolved, "get_security", None))
-    if get_security is not None:
-        return await get_security()
-    return resolved.security
-
-
 async def _request_settings_json(
     resolved: ResolvedControlPlane,
     *,
@@ -40,8 +19,8 @@ async def _request_settings_json(
     body: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Call the direct system-settings endpoint and return JSON."""
-    security = await _resolved_security(resolved)
-    response = await _http_client(resolved).request(
+    security = await resolve_security(resolved)
+    response = await sdk_http_client(resolved.client).request(
         method,
         _settings_url(resolved),
         headers={**get_auth_headers(security), "Content-Type": "application/json"},

@@ -21,6 +21,7 @@ from snc_cribl_mcp.config import CriblConfig
 from snc_cribl_mcp.models import config_manifest as models
 from snc_cribl_mcp.models.config_manifest import ConfigManifest, LoadedConfigManifest, ManifestContent, ManifestSource
 from snc_cribl_mcp.models.edge_fleet import EdgeFleet, ordered_fleets
+from snc_cribl_mcp.models.json_types import canonical_json_digest
 from snc_cribl_mcp.operations import config_manifest as manifests
 from snc_cribl_mcp.operations import edge_provisioning as edge
 from snc_cribl_mcp.operations import version_control as vc
@@ -452,7 +453,7 @@ def _loaded(*, mappings_only: bool = False) -> LoadedConfigManifest:
         path=Path("/safe/edge.yaml"),
         relative_path="edge.yaml",
         file_sha256="file",
-        manifest_sha256=models._canonical_digest(manifest.canonical_payload()),
+        manifest_sha256=canonical_json_digest(manifest.canonical_payload()),
     )
 
 

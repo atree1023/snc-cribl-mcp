@@ -14,6 +14,7 @@ from typing import Any, Literal, cast
 from uuid import uuid4
 
 from ..config import MAX_JOB_POLL_INTERVAL_SECONDS
+from .common import build_bounded_error_payload
 
 type JobRunner = Callable[[], Awaitable[dict[str, Any]]]
 type ContextJobRunner = Callable[[JobContext], Awaitable[dict[str, Any]]]
@@ -22,27 +23,11 @@ type JobStatus = Literal["queued", "running", "completed", "failed", "interrupte
 _DEFAULT_JOB_LIMIT = 20
 _MAX_JOB_LIMIT = 100
 _MAX_RETAINED_JOBS = 100
-_MAX_ERROR_MESSAGE_CHARS = 2000
 
 
 def _now() -> str:
     """Return an ISO-8601 UTC timestamp."""
     return datetime.now(UTC).isoformat()
-
-
-def _job_error(exc: Exception) -> dict[str, Any]:
-    """Return a bounded structured job error."""
-    message = str(exc)
-    error: dict[str, Any] = {
-        "type": type(exc).__name__,
-        "message": message[:_MAX_ERROR_MESSAGE_CHARS],
-    }
-    if len(message) > _MAX_ERROR_MESSAGE_CHARS:
-        error["message_truncated"] = True
-    status_code = getattr(exc, "status_code", None)
-    if isinstance(status_code, int):
-        error["status_code"] = status_code
-    return error
 
 
 def _run_in_worker_loop(runner: JobRunner) -> dict[str, Any]:
@@ -503,7 +488,7 @@ class VersionControlJobManager:
             except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - jobs report bounded failures for polling
                 with self._state_lock:
                     record.status = "failed"
-                    record.error = _job_error(exc)
+                    record.error = build_bounded_error_payload(exc)
             else:
                 with self._state_lock:
                     record.result = result
