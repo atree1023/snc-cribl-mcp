@@ -124,10 +124,11 @@ async def test_request_token_missing_token_raises() -> None:
     """Missing token attribute should raise a RuntimeError."""
     manager = TokenManager(_config_with_credentials())
 
-    with patch("snc_cribl_mcp.client.token_manager.httpx.AsyncClient") as mock_client_class:
-        mock_client = AsyncMock()
-        mock_client_class.return_value.__aenter__.return_value = mock_client
-
+    with patch(
+        "snc_cribl_mcp.client.token_manager.get_http_client",
+        new_callable=AsyncMock,
+        return_value=AsyncMock(),
+    ):
         mock_control_plane = MagicMock()
         mock_control_plane.__aenter__ = AsyncMock(return_value=mock_control_plane)
         mock_control_plane.__aexit__ = AsyncMock(return_value=None)
@@ -146,10 +147,11 @@ async def test_request_token_nested_result_token() -> None:
     """Nested result.token should be accepted from SDK response wrappers."""
     manager = TokenManager(_config_with_credentials())
 
-    with patch("snc_cribl_mcp.client.token_manager.httpx.AsyncClient") as mock_client_class:
-        mock_client = AsyncMock()
-        mock_client_class.return_value.__aenter__.return_value = mock_client
-
+    with patch(
+        "snc_cribl_mcp.client.token_manager.get_http_client",
+        new_callable=AsyncMock,
+        return_value=AsyncMock(),
+    ):
         mock_control_plane = MagicMock()
         mock_control_plane.__aenter__ = AsyncMock(return_value=mock_control_plane)
         mock_control_plane.__aexit__ = AsyncMock(return_value=None)
@@ -235,11 +237,11 @@ async def test_request_oauth_token_parses_expires_in() -> None:
     mock_client = AsyncMock()
     mock_client.post = AsyncMock(return_value=mock_response)
 
-    mock_cm = AsyncMock()
-    mock_cm.__aenter__.return_value = mock_client
-    mock_cm.__aexit__.return_value = None
-
-    with patch("snc_cribl_mcp.client.token_manager.httpx.AsyncClient", return_value=mock_cm):
+    with patch(
+        "snc_cribl_mcp.client.token_manager.get_http_client",
+        new_callable=AsyncMock,
+        return_value=mock_client,
+    ):
         token, expires_in = await manager._request_oauth_token(client_id="id", client_secret="secret")
 
     assert token == "tok"
@@ -286,12 +288,12 @@ async def test_request_oauth_token_invalid_expires_in_logs() -> None:
     mock_client = AsyncMock()
     mock_client.post = AsyncMock(return_value=mock_response)
 
-    mock_cm = AsyncMock()
-    mock_cm.__aenter__.return_value = mock_client
-    mock_cm.__aexit__.return_value = None
-
     with (
-        patch("snc_cribl_mcp.client.token_manager.httpx.AsyncClient", return_value=mock_cm),
+        patch(
+            "snc_cribl_mcp.client.token_manager.get_http_client",
+            new_callable=AsyncMock,
+            return_value=mock_client,
+        ),
         patch("snc_cribl_mcp.client.token_manager.logger.warning") as mock_warning,
     ):
         token, expires_in = await manager._request_oauth_token(client_id="id", client_secret="secret")
@@ -313,11 +315,11 @@ async def test_request_oauth_token_without_expires_in() -> None:
     mock_client = AsyncMock()
     mock_client.post = AsyncMock(return_value=mock_response)
 
-    mock_cm = AsyncMock()
-    mock_cm.__aenter__.return_value = mock_client
-    mock_cm.__aexit__.return_value = None
-
-    with patch("snc_cribl_mcp.client.token_manager.httpx.AsyncClient", return_value=mock_cm):
+    with patch(
+        "snc_cribl_mcp.client.token_manager.get_http_client",
+        new_callable=AsyncMock,
+        return_value=mock_client,
+    ):
         token, expires_in = await manager._request_oauth_token(client_id="id", client_secret="secret")
 
     assert token == "tok"
