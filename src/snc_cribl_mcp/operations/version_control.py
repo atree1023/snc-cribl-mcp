@@ -829,9 +829,9 @@ def _commit_result_summary(
         "version": version,
         "branch": _optional_text(item.get("branch")),
         "line_changes": {
-            # SDK 0.11 can intermittently lose deletions from the create-commit
-            # response. The immediately preceding pending diff is the reviewed,
-            # drift-checked source for these audit counts.
+            # Create-commit responses can intermittently omit deletions, so
+            # audit counts read from the immediately preceding reviewed,
+            # drift-checked pending diff.
             "total": int(changes["added_lines"]) + int(changes["deleted_lines"]),
             "insertions": int(changes["added_lines"]),
             "deletions": int(changes["deleted_lines"]),

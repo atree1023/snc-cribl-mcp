@@ -1,4 +1,4 @@
-"""Helpers for managing top-level Cribl Packs."""
+"""Helpers for managing top-level and distributed worker-group or Edge-fleet Cribl Packs."""
 
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping

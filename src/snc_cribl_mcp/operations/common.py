@@ -1,14 +1,15 @@
 """Common utilities for Cribl operations modules.
 
-This module contains shared functions and constants used across all operations
-modules (groups, sources, destinations, pipelines, routes, breakers, lookups).
+This module contains shared collection, serialization, pagination, and error
+handling helpers used across the Cribl operations modules.
 
 Collection Strategies:
-    - SDK Collection (collect_items_via_sdk): Use for resources with SDK methods
-      like sources, collectors, destinations, pipelines, and routes. The SDK
-      handles request building, authentication, and response parsing.
-    - HTTP Collection (collect_items_via_http): Use for resources without SDK
-      methods like breakers and lookups. Requires direct HTTP calls with manual
+    - SDK Collection (collect_items_via_sdk): Use when the Cribl Control Plane
+      SDK exposes a list method that returns complete, lossless resource data.
+      The SDK handles request building, authentication, and response parsing.
+    - HTTP Collection (collect_items_via_http): Use when no SDK list method
+      exists for a resource endpoint or when generated SDK models/validation
+      omit or alter stored fields. Uses direct HTTP calls with explicit
       authentication header management.
 """
 
@@ -39,7 +40,7 @@ logger = logging.getLogger("snc_cribl_mcp.operations.common")
 HTTP_NOT_FOUND = 404
 _MISSING = object()
 
-# Type aliases using Python 3.12+ syntax
+# Shared type aliases
 type GroupEntry = dict[str, Any]
 type ProductResult = dict[str, Any]
 # CollectorFunc is used by tools/common.py for collector function signatures
@@ -132,10 +133,9 @@ def _has_explicit_attribute(value: object, name: str) -> bool:
 def unwrap_sdk_response(response: object) -> object:
     """Return the payload carried by a generated SDK response wrapper.
 
-    Cribl Control Plane SDK 0.11 wraps paginated collections under ``result``;
-    older releases returned counted collections directly. This helper accepts
-    both shapes while avoiding dynamic ``result`` attributes exposed by mocks or
-    proxy objects.
+    Generated SDK list responses may wrap counted payloads under ``result`` or
+    return counted collections directly. This helper accepts both shapes while
+    avoiding dynamic ``result`` attributes exposed by mocks or proxy objects.
     """
     result = getattr(response, "result", _MISSING)
     if result is _MISSING or result is None:
