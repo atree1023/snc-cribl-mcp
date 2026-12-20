@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
@@ -2406,3 +2407,264 @@ async def test_group_commit_deduplicates_files_and_blocks_unpending_or_directory
             expected_plan_sha256=blocked_plan["plan_sha256"],
         )
     harness.client.versions.commits.create_async.assert_not_awaited()
+
+
+async def test_refresh_target_falls_back_to_existing_target_when_empty(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_refresh_target queries groups.get_async directly without listing and falls back on empty response."""
+    state = _group_payload("default", product=ProductsCore.STREAM, committed="commit-1", deployed="commit-0")
+    harness = _Harness((ProductsCore.STREAM, state))
+    harness.client.groups.get_async = AsyncMock(return_value=_Counted())
+    resolved = ResolvedControlPlane(
+        server_name="test",
+        config=CriblConfig(base_url="https://cribl.example.test", username="admin", password="secret"),
+        client=harness.client,
+        security=Security(bearer_auth="test-token"),
+    )
+    existing = vc.GroupTarget.from_payload(ProductsCore.STREAM, state)
+
+    refreshed = await vc._refresh_target(resolved, existing)
+
+    assert refreshed == existing
+    harness.client.groups.list_async.assert_not_awaited()
+    harness.client.groups.get_async.assert_awaited_once_with(
+        product=ProductsCore.STREAM,
+        id="default",
+        fields=vc._GROUP_GIT_FIELDS,
+        timeout_ms=resolved.config.timeout_ms,
+    )
+
+
+async def test_commit_and_deploy_all_refreshes_targets_directly_without_relisting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """commit_and_deploy_all must only list targets during planning, never inside commit or deploy loops."""
+    harness = _Harness(
+        (ProductsCore.STREAM, _group_payload("stream-a", product=ProductsCore.STREAM)),
+        (ProductsCore.STREAM, _group_payload("stream-b", product=ProductsCore.STREAM)),
+        (ProductsCore.EDGE, _group_payload("fleet-parent", product=ProductsCore.EDGE)),
+        (ProductsCore.EDGE, _group_payload("fleet-child", product=ProductsCore.EDGE, inherits="fleet-parent")),
+    )
+    _install_harness(monkeypatch, harness)
+
+    planned = await vc.commit_and_deploy_all("test", message="Deploy all")
+    assert harness.client.groups.list_async.await_count == 2
+    assert harness.client.groups.get_async.await_count == 0
+
+    harness.client.groups.list_async.reset_mock()
+    harness.client.groups.get_async.reset_mock()
+
+    executed = await vc.commit_and_deploy_all(
+        "test",
+        message="Deploy all",
+        dry_run=False,
+        expected_plan_sha256=planned["plan"]["plan_sha256"],
+    )
+
+    assert executed["status"] == "completed"
+    # Only the single planning pass lists Stream + Edge; commit and post-deploy loops refresh by ID.
+    assert harness.client.groups.list_async.await_count == 2
+    assert harness.client.groups.get_async.await_count == 8
+    assert harness.commit_order == ["stream-a", "stream-b", "fleet-parent", "fleet-child"]
+    assert harness.deploy_order == ["stream-a", "stream-b", "fleet-parent", "fleet-child"]
+
+
+async def test_build_all_plan_fetches_global_leader_status_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Planning must fetch global Leader Git status once and reuse it for Leader commit planning."""
+    harness = _Harness(
+        (ProductsCore.STREAM, _group_payload("stream-a", product=ProductsCore.STREAM)),
+        (ProductsCore.EDGE, _group_payload("fleet-a", product=ProductsCore.EDGE)),
+    )
+    harness.global_extra_paths = ["local/cribl/auth/roles.yml"]
+    harness.global_path_lines = {"local/cribl/auth/roles.yml": 3}
+    _install_harness(monkeypatch, harness)
+
+    planned = await vc.commit_and_deploy_all("test", message="Plan leader reuse", push=True)
+
+    global_status_calls = [
+        call for call in harness.client.versions.statuses.get_async.await_args_list if call.kwargs.get("server_url") is None
+    ]
+    assert len(global_status_calls) == 1
+    assert planned["plan"]["leader_commit"]["action"] == "commit"
+    assert planned["plan"]["leader_commit"]["files"] == ["local/cribl/auth/roles.yml"]
+    assert planned["plan"]["leader_commit"]["added_lines"] == 3
+
+
+def _concurrency_harness() -> tuple[list[tuple[ProductsCore, dict[str, Any]]], _Harness]:
+    """Create a 12-target Stream+Edge harness for bounded concurrency tests."""
+    groups: list[tuple[ProductsCore, dict[str, Any]]] = [
+        (ProductsCore.STREAM, _group_payload(f"stream-{i:02d}", product=ProductsCore.STREAM)) for i in range(6)
+    ]
+    groups.append((ProductsCore.EDGE, _group_payload("edge-00", product=ProductsCore.EDGE)))
+    groups.extend(
+        (ProductsCore.EDGE, _group_payload(f"edge-{i:02d}", product=ProductsCore.EDGE, inherits="edge-00")) for i in range(1, 6)
+    )
+    return groups, _Harness(*groups)
+
+
+async def test_collect_group_git_status_concurrent_reads_preserve_order_and_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """collect_group_git_status uses bounded concurrency, preserves sort order, and isolates per-target errors."""
+    groups, harness = _concurrency_harness()
+    _install_harness(monkeypatch, harness)
+
+    active = 0
+    max_conc = 0
+    orig_status = harness._status
+
+    async def _tracked_status(*, server_url: str | None = None, **kwargs: object) -> _Counted:
+        nonlocal active, max_conc
+        group_id = harness._scope_group(server_url)
+        active += 1
+        max_conc = max(max_conc, active)
+        try:
+            delay = 0.005 if group_id is None else 0.001 * (15 - int(group_id.rsplit("-", maxsplit=1)[-1]))
+            await asyncio.sleep(delay)
+            if group_id == "stream-03":
+                msg = f"boom for {group_id}"
+                raise RuntimeError(msg)
+            return await orig_status(server_url=server_url, **kwargs)
+        finally:
+            active -= 1
+
+    harness.client.versions.statuses.get_async = AsyncMock(side_effect=_tracked_status)
+
+    status_result = await vc.collect_group_git_status("test")
+    assert 1 < max_conc <= vc._DEFAULT_READ_CONCURRENCY
+    expected_ids = sorted((product.value, str(payload["id"])) for product, payload in groups)
+    actual_ids = [(item["target"]["product"], item["target"]["id"]) for item in status_result["targets"]]
+    assert actual_ids == expected_ids
+    failed = [item for item in status_result["targets"] if item["status"] == "error"]
+    assert [item["target"]["id"] for item in failed] == ["stream-03"]
+    assert len([item for item in status_result["targets"] if item["status"] == "ok"]) == len(groups) - 1
+
+
+async def test_build_all_plan_concurrent_reads_preserve_plan_sha256(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_build_all_plan uses bounded concurrency and produces the exact same plan_sha256 as sequential reads."""
+    _, harness = _concurrency_harness()
+    _install_harness(monkeypatch, harness)
+
+    active = 0
+    max_conc = 0
+    orig_status = harness._status
+    orig_diff = harness._diff
+
+    async def _tracked_status(*, server_url: str | None = None, **kwargs: object) -> _Counted:
+        nonlocal active, max_conc
+        group_id = harness._scope_group(server_url)
+        active += 1
+        max_conc = max(max_conc, active)
+        try:
+            delay = 0.005 if group_id is None else 0.001 * (15 - int(group_id.rsplit("-", maxsplit=1)[-1]))
+            await asyncio.sleep(delay)
+            return await orig_status(server_url=server_url, **kwargs)
+        finally:
+            active -= 1
+
+    async def _tracked_diff(
+        *,
+        commit: str | None = None,
+        filename: str | None = None,
+        diff_line_limit: int | None = None,
+        server_url: str | None = None,
+        **_: object,
+    ) -> _Counted:
+        nonlocal active, max_conc
+        active += 1
+        max_conc = max(max_conc, active)
+        try:
+            await asyncio.sleep(0.003)
+            return await orig_diff(
+                commit=commit,
+                filename=filename,
+                diff_line_limit=diff_line_limit,
+                server_url=server_url,
+            )
+        finally:
+            active -= 1
+
+    harness.client.versions.statuses.get_async = AsyncMock(side_effect=_tracked_status)
+    harness.client.versions.commits.diff_async = AsyncMock(side_effect=_tracked_diff)
+
+    concurrent_plan = (await vc.commit_and_deploy_all("test", message="Plan concurrent", push=True))["plan"]
+    assert 1 < max_conc <= vc._DEFAULT_READ_CONCURRENCY
+
+    monkeypatch.setattr(vc, "_DEFAULT_READ_CONCURRENCY", 1)
+    active = 0
+    max_conc = 0
+    sequential_plan = (await vc.commit_and_deploy_all("test", message="Plan concurrent", push=True))["plan"]
+    assert max_conc == 1
+    assert concurrent_plan["plan_sha256"] == sequential_plan["plan_sha256"]
+    assert concurrent_plan["targets"] == sequential_plan["targets"]
+
+
+async def test_manifest_ancestor_preflight_reads_ancestors_concurrently_and_preserves_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """External Edge ancestor preflight fetches unique ancestors concurrently and keeps deterministic order."""
+    harness = _Harness(
+        (
+            ProductsCore.EDGE,
+            _group_payload("root-a", product=ProductsCore.EDGE, committed="c1", deployed="c1", local_changes=0),
+        ),
+        (
+            ProductsCore.EDGE,
+            _group_payload(
+                "mid-a", product=ProductsCore.EDGE, committed="c1", deployed="c1", local_changes=0, inherits="root-a"
+            ),
+        ),
+        (ProductsCore.EDGE, _group_payload("child-a", product=ProductsCore.EDGE, inherits="mid-a")),
+        (
+            ProductsCore.EDGE,
+            _group_payload("root-b", product=ProductsCore.EDGE, committed="c1", deployed="c1", local_changes=0),
+        ),
+        (
+            ProductsCore.EDGE,
+            _group_payload(
+                "mid-b", product=ProductsCore.EDGE, committed="c1", deployed="c1", local_changes=0, inherits="root-b"
+            ),
+        ),
+        (ProductsCore.EDGE, _group_payload("child-b", product=ProductsCore.EDGE, inherits="mid-b")),
+    )
+    _install_harness(monkeypatch, harness)
+
+    active = 0
+    max_conc = 0
+    orig_status = harness._status
+
+    async def _delayed_status(*, server_url: str | None = None, **kwargs: object) -> _Counted:
+        nonlocal active, max_conc
+        group_id = harness._scope_group(server_url)
+        if group_id in {"root-a", "mid-a", "root-b", "mid-b"}:
+            active += 1
+            max_conc = max(max_conc, active)
+            try:
+                await asyncio.sleep(0.01)
+                return await orig_status(server_url=server_url, **kwargs)
+            finally:
+                active -= 1
+        return await orig_status(server_url=server_url, **kwargs)
+
+    harness.client.versions.statuses.get_async = AsyncMock(side_effect=_delayed_status)
+
+    planned = await vc.commit_and_deploy_all(
+        "test",
+        product="edge",
+        groups=["child-a", "child-b"],
+        message="Plan subfleets",
+    )
+
+    assert max_conc > 1
+    assert planned["plan"]["blocked_reasons"] == []
+    assert [item["target"]["id"] for item in planned["plan"]["edge_ancestors"]] == [
+        "root-a",
+        "mid-a",
+        "root-b",
+        "mid-b",
+    ]

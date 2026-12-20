@@ -27,15 +27,22 @@ def is_leader_path(path: str) -> bool:
     return not path.startswith(_GROUP_PATH_PREFIX)
 
 
-async def pending_leader_files(resolved: ResolvedControlPlane) -> dict[str, Any]:
+async def pending_leader_files(
+    resolved: ResolvedControlPlane,
+    *,
+    raw_status: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Read pending Leader-level files with one complete diff digest per reviewable file.
 
     ``groups.yml`` is reported separately and never digested: deployments rewrite it, so
     its content cannot be pinned by a review. A digest of ``None`` marks a pending file
     whose content Cribl did not return in the diff, so it cannot be reviewed.
     """
-    response = await resolved.client.versions.statuses.get_async(timeout_ms=resolved.config.timeout_ms)
-    raw = vc._first_counted_item(response) or {}
+    if raw_status is None:
+        response = await resolved.client.versions.statuses.get_async(timeout_ms=resolved.config.timeout_ms)
+        raw = vc._first_counted_item(response) or {}
+    else:
+        raw = raw_status
     pending = [path for path in vc._status_changed_paths(raw) if is_leader_path(path)]
     paths = [path for path in pending if path != vc._LEADER_METADATA_PATH]
     entries: dict[str, list[dict[str, Any]]] = {path: [] for path in paths}
@@ -69,13 +76,18 @@ def _preview(paths: list[str]) -> dict[str, Any]:
     }
 
 
-async def plan_leader_commit(resolved: ResolvedControlPlane, *, deploy_planned: bool) -> tuple[dict[str, Any], dict[str, str]]:
+async def plan_leader_commit(
+    resolved: ResolvedControlPlane,
+    *,
+    deploy_planned: bool,
+    raw_status: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], dict[str, str]]:
     """Review every pending Leader-level file for the commit that follows deployment.
 
     Returns the public plan section and the private per-file digests that execution
     uses to commit only content that is unchanged since this review.
     """
-    pending = await pending_leader_files(resolved)
+    pending = await pending_leader_files(resolved, raw_status=raw_status)
     paths = cast("list[str]", pending["paths"])
     digests = cast("dict[str, str | None]", pending["digests"])
     reviewed = {path: digest for path, digest in digests.items() if digest is not None}

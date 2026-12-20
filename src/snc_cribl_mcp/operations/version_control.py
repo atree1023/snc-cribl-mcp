@@ -8,10 +8,11 @@ between review and execution.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import re
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol, cast
 from urllib.parse import urlsplit, urlunsplit
@@ -36,6 +37,7 @@ type ProductScope = Literal["all", "edge", "stream"]
 type FleetProgressCallback = Callable[[dict[str, Any]], Awaitable[None]]
 
 _PRODUCTS: tuple[ProductsCore, ...] = (ProductsCore.STREAM, ProductsCore.EDGE)
+_DEFAULT_READ_CONCURRENCY = 8
 _GROUP_GIT_FIELDS = "git.commit,git.localChanges"
 _MAX_SUMMARY_PATHS = 100
 _MAX_STATUS_PATHS = 25
@@ -244,36 +246,70 @@ def _group_server_url(base_url: str, group_id: str) -> str:
     return f"{base_url.rstrip('/')}/m/{encode_path_segment(group_id, field_name='group_id')}"
 
 
+async def _bounded_call[R](semaphore: asyncio.Semaphore, coro: Awaitable[R]) -> R:
+    """Await one read operation while holding a concurrency semaphore permit."""
+    async with semaphore:
+        return await coro
+
+
+async def _bounded_map[T, R](
+    items: Sequence[T],
+    operation: Callable[[T], Awaitable[R]],
+    *,
+    concurrency: int = _DEFAULT_READ_CONCURRENCY,
+) -> list[R]:
+    """Run an async read operation over items with bounded concurrency, preserving order."""
+    if not items:
+        return []
+    semaphore = asyncio.Semaphore(max(1, concurrency))
+
+    async def _one(item: T) -> R:
+        async with semaphore:
+            return await operation(item)
+
+    return list(await asyncio.gather(*(_one(item) for item in items)))
+
+
+async def _list_product_targets(
+    resolved: ResolvedControlPlane,
+    product: ProductsCore,
+) -> list[GroupTarget]:
+    """List groups/fleets for one product with Git and deployment metadata."""
+    try:
+        response = await resolved.client.groups.list_async(
+            product=product,
+            fields=_GROUP_GIT_FIELDS,
+            timeout_ms=resolved.config.timeout_ms,
+        )
+    except CriblControlPlaneError as exc:
+        if exc.status_code == HTTP_NOT_FOUND:
+            return []
+        raise
+    serialized = await _serialize_paginated_counted_response(response)
+    return [
+        GroupTarget.from_payload(product, payload)
+        for payload in cast("list[dict[str, Any]]", serialized["items"])
+        if not (
+            product == ProductsCore.STREAM
+            and (
+                payload.get("isSearch") is True
+                or _optional_text(payload.get("type")) in {"lake_access", "local_search", "search"}
+            )
+        )
+    ]
+
+
 async def _list_targets(
     resolved: ResolvedControlPlane,
     products: tuple[ProductsCore, ...],
 ) -> list[GroupTarget]:
     """List groups/fleets with Git and deployment metadata."""
-    targets: list[GroupTarget] = []
-    for product in products:
-        try:
-            response = await resolved.client.groups.list_async(
-                product=product,
-                fields=_GROUP_GIT_FIELDS,
-                timeout_ms=resolved.config.timeout_ms,
-            )
-        except CriblControlPlaneError as exc:
-            if exc.status_code == HTTP_NOT_FOUND:
-                continue
-            raise
-        serialized = await _serialize_paginated_counted_response(response)
-        targets.extend(
-            GroupTarget.from_payload(product, payload)
-            for payload in cast("list[dict[str, Any]]", serialized["items"])
-            if not (
-                product == ProductsCore.STREAM
-                and (
-                    payload.get("isSearch") is True
-                    or _optional_text(payload.get("type")) in {"lake_access", "local_search", "search"}
-                )
-            )
-        )
-    return targets
+    if not products:
+        return []
+    if len(products) == 1:
+        return await _list_product_targets(resolved, products[0])
+    batches = await asyncio.gather(*(_list_product_targets(resolved, product) for product in products))
+    return [target for batch in batches for target in batch]
 
 
 def _target_matches(target: GroupTarget, selector: str, *, case_sensitive: bool) -> bool:
@@ -309,6 +345,21 @@ def _resolve_target_from_list(targets: list[GroupTarget], selector: str) -> Grou
     raise ValueError(msg)
 
 
+async def _refresh_target(
+    resolved: ResolvedControlPlane,
+    target: GroupTarget,
+) -> GroupTarget:
+    """Refresh one already-resolved target's Git and deployment metadata directly."""
+    response = await resolved.client.groups.get_async(
+        product=target.product,
+        id=validate_path_segment(target.group_id, field_name="group_id"),
+        fields=_GROUP_GIT_FIELDS,
+        timeout_ms=resolved.config.timeout_ms,
+    )
+    payload = _first_counted_item(response)
+    return target if payload is None else GroupTarget.from_payload(target.product, payload)
+
+
 async def _get_target(
     resolved: ResolvedControlPlane,
     *,
@@ -318,14 +369,7 @@ async def _get_target(
     """Resolve and refresh one target's Git and deployment metadata."""
     targets = await _list_targets(resolved, (product,))
     selected = _resolve_target_from_list(targets, selector)
-    response = await resolved.client.groups.get_async(
-        product=product,
-        id=validate_path_segment(selected.group_id, field_name="group_id"),
-        fields=_GROUP_GIT_FIELDS,
-        timeout_ms=resolved.config.timeout_ms,
-    )
-    payload = _first_counted_item(response)
-    return selected if payload is None else GroupTarget.from_payload(product, payload)
+    return await _refresh_target(resolved, selected)
 
 
 def _status_changed_paths(status: dict[str, Any]) -> list[str]:  # ruff: ignore[complex-structure]
@@ -591,13 +635,22 @@ async def _fetch_diff(
     }
 
 
-async def _global_status(resolved: ResolvedControlPlane) -> dict[str, Any]:
-    """Return the Leader repository Git status summary."""
+async def _global_status_raw(resolved: ResolvedControlPlane) -> dict[str, Any]:
+    """Return the raw Leader repository Git status dictionary."""
     response = await resolved.client.versions.statuses.get_async(timeout_ms=resolved.config.timeout_ms)
-    raw_status = _first_counted_item(response) or {}
+    return _first_counted_item(response) or {}
+
+
+def _global_status_from_raw(raw_status: dict[str, Any]) -> dict[str, Any]:
+    """Summarize a raw Leader repository Git status dictionary."""
     summary = _status_summary(raw_status, ignore_groups_yml=True)
     summary["deployment_metadata_changed"] = _LEADER_METADATA_PATH in _status_changed_paths(raw_status)
     return summary
+
+
+async def _global_status(resolved: ResolvedControlPlane) -> dict[str, Any]:
+    """Return the Leader repository Git status summary."""
+    return _global_status_from_raw(await _global_status_raw(resolved))
 
 
 def _safe_remote(remote: str) -> str:
@@ -768,15 +821,42 @@ async def _edge_ancestor_preflight(
     return ancestors, blocked_reasons
 
 
-async def _manifest_ancestor_preflight(
+async def _manifest_ancestor_preflight(  # ruff: ignore[complex-structure, too-many-branches]
     resolved: ResolvedControlPlane,
     *,
     targets: list[GroupTarget],
     inventory: list[GroupTarget],
+    semaphore: asyncio.Semaphore | None = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Guard ancestors outside the selected subtrees without adding them to deployment scope."""
     edge_targets = {target.group_id: target for target in inventory if target.product == ProductsCore.EDGE}
     selected_ids = {target.group_id for target in targets if target.product == ProductsCore.EDGE}
+
+    unique_ancestors: dict[str, GroupTarget] = {}
+    for target in targets:
+        if target.product != ProductsCore.EDGE or target.inherits is None or target.inherits in selected_ids:
+            continue
+        seen = {target.group_id}
+        parent_id: str | None = target.inherits
+        while parent_id is not None and parent_id not in seen:
+            seen.add(parent_id)
+            parent = edge_targets.get(parent_id)
+            if parent is None:
+                break
+            unique_ancestors.setdefault(parent_id, parent)
+            parent_id = parent.inherits
+
+    read_semaphore = semaphore if semaphore is not None else asyncio.Semaphore(_DEFAULT_READ_CONCURRENCY)
+
+    async def _fetch_ancestor_status(parent: GroupTarget) -> tuple[str, dict[str, Any] | Exception]:
+        try:
+            status = await _bounded_call(read_semaphore, _group_status(resolved, parent))
+        except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - return a reviewable blocked plan
+            return parent.group_id, exc
+        return parent.group_id, status
+
+    fetched_statuses = dict(await asyncio.gather(*(_fetch_ancestor_status(parent) for parent in unique_ancestors.values())))
+
     ancestors: dict[str, dict[str, Any]] = {}
     blocked_reasons: list[str] = []
     for target in targets:
@@ -784,10 +864,37 @@ async def _manifest_ancestor_preflight(
             continue
         if target.inherits in ancestors:
             continue
-        inspected, blocked = await _edge_ancestor_preflight(resolved, target, edge_targets=edge_targets)
+        inspected: list[dict[str, Any]] = []
+        seen = {target.group_id}
+        parent_id = target.inherits
+        while parent_id is not None:
+            if parent_id in seen:
+                blocked_reasons.append(f"Edge fleet inheritance contains a cycle involving '{parent_id}'.")
+                break
+            seen.add(parent_id)
+            parent = edge_targets.get(parent_id)
+            if parent is None:
+                blocked_reasons.append(
+                    f"Cannot inspect Edge ancestor '{parent_id}'; deploy the parent chain before targeting '{target.group_id}'."
+                )
+                break
+            outcome = fetched_statuses[parent_id]
+            if isinstance(outcome, Exception):
+                inspected.append({"target": _target_ref(parent), "status": "error", "error": _error_payload(outcome)})
+                blocked_reasons.append(
+                    f"Cannot verify Edge ancestor '{parent_id}'; deploy the parent chain before targeting '{target.group_id}'."
+                )
+                break
+            inspected.append({"target": _target_ref(parent), "status": "ok", "git": _compact_git_status(outcome)})
+            if not bool(outcome["clean"]) or bool(outcome["local_changes"]) or bool(outcome["deployment_pending"]):
+                blocked_reasons.append(
+                    f"Edge ancestor '{parent_id}' has pending configuration; commit and deploy the parent chain first."
+                )
+            parent_id = parent.inherits
+
+        inspected.reverse()
         for ancestor in inspected:
             ancestors[str(ancestor["target"]["id"])] = ancestor
-        blocked_reasons.extend(blocked)
     return [ancestors[target.group_id] for target in edge_targets.values() if target.group_id in ancestors], blocked_reasons
 
 
@@ -1017,14 +1124,16 @@ async def collect_group_git_status(
         if group is not None:
             targets = [_resolve_target_from_list(targets, group)]
 
-        results: list[dict[str, Any]] = []
         ordered_targets = sorted(targets, key=_target_sort_key)
-        for target in ordered_targets:
+
+        async def _read_status(target: GroupTarget) -> dict[str, Any]:
             try:
                 status = await _group_status(resolved, target)
-                results.append({"target": _target_status_snapshot(target, status), "status": "ok", "git": status})
             except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - preserve partial inventory results
-                results.append({"target": target.as_dict(), "status": "error", "error": _error_payload(exc)})
+                return {"target": target.as_dict(), "status": "error", "error": _error_payload(exc)}
+            return {"target": _target_status_snapshot(target, status), "status": "ok", "git": status}
+
+        results = await _bounded_map(ordered_targets, _read_status)
 
         return {
             "server": resolved.server_name,
@@ -1777,18 +1886,38 @@ async def _build_all_plan(
     """
     # Validate and order the complete hierarchy before restricting mutation scope.
     # An unchanged ancestor can be absent from the manifest, but not from the graph.
-    all_targets = _deployment_order(await _list_targets(resolved, _selected_products(product)))
+    products = _selected_products(product)
+
+    async def _optional_git_info() -> dict[str, Any] | None:
+        return await _git_info(resolved) if push else None
+
+    listed_targets, raw_leader_status, git_info = await asyncio.gather(
+        _list_targets(resolved, products),
+        _global_status_raw(resolved),
+        _optional_git_info(),
+    )
+    all_targets = _deployment_order(listed_targets)
     targets = [] if groups == [] else _manifest_target_closure(all_targets, groups)
-    leader_status = await _global_status(resolved)
-    git_info = await _git_info(resolved) if push else None
-    edge_ancestors, blocked_reasons = await _manifest_ancestor_preflight(resolved, targets=targets, inventory=all_targets)
+    leader_status = _global_status_from_raw(raw_leader_status)
+
+    semaphore = asyncio.Semaphore(_DEFAULT_READ_CONCURRENCY)
+
+    async def _read_target(target: GroupTarget) -> tuple[dict[str, Any], dict[str, Any]]:
+        git_status, pending = await asyncio.gather(
+            _bounded_call(semaphore, _group_status(resolved, target)),
+            _bounded_call(semaphore, _fetch_diff(resolved, target, diff_line_limit=0)),
+        )
+        return git_status, pending
+
+    (edge_ancestors, blocked_reasons), target_reads = await asyncio.gather(
+        _manifest_ancestor_preflight(resolved, targets=targets, inventory=all_targets, semaphore=semaphore),
+        asyncio.gather(*(_read_target(target) for target in targets)),
+    )
 
     target_plans: list[dict[str, Any]] = []
     edge_targets = {target.group_id: target for target in targets if target.product == ProductsCore.EDGE}
     planned_edge_commits: set[str] = set()
-    for target in targets:
-        git_status = await _group_status(resolved, target)
-        pending = await _fetch_diff(resolved, target, diff_line_limit=0)
+    for target, (git_status, pending) in zip(targets, target_reads, strict=True):
         has_pending = (
             not bool(git_status["clean"]) or bool(pending["summary"]["file_count"]) or bool(git_status["local_changes"])
         )
@@ -1818,7 +1947,11 @@ async def _build_all_plan(
 
     # Groups and fleets go first; the Leader is reviewed here but committed last.
     deploy_planned = any(target_plan["action"] != "noop" for target_plan in target_plans)
-    leader_plan, reviewed_leader_files = await leader_git.plan_leader_commit(resolved, deploy_planned=deploy_planned)
+    leader_plan, reviewed_leader_files = await leader_git.plan_leader_commit(
+        resolved,
+        deploy_planned=deploy_planned,
+        raw_status=raw_leader_status,
+    )
     blocked_reasons.extend(cast("list[str]", leader_plan.pop("blocked_reasons")))
     has_actions = deploy_planned or leader_plan["action"] == "commit"
     push_action = "push" if push and (has_actions or bool(leader_status["ahead"])) else "noop"
@@ -1941,13 +2074,11 @@ async def commit_and_deploy_all(  # ruff: ignore[complex-structure, too-many-bra
                 await _report_target(planned_target, phase="commit", status="skipped_dependency")
                 continue
             try:
-                target = await _get_target(
-                    resolved,
-                    product=planned_target.product,
-                    selector=planned_target.group_id,
+                target, pending = await asyncio.gather(
+                    _refresh_target(resolved, planned_target),
+                    _fetch_diff(resolved, planned_target, diff_line_limit=0),
                 )
                 git_status = await _group_status(resolved, target)
-                pending = await _fetch_diff(resolved, target, diff_line_limit=0)
                 initial_target_plan = initial_target_plans[target.product, target.group_id]
                 initial_changes = cast("dict[str, Any]", initial_target_plan["changes"])
                 changed_ancestor = _blocked_edge_ancestor(
@@ -2071,7 +2202,7 @@ async def commit_and_deploy_all(  # ruff: ignore[complex-structure, too-many-bra
                     "rollout": _rollout_summary(target),
                 }
                 try:
-                    refreshed = await _get_target(resolved, product=target.product, selector=target.group_id)
+                    refreshed = await _refresh_target(resolved, target)
                     deployment_result.update(
                         {
                             "committed_version": refreshed.committed_version,
