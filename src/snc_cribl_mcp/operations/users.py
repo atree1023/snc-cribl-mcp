@@ -13,20 +13,7 @@ from cribl_control_plane.models.security import Security
 from ..client.cribl_client import ResolvedControlPlane, connect_server_pair, connect_to_server
 from .common import HTTP_NOT_FOUND, encode_path_segment, get_auth_headers, validate_path_segment
 from .sync import _compare_items, _serialize_copy_error
-
-_SENSITIVE_USER_FIELD_NAMES = {
-    "api_key",
-    "apikey",
-    "newpassword",
-    "passwd",
-    "password",
-    "private_key",
-    "privatekey",
-    "secret",
-    "ssh_private_key",
-    "sshprivatekey",
-    "token",
-}
+from .validation_errors import is_sensitive_field_name
 
 
 def _server_env_fragment(value: str) -> str:
@@ -184,13 +171,22 @@ async def _get_user(resolved: ResolvedControlPlane, username: str) -> dict[str, 
         raise
 
 
+def _strip_sensitive_value(value: object) -> object:
+    """Recursively remove sensitive keys from nested mappings and lists."""
+    if isinstance(value, dict):
+        return {
+            key: _strip_sensitive_value(child)
+            for key, child in cast("dict[str, object]", value).items()
+            if not is_sensitive_field_name(str(key))
+        }
+    if isinstance(value, list):
+        return [_strip_sensitive_value(item) for item in cast("list[object]", value)]
+    return value
+
+
 def _strip_sensitive_user_fields(user: dict[str, Any]) -> dict[str, Any]:
-    """Remove password/token material from a user payload."""
-    return {
-        key: value
-        for key, value in user.items()
-        if re.sub(r"[^a-z0-9]+", "", key.casefold()) not in _SENSITIVE_USER_FIELD_NAMES
-    }
+    """Recursively remove password/token material from a user payload."""
+    return {key: _strip_sensitive_value(value) for key, value in user.items() if not is_sensitive_field_name(str(key))}
 
 
 def _build_user_payload(
