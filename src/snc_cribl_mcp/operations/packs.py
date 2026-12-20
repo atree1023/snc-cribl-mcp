@@ -5,7 +5,6 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, cast
-from urllib.parse import quote
 
 import httpx
 from cribl_control_plane import CriblControlPlane
@@ -20,6 +19,7 @@ from .common import (
     collect_paginated_sdk_response_items,
     counted_sdk_response_count,
     counted_sdk_response_items,
+    encode_path_segment,
     extract_group_id,
     get_auth_headers,
     get_group_url,
@@ -27,6 +27,7 @@ from .common import (
     list_groups_minimal,
     serialize_model,
     unwrap_sdk_response,
+    validate_path_segment,
 )
 from .config_objects import ConfigObjectKind, extract_config_object_refs
 from .pipeline_api import request_pipelines
@@ -505,6 +506,13 @@ def _pack_base_url(client: CriblControlPlane, server_url: str | None) -> str:
     return str(selected_url).rstrip("/")
 
 
+def _validate_pack_identifiers(pack_id: str, object_id: str | None = None) -> None:
+    """Validate Pack and optional Pack-object URL path-segment identifiers."""
+    validate_path_segment(pack_id, field_name="pack_id")
+    if object_id is not None:
+        validate_path_segment(object_id, field_name="object_id")
+
+
 def _pack_direct_url(
     client: CriblControlPlane,
     *,
@@ -515,10 +523,10 @@ def _pack_direct_url(
 ) -> str:
     """Build a Pack-scoped direct HTTP endpoint URL."""
     base_url = _pack_base_url(client, server_url)
-    encoded_pack_id = quote(pack_id, safe="")
+    encoded_pack_id = encode_path_segment(pack_id, field_name="pack_id")
     path = f"{base_url}/p/{encoded_pack_id}/{endpoint_path.strip('/')}"
     if object_id is not None:
-        path = f"{path}/{quote(object_id, safe='')}"
+        path = f"{path}/{encode_path_segment(object_id, field_name='object_id')}"
     return path
 
 
@@ -586,6 +594,7 @@ async def _collect_pack_sdk_objects(
     object_id: str | None = None,
 ) -> dict[str, Any]:
     """Collect Pack objects, preserving pipeline JSON outside generated schemas."""
+    _validate_pack_identifiers(pack_id, object_id)
     if section_kind == "pipelines":
         return await _run_pack_api_call(
             lambda: request_pipelines(
@@ -952,6 +961,7 @@ async def get_pack(  # ruff: ignore[too-many-return-statements]
     limit: int | None = None,
 ) -> dict[str, Any]:
     """Fetch one installed Pack by ID or drill into objects contained by it."""
+    _validate_pack_identifiers(pack_id, object_id)
     if object_id is not None and kind == "knowledge":
         msg = "Use a concrete knowledge kind such as 'knowledge.lookups' when object_id is provided."
         raise ValueError(msg)
@@ -1238,6 +1248,7 @@ async def update_pack(
     server_url: str | None = None,
 ) -> dict[str, Any]:
     """Upgrade an installed Pack from a source URL or uploaded source ID."""
+    validate_path_segment(pack_id, field_name="pack_id")
     return await _run_pack_api_call(
         lambda: client.packs.update_async(
             **_pack_update_kwargs(
@@ -1261,6 +1272,7 @@ async def delete_pack(
     server_url: str | None = None,
 ) -> dict[str, Any]:
     """Uninstall an installed Pack by ID."""
+    validate_path_segment(pack_id, field_name="pack_id")
     return await _run_pack_api_call(
         lambda: client.packs.delete_async(
             id=pack_id,

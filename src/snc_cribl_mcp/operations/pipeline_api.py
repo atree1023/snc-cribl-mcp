@@ -8,7 +8,6 @@ boundary.
 """
 
 from typing import Any, Literal
-from urllib.parse import quote
 
 import httpx
 from cribl_control_plane import CriblControlPlane
@@ -16,7 +15,7 @@ from cribl_control_plane.errors import CriblControlPlaneError
 from cribl_control_plane.models.security import Security
 from pydantic import BaseModel, ConfigDict, RootModel
 
-from .common import get_auth_headers
+from .common import encode_path_segment, get_auth_headers
 
 
 class PipelineJSON(RootModel[dict[str, Any]]):
@@ -55,15 +54,15 @@ async def request_pipelines(
     security: Security | None = None,
 ) -> PipelineResponse:
     """Read every page or write one complete pipeline without losing config fields."""
+    url = collection_url.rstrip("/")
+    if item_id is not None:
+        url = f"{url}/{encode_path_segment(item_id, field_name='item_id')}"
     http_client = client.sdk_configuration.async_client
     if not isinstance(http_client, httpx.AsyncClient):
         msg = "Cribl SDK client does not expose an httpx.AsyncClient."
         raise TypeError(msg)
     security = _pipeline_security(client, security)
 
-    url = collection_url.rstrip("/")
-    if item_id is not None:
-        url = f"{url}/{quote(item_id, safe='')}"
     items: list[PipelineJSON] = []
     seen_ids: set[str] = set()
     offset = 0

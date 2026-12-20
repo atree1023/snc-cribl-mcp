@@ -180,7 +180,20 @@ async def test_pipeline_http_failure_preserves_status(config: CriblConfig, httpx
 
 
 async def test_pipeline_item_id_is_url_encoded(config: CriblConfig, httpx_mock: HTTPXMock) -> None:
-    """A pipeline ID cannot change URL scoping or inject a query string."""
-    httpx_mock.add_response(url=f"{SCOPED}/a%2Fb%3Fc", json={"count": 0, "items": []})
+    """Valid pipeline IDs with reserved characters such as spaces or @ are percent-encoded."""
+    httpx_mock.add_response(url=f"{SCOPED}/my%20pipeline%401.0", json={"count": 0, "items": []})
     async with create_control_plane(config, security=Security(bearer_auth="test-token")) as client:
-        await request_pipelines(client, collection_url=SCOPED, item_id="a/b?c", timeout_ms=1000)
+        await request_pipelines(client, collection_url=SCOPED, item_id="my pipeline@1.0", timeout_ms=1000)
+
+
+@pytest.mark.parametrize("bad_id", [".", "..", "../x", "a/b?c", "%2e%2e", "%252e%252e"])
+async def test_pipeline_item_id_rejects_traversal_and_delimiters(
+    config: CriblConfig,
+    httpx_mock: HTTPXMock,
+    bad_id: str,
+) -> None:
+    """Dot-segments, path separators, delimiters, and encoded equivalents are rejected before HTTP."""
+    async with create_control_plane(config, security=Security(bearer_auth="test-token")) as client:
+        with pytest.raises(ValueError, match="item_id"):
+            await request_pipelines(client, collection_url=SCOPED, item_id=bad_id, timeout_ms=1000)
+    assert httpx_mock.get_requests() == []

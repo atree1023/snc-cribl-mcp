@@ -10,6 +10,7 @@ from .common import (
     CollectionContext,
     ProductResult,
     collect_items_via_sdk,
+    validate_path_segment,
 )
 from .pipeline_api import collect_pipelines
 
@@ -37,6 +38,8 @@ async def collect_product_pipelines(
         Standard result dictionary with grouped pipeline items.
 
     """
+    if pipeline_id is not None:
+        validate_path_segment(pipeline_id, field_name="pipeline_id")
     coll_ctx = CollectionContext(
         client=client,
         product=product,
@@ -45,8 +48,8 @@ async def collect_product_pipelines(
         resource_type="pipelines",
         group_id=group_id,
     )
-    list_method = partial(collect_pipelines, client, pipeline_id=pipeline_id or None)
-    return await collect_items_via_sdk(coll_ctx, list_method, single_response=bool(pipeline_id))
+    list_method = partial(collect_pipelines, client, pipeline_id=pipeline_id)
+    return await collect_items_via_sdk(coll_ctx, list_method, single_response=pipeline_id is not None)
 
 
 __all__ = ["collect_product_pipelines"]

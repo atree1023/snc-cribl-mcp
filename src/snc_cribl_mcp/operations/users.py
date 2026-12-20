@@ -6,13 +6,12 @@ import os
 import re
 from collections.abc import Awaitable, Callable
 from typing import Any, cast
-from urllib.parse import quote
 
 import httpx
 from cribl_control_plane.models.security import Security
 
 from ..client.cribl_client import ResolvedControlPlane, connect_server_pair, connect_to_server
-from .common import HTTP_NOT_FOUND, get_auth_headers
+from .common import HTTP_NOT_FOUND, encode_path_segment, get_auth_headers, validate_path_segment
 from .sync import _compare_items, _serialize_copy_error
 
 _SENSITIVE_USER_FIELD_NAMES = {
@@ -93,7 +92,7 @@ def _users_url(resolved: ResolvedControlPlane, username: str | None = None) -> s
     base_url = resolved.config.base_url_str.rstrip("/")
     if username is None:
         return f"{base_url}/system/users"
-    return f"{base_url}/system/users/{quote(username, safe='')}"
+    return f"{base_url}/system/users/{encode_path_segment(username, field_name='username')}"
 
 
 async def _resolved_security(resolved: ResolvedControlPlane) -> Security:
@@ -216,6 +215,7 @@ async def sync_user(
     validate_after: bool = True,
 ) -> dict[str, Any]:
     """Create or replicate a local Cribl user on a target leader."""
+    validate_path_segment(username, field_name="username")
     resolved_password, password_source, checked_env = resolve_user_password(
         username,
         password=password,

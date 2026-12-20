@@ -16,9 +16,11 @@ Collection Strategies:
 import asyncio
 import inspect
 import logging
+import unicodedata
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, NoReturn, cast
+from urllib.parse import quote, unquote
 
 import httpx
 from cribl_control_plane import CriblControlPlane
@@ -38,6 +40,7 @@ logger = logging.getLogger("snc_cribl_mcp.operations.common")
 
 HTTP_NOT_FOUND = 404
 _MISSING = object()
+_FORBIDDEN_PATH_SEGMENT_CHARS = frozenset("/\\?#")
 
 type GroupEntry = dict[str, Any]
 type ProductResult = dict[str, Any]
@@ -374,6 +377,46 @@ async def handle_product_unavailable(
     return build_unavailable_result()
 
 
+def _validate_single_path_segment_form(candidate: str, *, field_name: str) -> None:
+    """Validate one raw or percent-decoded URL path-segment candidate."""
+    stripped = candidate.strip()
+    if not stripped:
+        msg = f"{field_name} must be a non-empty URL path segment."
+        raise ValueError(msg)
+    if stripped in {".", ".."}:
+        msg = f"{field_name} must not be a dot path segment ('.' or '..')."
+        raise ValueError(msg)
+    if any(ch in _FORBIDDEN_PATH_SEGMENT_CHARS for ch in candidate):
+        msg = f"{field_name} must not contain path separators or URL delimiters ('/', '\\\\', '?', '#')."
+        raise ValueError(msg)
+    if any(unicodedata.category(ch) == "Cc" for ch in candidate):
+        msg = f"{field_name} must not contain control characters."
+        raise ValueError(msg)
+
+
+def validate_path_segment(value: str, *, field_name: str) -> str:
+    """Validate that an identifier is a safe single URL path segment.
+
+    Rejects empty or whitespace-only values, dot-segments (``"."`` and ``".."``),
+    path separators, query/fragment delimiters, control characters, and any
+    percent-encoded or multi-encoded form that decodes to a forbidden value.
+    """
+    current = value
+    while True:
+        _validate_single_path_segment_form(current, field_name=field_name)
+        decoded = unquote(current)
+        if decoded == current:
+            break
+        current = decoded
+    return value
+
+
+def encode_path_segment(value: str, *, field_name: str) -> str:
+    """Validate and percent-encode a single URL path segment."""
+    validated = validate_path_segment(value, field_name=field_name)
+    return quote(validated, safe="")
+
+
 def get_group_url(client: CriblControlPlane, group_id: str) -> str:
     """Build the group-scoped URL for API requests.
 
@@ -396,7 +439,8 @@ def get_group_url(client: CriblControlPlane, group_id: str) -> str:
         msg = "Client server_url is not configured"
         raise ValueError(msg)
     base_url: str = server_url.rstrip("/")
-    return f"{base_url}/m/{group_id}"
+    encoded_group_id = encode_path_segment(group_id, field_name="group_id")
+    return f"{base_url}/m/{encoded_group_id}"
 
 
 def get_auth_headers(security: Security) -> dict[str, str]:
@@ -634,6 +678,8 @@ async def collect_items_via_http(http_ctx: HttpCollectionContext) -> ProductResu
         ValueError: If the client's server_url is not configured.
 
     """
+    if http_ctx.item_id is not None:
+        validate_path_segment(http_ctx.item_id, field_name="item_id")
     coll_ctx = http_ctx.coll_ctx
     try:
         groups = await list_groups_minimal(
@@ -729,8 +775,11 @@ async def _collect_group_items_http(
         RuntimeError: On network errors or invalid JSON response (except 404, which returns empty).
 
     """
-    endpoint_suffix = f"{endpoint_path}/{item_id}" if item_id else endpoint_path
-    url = f"{base_url}/m/{group_id}/{endpoint_suffix}"
+    encoded_group_id = encode_path_segment(group_id, field_name="group_id")
+    endpoint_suffix = (
+        f"{endpoint_path}/{encode_path_segment(item_id, field_name='item_id')}" if item_id is not None else endpoint_path
+    )
+    url = f"{base_url}/m/{encoded_group_id}/{endpoint_suffix}"
 
     try:
         resp = await http_client.get(
@@ -787,6 +836,7 @@ __all__ = [
     "collect_paginated_sdk_response_items",
     "counted_sdk_response_count",
     "counted_sdk_response_items",
+    "encode_path_segment",
     "exception_detail",
     "extract_group_id",
     "get_auth_headers",
@@ -797,4 +847,5 @@ __all__ = [
     "select_group_ids",
     "serialize_model",
     "unwrap_sdk_response",
+    "validate_path_segment",
 ]

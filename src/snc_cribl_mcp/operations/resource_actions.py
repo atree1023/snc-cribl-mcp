@@ -15,7 +15,6 @@ from copy import deepcopy
 from dataclasses import dataclass
 from functools import cache
 from typing import Any, Literal, cast
-from urllib.parse import quote
 
 import httpx
 from cribl_control_plane import CriblControlPlane
@@ -25,9 +24,11 @@ from cribl_control_plane.models.security import Security
 from .common import (
     collect_paginated_sdk_response_items,
     counted_sdk_response_items,
+    encode_path_segment,
     get_auth_headers,
     get_group_url,
     serialize_model,
+    validate_path_segment,
 )
 from .pipeline_api import request_pipelines
 
@@ -338,7 +339,7 @@ def _direct_collection_url(client: CriblControlPlane, spec: ResourceSpec, group_
 
 def _direct_item_url(client: CriblControlPlane, spec: ResourceSpec, group_id: str | None, item_id: str) -> str:
     """Return the item URL for a group-scoped direct resource."""
-    encoded_id = quote(item_id, safe="")
+    encoded_id = encode_path_segment(item_id, field_name="item_id")
     return f"{_direct_collection_url(client, spec, group_id)}/{encoded_id}"
 
 
@@ -633,6 +634,7 @@ async def get_resource(
     hydrate_lookup_content: bool = False,
 ) -> dict[str, Any]:
     """Fetch one resource item by id."""
+    validate_path_segment(item_id, field_name="item_id")
     spec = get_resource_spec(kind)
     if spec.transport == "http":
         return await _direct_get_resource(
@@ -705,6 +707,7 @@ async def update_resource(
     security: Security | None = None,
 ) -> list[dict[str, Any]]:
     """Replace a resource with serialized item data."""
+    validate_path_segment(item_id, field_name="item_id")
     spec = get_resource_spec(kind)
     if not spec.supports("update"):
         msg = f"Update is not supported for resource kind '{kind}'."
