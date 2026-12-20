@@ -1,7 +1,5 @@
 """Unit tests for cross-leader copy and sync validation helpers."""
 
-from __future__ import annotations
-
 import asyncio
 import time
 from collections.abc import AsyncGenerator

@@ -1,7 +1,5 @@
 """Durable plans and apply receipts for configuration-manifest workflows."""
 
-from __future__ import annotations
-
 import json
 import sqlite3
 import threading

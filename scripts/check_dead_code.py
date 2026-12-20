@@ -8,8 +8,6 @@ top-level functions, classes, and type aliases with their repo-relative paths,
 line numbers, and fully qualified symbol names.
 """
 
-from __future__ import annotations
-
 import argparse
 import ast
 import sys

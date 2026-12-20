@@ -1,7 +1,5 @@
 """Tests for strict configuration-manifest parsing and path safety."""
 
-from __future__ import annotations
-
 from pathlib import Path
 
 import pytest

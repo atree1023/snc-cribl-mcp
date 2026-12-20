@@ -1,7 +1,5 @@
 """Review-gated Edge fleet creation and Leader mapping-ruleset replication."""
 
-from __future__ import annotations
-
 import re
 from copy import deepcopy
 from typing import Any, cast

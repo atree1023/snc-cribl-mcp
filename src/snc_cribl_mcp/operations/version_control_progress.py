@@ -1,7 +1,5 @@
 """Durable fleet accounting for a single-Leader commit/deploy job."""
 
-from __future__ import annotations
-
 from typing import Any
 
 from .version_control_jobs import JobContext

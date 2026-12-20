@@ -1,7 +1,5 @@
 """Consolidated config object retrieval and response shaping."""
 
-from __future__ import annotations
-
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from typing import Any, Literal, cast

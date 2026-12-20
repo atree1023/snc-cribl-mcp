@@ -1,7 +1,5 @@
 """Tests for durable manifest plan and receipt storage."""
 
-from __future__ import annotations
-
 from pathlib import Path
 
 import pytest

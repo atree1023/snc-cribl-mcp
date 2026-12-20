@@ -4,8 +4,6 @@ The comparison here intentionally separates functional drift from differences
 that identify a specific leader, datacenter, or runtime revision.
 """
 
-from __future__ import annotations
-
 from typing import Any, cast
 
 from .config_objects import ConfigObjectKind

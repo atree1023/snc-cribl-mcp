@@ -1,7 +1,5 @@
 """Unit tests for the list_variables MCP tool wrapper."""
 
-from __future__ import annotations
-
 from collections.abc import Awaitable, Callable
 from types import SimpleNamespace
 from typing import Any, cast

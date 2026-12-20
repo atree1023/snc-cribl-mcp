@@ -1,7 +1,5 @@
 """Create and replicate local Cribl users between leaders."""
 
-from __future__ import annotations
-
 import os
 import re
 from collections.abc import Awaitable, Callable

@@ -1,7 +1,5 @@
 """Unit tests for non-blocking version-control mutation jobs."""
 
-from __future__ import annotations
-
 import asyncio
 import sqlite3
 import threading

@@ -1,7 +1,5 @@
 """Unit tests for local user sync helpers."""
 
-from __future__ import annotations
-
 import json
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager

@@ -6,8 +6,6 @@ intentionally independent of FastMCP ``Context`` so they can be reused by
 aggregate workflows such as cross-leader copy and sync validation.
 """
 
-from __future__ import annotations
-
 import asyncio
 import inspect
 import re

@@ -1,7 +1,5 @@
 """Unit tests for workflow-style MCP tool wrappers."""
 
-from __future__ import annotations
-
 from collections.abc import Awaitable, Callable
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock

@@ -1,7 +1,5 @@
 """Workflow helpers for replicating whole worker groups and Edge fleets."""
 
-from __future__ import annotations
-
 from collections.abc import Iterable
 from typing import Any, Literal, cast
 

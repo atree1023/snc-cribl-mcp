@@ -1,7 +1,5 @@
 """Unit tests for Cribl version-control and deployment operations."""
 
-from __future__ import annotations
-
 import asyncio
 import json
 from collections.abc import AsyncGenerator

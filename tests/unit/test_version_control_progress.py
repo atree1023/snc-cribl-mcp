@@ -1,7 +1,5 @@
 """Regression tests for durable progress through the actual tool/job/workflow path."""
 
-from __future__ import annotations
-
 import asyncio
 import threading
 from pathlib import Path

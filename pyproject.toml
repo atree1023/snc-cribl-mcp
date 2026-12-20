@@ -48,6 +48,9 @@ exclude = ["docs/", ".venv/", "build/", "dist/"]
 [tool.ruff.lint.pydocstyle]
 convention = "google"
 
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"__future__.annotations".msg = "Python 3.15+ evaluates annotations lazily by default (PEP 649 / PEP 749)."
+
 [tool.ruff.lint]
 select = ["ALL"]
 ignore = [
