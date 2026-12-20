@@ -26,69 +26,42 @@ _MAX_LIMIT = 250
 class ConfigObjectCatalogEntry:
     """Describe a supported Cribl config object kind."""
 
-    kind: ConfigObjectKind
     scope: Literal["group", "product"]
-    sdk_preferred: bool
     requires_security: bool
-    description: str
 
 
 CONFIG_OBJECT_CATALOG: dict[ConfigObjectKind, ConfigObjectCatalogEntry] = {
     "groups": ConfigObjectCatalogEntry(
-        kind="groups",
         scope="product",
-        sdk_preferred=True,
         requires_security=False,
-        description="Stream worker groups and Edge fleets.",
     ),
     "sources": ConfigObjectCatalogEntry(
-        kind="sources",
         scope="group",
-        sdk_preferred=True,
         requires_security=False,
-        description="Configured sources, including collector sources.",
     ),
     "destinations": ConfigObjectCatalogEntry(
-        kind="destinations",
         scope="group",
-        sdk_preferred=True,
         requires_security=False,
-        description="Configured destinations.",
     ),
     "pipelines": ConfigObjectCatalogEntry(
-        kind="pipelines",
         scope="group",
-        sdk_preferred=True,
         requires_security=False,
-        description="Configured pipelines and pipeline functions.",
     ),
     "routes": ConfigObjectCatalogEntry(
-        kind="routes",
         scope="group",
-        sdk_preferred=False,
         requires_security=True,
-        description="Configured routing tables from the lossless direct API path.",
     ),
     "breakers": ConfigObjectCatalogEntry(
-        kind="breakers",
         scope="group",
-        sdk_preferred=False,
         requires_security=True,
-        description="Configured event breakers from direct API fallback.",
     ),
     "lookups": ConfigObjectCatalogEntry(
-        kind="lookups",
         scope="group",
-        sdk_preferred=False,
         requires_security=True,
-        description="Configured lookup files from direct API fallback.",
     ),
     "variables": ConfigObjectCatalogEntry(
-        kind="variables",
         scope="group",
-        sdk_preferred=False,
         requires_security=True,
-        description="Configured variables from direct API fallback.",
     ),
 }
 

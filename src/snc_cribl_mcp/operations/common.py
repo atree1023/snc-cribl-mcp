@@ -18,7 +18,7 @@ import inspect
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Any, NoReturn, Protocol, cast
+from typing import Any, NoReturn, cast
 
 import httpx
 from cribl_control_plane import CriblControlPlane
@@ -43,28 +43,6 @@ type GroupEntry = dict[str, Any]
 type ProductResult = dict[str, Any]
 # CollectorFunc is used by tools/common.py for collector function signatures
 type CollectorFunc = Callable[..., Awaitable[dict[str, Any]]]
-
-
-class HasItemsCount(Protocol):
-    """Protocol for SDK list responses exposing optional 'items' and 'count'.
-
-    Used to type-hint SDK list method return values. The actual SDK response
-    types have `items` as specific model types, but we access them via getattr
-    to avoid tight coupling to specific SDK versions.
-
-    This protocol documents the expected response shape rather than enforcing
-    strict typing, since SDK methods return various concrete types.
-    """
-
-    @property
-    def items(self) -> list[object] | None:
-        """List of items in the response."""
-        ...
-
-    @property
-    def count(self) -> int | None:
-        """Total count of items."""
-        ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -799,7 +777,6 @@ __all__ = [
     "CollectionContext",
     "CollectorFunc",
     "GroupEntry",
-    "HasItemsCount",
     "HttpCollectionContext",
     "ProductResult",
     "SDKValidationError",

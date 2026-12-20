@@ -1,14 +1,10 @@
 """Helpers for listing configured destinations across products and groups."""
 
-import logging
-
 from cribl_control_plane import CriblControlPlane
 from cribl_control_plane.models.productscore import ProductsCore
 from fastmcp import Context
 
 from .common import CollectionContext, ProductResult, collect_items_via_sdk
-
-logger = logging.getLogger("snc_cribl_mcp.operations.destinations")
 
 
 async def collect_product_destinations(
