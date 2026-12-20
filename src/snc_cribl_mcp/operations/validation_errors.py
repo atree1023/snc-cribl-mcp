@@ -26,6 +26,7 @@ _SENSITIVE_FIELD_SUFFIXES = (
     "credential",
     "passwd",
     "password",
+    "passwordhash",
     "passphrase",
     "privatekey",
     "secret",
@@ -255,8 +256,8 @@ def _normalize_field_name(name: str) -> str:
     return "".join(char for char in name.casefold() if char.isalnum())
 
 
-def _is_sensitive_field_name(name: str) -> bool:
-    """Return true for common Cribl config secret fields, not generic PII."""
+def is_sensitive_field_name(name: str) -> bool:
+    """Return true for common Cribl config or user secret fields, not generic PII."""
     normalized = _normalize_field_name(name)
     singular = normalized.removesuffix("s")
     return (
@@ -270,7 +271,7 @@ def _redact_sensitive_values(value: JsonValue) -> JsonValue:
     """Recursively redact sensitive config values before including them in responses."""
     if isinstance(value, dict):
         return {
-            key: REDACTED_VALUE if _is_sensitive_field_name(str(key)) else _redact_sensitive_values(child)
+            key: REDACTED_VALUE if is_sensitive_field_name(str(key)) else _redact_sensitive_values(child)
             for key, child in value.items()
         }
     if isinstance(value, list):
@@ -520,5 +521,6 @@ __all__ = [
     "SDKValidationError",
     "ValidationErrorDetails",
     "format_validation_error_response",
+    "is_sensitive_field_name",
     "parse_validation_error",
 ]

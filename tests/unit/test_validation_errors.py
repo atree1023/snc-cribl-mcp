@@ -850,6 +850,7 @@ class TestFormatValidationErrorResponse:
             "bearer",
             "clientCredentials",
             "cookies",
+            "passwordHash",
             "passwords",
             "private_keys",
             "sessionId",

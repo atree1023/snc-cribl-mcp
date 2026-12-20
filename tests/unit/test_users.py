@@ -142,16 +142,52 @@ async def test_sync_user_rejects_disallowed_password_env_before_api_calls(monkey
 
 
 def test_public_user_payload_strips_common_secret_field_names() -> None:
-    """User responses should avoid known credential-bearing fields."""
+    """User responses should recursively strip known and compound credential-bearing fields."""
     assert users_module._public_user_payload(
         {
+            "id": "test-user",
             "username": "test-user",
+            "first": "Test",
+            "last": "User",
+            "email": "test.user@example.invalid",
+            "disabled": False,
+            "policies": ["read-only"],
+            "authType": "local",
+            "passwordPolicy": "strict",
             "password": "hidden",
+            "newPassword": "hidden",
             "apiKey": "hidden",
             "sshPrivateKey": "hidden",
+            "accessToken": "hidden",
+            "refreshToken": "hidden",
+            "passwordHash": "hidden",
+            "clientSecret": "hidden",
+            "mfaSecret": "hidden",
+            "auth": {"password": "hidden", "token": "hidden"},
+            "credentials": [{"apiKey": "hidden"}],
+            "metadata": {
+                "displayName": "Test User",
+                "accessToken": "hidden",
+                "integrations": [{"name": "ok", "apiKey": "hidden"}],
+            },
             "roles": ["admin"],
         }
-    ) == {"username": "test-user", "roles": ["admin"]}
+    ) == {
+        "id": "test-user",
+        "username": "test-user",
+        "first": "Test",
+        "last": "User",
+        "email": "test.user@example.invalid",
+        "disabled": False,
+        "policies": ["read-only"],
+        "authType": "local",
+        "passwordPolicy": "strict",
+        "metadata": {
+            "displayName": "Test User",
+            "integrations": [{"name": "ok"}],
+        },
+        "roles": ["admin"],
+    }
 
 
 def test_extract_single_user_handles_empty_malformed_and_non_object_items() -> None:
@@ -321,6 +357,138 @@ async def test_sync_user_replicates_profile_and_uses_env_password(monkeypatch: p
     assert result["user"]["username"] == "test-user"
     assert result["validation"]["status"] == "in_sync"
     assert "password" not in result["user"]
+
+
+@pytest.mark.asyncio
+async def test_sync_user_strips_compound_and_nested_secrets_from_outbound_and_response(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """sync_user must strip compound and nested secrets from both target writes and responses."""
+    canaries = [
+        "canary-top-level-password",
+        "canary-access-token",
+        "canary-refresh-token",
+        "canary-password-hash",
+        "canary-client-secret",
+        "canary-mfa-secret",
+        "canary-nested-password",
+        "canary-nested-token",
+        "canary-list-apikey",
+        "canary-profile-secret",
+        "canary-integration-apikey",
+    ]
+    source_user = {
+        "id": "alice",
+        "username": "alice",
+        "first": "Alice",
+        "last": "Example",
+        "email": "alice@example.invalid",
+        "roles": ["admin"],
+        "disabled": False,
+        "policies": ["default"],
+        "authType": "local",
+        "passwordPolicy": "strict",
+        "password": "canary-top-level-password",
+        "accessToken": "canary-access-token",
+        "refreshToken": "canary-refresh-token",
+        "passwordHash": "canary-password-hash",
+        "clientSecret": "canary-client-secret",
+        "mfaSecret": "canary-mfa-secret",
+        "auth": {"password": "canary-nested-password", "token": "canary-nested-token"},
+        "credentials": [{"apiKey": "canary-list-apikey"}],
+        "profile": {
+            "displayName": "Alice Example",
+            "clientSecret": "canary-profile-secret",
+            "integrations": [{"name": "siem", "apiKey": "canary-integration-apikey"}],
+        },
+    }
+    captured_post_bodies: list[dict[str, object]] = []
+    target_get_count = 0
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        nonlocal target_get_count
+        url = str(request.url)
+        if request.method == "GET" and url == "https://source.example/api/v1/system/users/alice":
+            return httpx.Response(200, json={"items": [source_user], "count": 1})
+        if request.method == "GET" and url == "https://target.example/api/v1/system/users/alice":
+            target_get_count += 1
+            if target_get_count == 1:
+                return httpx.Response(404, text="missing")
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            **captured_post_bodies[-1],
+                            "passwordHash": "canary-password-hash",
+                            "auth": {"token": "canary-nested-token"},
+                        }
+                    ],
+                    "count": 1,
+                },
+            )
+        if request.method == "POST" and url == "https://target.example/api/v1/system/users":
+            posted = json.loads(request.content)
+            captured_post_bodies.append(posted)
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            **posted,
+                            "accessToken": "canary-access-token",
+                            "credentials": [{"apiKey": "canary-list-apikey"}],
+                        }
+                    ],
+                    "count": 1,
+                },
+            )
+        return httpx.Response(500, text=f"unexpected {request.method} {url}")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as http_client:
+
+        @asynccontextmanager
+        async def _pair(_source: str, _target: str) -> AsyncGenerator[tuple[SimpleNamespace, SimpleNamespace]]:
+            yield (
+                _resolved("source", "https://source.example/api/v1", http_client),
+                _resolved("target", "https://target.example/api/v1", http_client),
+            )
+
+        monkeypatch.setattr(users_module, "connect_server_pair", _pair)
+        result = await users_module.sync_user(
+            source_server="source",
+            target_server="target",
+            username="alice",
+            password="new-target-password",
+        )
+
+    assert len(captured_post_bodies) == 1
+    posted_json = json.dumps(captured_post_bodies[0])
+    response_json = json.dumps(result)
+    for canary in canaries:
+        assert canary not in posted_json
+        assert canary not in response_json
+
+    assert captured_post_bodies[0]["password"] == "new-target-password"
+    assert "new-target-password" not in response_json
+    assert result["action"] == "created"
+    assert result["validation"]["status"] == "in_sync"
+    assert result["user"] == {
+        "id": "alice",
+        "username": "alice",
+        "first": "Alice",
+        "last": "Example",
+        "email": "alice@example.invalid",
+        "roles": ["admin"],
+        "disabled": False,
+        "policies": ["default"],
+        "authType": "local",
+        "passwordPolicy": "strict",
+        "profile": {
+            "displayName": "Alice Example",
+            "integrations": [{"name": "siem"}],
+        },
+    }
 
 
 @pytest.mark.asyncio
