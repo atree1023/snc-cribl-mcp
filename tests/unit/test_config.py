@@ -679,3 +679,27 @@ def test_invalid_allowed_pack_source_hosts_is_rejected(bad_hosts: object) -> Non
             password="pass",
             allowed_pack_source_hosts=cast("Any", bad_hosts),
         )
+
+
+def test_cribl_config_accepts_url_alias_and_base_url_name() -> None:
+    """CriblConfig should validate both url and base_url inputs with identical normalization."""
+    from_alias = CriblConfig.model_validate(
+        {
+            "url": "https://cribl.example.com/",
+            "username": "user",
+            "password": "pass",
+            "ignored_extra": "value",
+        }
+    )
+    from_name = CriblConfig.model_validate(
+        {
+            "base_url": "https://cribl.example.com",
+            "username": "user",
+            "password": "pass",
+            "ignored_extra": "value",
+        }
+    )
+
+    assert from_alias.base_url == "https://cribl.example.com/api/v1"
+    assert from_name.base_url == "https://cribl.example.com/api/v1"
+    assert from_alias == from_name

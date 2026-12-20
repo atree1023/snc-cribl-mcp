@@ -437,7 +437,7 @@ def job_poll_interval_seconds() -> int:
 class CriblConfig(BaseModel):
     """Configuration values required to interact with a Cribl deployment."""
 
-    model_config = ConfigDict(extra="ignore", populate_by_name=True)
+    model_config = ConfigDict(extra="ignore", validate_by_name=True, validate_by_alias=True)
 
     base_url: str = Field(alias="url")
     username: str | None = None
