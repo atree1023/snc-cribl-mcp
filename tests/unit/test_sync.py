@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import time
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -14,6 +16,7 @@ from cribl_control_plane.errors import CriblControlPlaneError
 from cribl_control_plane.models.productscore import ProductsCore
 from cribl_control_plane.models.security import Security
 
+import snc_cribl_mcp.operations.resource_actions as resource_actions_module
 import snc_cribl_mcp.operations.sync as sync_module
 
 
@@ -591,8 +594,8 @@ async def test_copy_resource_config_continues_after_per_item_write_failure(
         {"id": "pipe1", "conf": {"output": "default"}},
         {"id": "pipe2", "conf": {"output": "default"}},
     ]
-    list_resource = AsyncMock(return_value=source_items)
-    maybe_get_item = AsyncMock(side_effect=[None, None])
+    list_resource = AsyncMock(side_effect=[source_items, []])
+    maybe_get_item = AsyncMock()
     create_resource = AsyncMock(side_effect=[RuntimeError("target rejected pipe1"), [source_items[1]]])
 
     monkeypatch.setattr(sync_module, "connect_server_pair", _pair)
@@ -627,6 +630,7 @@ async def test_copy_resource_config_continues_after_per_item_write_failure(
         },
     ]
     assert create_resource.await_count == 2
+    maybe_get_item.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -645,8 +649,8 @@ async def test_copy_resource_config_dry_run_filters_and_reports_planned_actions(
         {"id": "oodp-source-main", "conf": {"output": "default"}},
         {"id": "other-main", "conf": {"output": "default"}},
     ]
-    list_resource = AsyncMock(return_value=source_items)
-    maybe_get_item = AsyncMock(side_effect=[None, {"id": "oodp-extra", "conf": {"output": "old"}}])
+    list_resource = AsyncMock(side_effect=[source_items, [{"id": "oodp-extra", "conf": {"output": "old"}}]])
+    maybe_get_item = AsyncMock()
     create_resource = AsyncMock()
     update_resource = AsyncMock()
 
@@ -690,6 +694,7 @@ async def test_copy_resource_config_dry_run_filters_and_reports_planned_actions(
     ]
     create_resource.assert_not_awaited()
     update_resource.assert_not_awaited()
+    maybe_get_item.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -704,8 +709,8 @@ async def test_copy_resource_config_skips_semantically_identical_reordered_targe
 
     source_item = {"id": "in_test", "type": "tcp", "port": 10060}
     target_item = {"port": 10060, "type": "tcp", "id": "in_test"}
-    list_resource = AsyncMock(return_value=[source_item])
-    maybe_get_item = AsyncMock(side_effect=[target_item, target_item])
+    list_resource = AsyncMock(side_effect=[[source_item], [target_item], [source_item], [target_item]])
+    maybe_get_item = AsyncMock()
     update_resource = AsyncMock()
     monkeypatch.setattr(sync_module, "connect_server_pair", _pair)
     monkeypatch.setattr(sync_module, "list_resource", list_resource)
@@ -738,6 +743,7 @@ async def test_copy_resource_config_skips_semantically_identical_reordered_targe
     assert executed["copied_count"] == 0
     assert executed["items"][0]["action"] == "skipped"
     update_resource.assert_not_awaited()
+    maybe_get_item.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -749,8 +755,8 @@ async def test_copy_resource_config_executes_only_exact_reviewed_plan(monkeypatc
         yield _resolved("source"), _resolved("target")
 
     source_item = {"id": "pipe1", "conf": {"output": "default"}}
-    list_resource = AsyncMock(return_value=[source_item])
-    maybe_get_item = AsyncMock(side_effect=[None, None, None])
+    list_resource = AsyncMock(side_effect=[[source_item], [], [source_item], [], [source_item], []])
+    maybe_get_item = AsyncMock()
     create_resource = AsyncMock(return_value=[source_item])
     monkeypatch.setattr(sync_module, "connect_server_pair", _pair)
     monkeypatch.setattr(sync_module, "list_resource", list_resource)
@@ -791,6 +797,7 @@ async def test_copy_resource_config_executes_only_exact_reviewed_plan(monkeypatc
     assert result["executed_plan_sha256"] == plan["plan_sha256"]
     assert result["items"] == [{"item_id": "pipe1", "action": "created"}]
     create_resource.assert_awaited_once()
+    maybe_get_item.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -807,9 +814,9 @@ async def test_copy_resource_config_preserves_success_when_validation_lookup_fai
         {"id": "pipe1", "conf": {"output": "default"}},
         {"id": "pipe2", "conf": {"output": "default"}},
     ]
-    list_resource = AsyncMock(side_effect=[source_items, RuntimeError("validation lookup failed")])
+    list_resource = AsyncMock(side_effect=[source_items, [], RuntimeError("validation lookup failed")])
     create_resource = AsyncMock(side_effect=[[source_items[0]], [source_items[1]]])
-    maybe_get_item = AsyncMock(side_effect=[None, None])
+    maybe_get_item = AsyncMock()
 
     monkeypatch.setattr(sync_module, "connect_server_pair", _pair)
     monkeypatch.setattr(sync_module, "list_resource", list_resource)
@@ -841,6 +848,7 @@ async def test_copy_resource_config_preserves_success_when_validation_lookup_fai
             "message": "validation lookup failed",
         },
     }
+    maybe_get_item.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -859,8 +867,8 @@ async def test_copy_resource_config_validates_batch_with_same_list_shape_as_sync
         "notifications": [{"id": "runtime-only-list-shape"}],
     }
     persisted_list_item = dict(source_item)
-    list_resource = AsyncMock(side_effect=[[source_item], [persisted_list_item]])
-    maybe_get_item = AsyncMock(return_value=None)
+    list_resource = AsyncMock(side_effect=[[source_item], [], [persisted_list_item]])
+    maybe_get_item = AsyncMock()
     create_resource = AsyncMock(return_value=[source_item])
 
     monkeypatch.setattr(sync_module, "connect_server_pair", _pair)
@@ -887,8 +895,8 @@ async def test_copy_resource_config_validates_batch_with_same_list_shape_as_sync
             },
         }
     ]
-    assert list_resource.await_count == 2
-    maybe_get_item.assert_awaited_once()
+    assert list_resource.await_count == 3
+    maybe_get_item.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -1266,3 +1274,444 @@ async def test_copy_resource_config_reports_generic_unsupported_create(
             "reason": "Create is not supported for resource kind 'routes'.",
         }
     ]
+
+
+class _InFlightTracker:
+    """Track current and peak concurrency for async operations in tests."""
+
+    def __init__(self) -> None:
+        self.current = 0
+        self.peak = 0
+
+    @asynccontextmanager
+    async def track(self) -> AsyncGenerator[None]:
+        self.current += 1
+        self.peak = max(self.peak, self.current)
+        try:
+            yield
+        finally:
+            self.current -= 1
+
+
+@pytest.mark.asyncio
+async def test_copy_resource_config_batch_snapshot_and_bounded_parallel_writes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Batch copy should snapshot the target once, bound parallel writes, and preserve order."""
+    source_resolved = _resolved("source")
+    target_resolved = _resolved("target")
+
+    @asynccontextmanager
+    async def _pair(_source: str, _target: str) -> AsyncGenerator[tuple[SimpleNamespace, SimpleNamespace]]:
+        yield source_resolved, target_resolved
+
+    item_count = 20
+    delay_seconds = 0.025
+    source_items = [{"id": f"pipe-{index:02d}", "conf": {"output": "default"}} for index in range(item_count)]
+    persisted_items: list[dict[str, Any]] = []
+    groups_tracker = _InFlightTracker()
+    plan_lists_tracker = _InFlightTracker()
+    writes_tracker = _InFlightTracker()
+    target_plan_hydrate_flags: list[bool] = []
+
+    async def _list_resource(
+        client: object,
+        kind: str,
+        *,
+        timeout_ms: int,
+        product: ProductsCore | None = None,
+        group_id: str | None = None,
+        security: Security | None = None,
+        hydrate_lookup_content: bool = False,
+    ) -> list[dict[str, Any]]:
+        if kind == "groups":
+            async with groups_tracker.track():
+                await asyncio.sleep(delay_seconds)
+                return [{"id": "src-group" if client is source_resolved.client else "dst-group", "description": "Group"}]
+
+        if client is target_resolved.client:
+            if not target_plan_hydrate_flags:
+                target_plan_hydrate_flags.append(hydrate_lookup_content)
+                async with plan_lists_tracker.track():
+                    await asyncio.sleep(delay_seconds)
+                    return []
+            await asyncio.sleep(delay_seconds)
+            return list(persisted_items)
+
+        async with plan_lists_tracker.track():
+            await asyncio.sleep(delay_seconds)
+            return list(source_items)
+
+    async def _create_resource(
+        _client: object,
+        _kind: str,
+        *,
+        item: dict[str, Any],
+        timeout_ms: int,
+        product: ProductsCore | None = None,
+        group_id: str | None = None,
+        security: Security | None = None,
+    ) -> list[dict[str, Any]]:
+        async with writes_tracker.track():
+            index = int(str(item["id"]).split("-")[1])
+            await asyncio.sleep(delay_seconds * (1.0 + (item_count - index) * 0.005))
+            persisted_items.append(item)
+            return [item]
+
+    maybe_get_item = AsyncMock()
+    monkeypatch.setattr(sync_module, "connect_server_pair", _pair)
+    monkeypatch.setattr(sync_module, "list_resource", _list_resource)
+    monkeypatch.setattr(sync_module, "_maybe_get_item", maybe_get_item)
+    monkeypatch.setattr(sync_module, "create_resource", _create_resource)
+
+    started = time.perf_counter()
+    result = await sync_module.copy_resource_config(
+        "pipelines",
+        "golden.oak",
+        "cribl.cloud",
+        product=ProductsCore.STREAM,
+        group_id="Group",
+        target_group_id="Group",
+    )
+    elapsed = time.perf_counter() - started
+
+    maybe_get_item.assert_not_awaited()
+    assert target_plan_hydrate_flags == [False]
+    assert groups_tracker.peak == 2
+    assert plan_lists_tracker.peak == 2
+    assert 1 < writes_tracker.peak <= sync_module._DEFAULT_COPY_CONCURRENCY
+    assert writes_tracker.peak == sync_module._DEFAULT_COPY_CONCURRENCY
+    assert result["created_count"] == item_count
+    assert [item["item_id"] for item in result["items"]] == [item["id"] for item in source_items]
+    assert all(item["validation"]["status"] == "in_sync" for item in result["items"])
+    # Expected ~7 waves (1 group + 1 plan list + ceil(20/5)=4 write waves + 1 validation wave)
+    # vs ~44 waves sequentially.
+    assert elapsed < 15 * delay_seconds
+
+
+@pytest.mark.asyncio
+async def test_copy_resource_config_batch_lookups_overlaps_upload_and_write(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Batch lookup copies should overlap per-item upload PUT + write without changing _direct_write_resource."""
+    source_resolved = SimpleNamespace(
+        server_name="source",
+        config=SimpleNamespace(timeout_ms=1000),
+        client=object(),
+        security=Security(bearer_auth="source-token"),
+    )
+    target_resolved = SimpleNamespace(
+        server_name="target",
+        config=SimpleNamespace(timeout_ms=1000),
+        client=object(),
+        security=Security(bearer_auth="target-token"),
+    )
+
+    @asynccontextmanager
+    async def _pair(_source: str, _target: str) -> AsyncGenerator[tuple[SimpleNamespace, SimpleNamespace]]:
+        yield source_resolved, target_resolved
+
+    source_lookups = [
+        {"id": f"lookup-{index:02d}.csv", "_content": f"k,v\n{index},val\n", "_content_type": "text/csv"} for index in range(10)
+    ]
+    list_calls: list[tuple[str, bool]] = []
+    uploads_tracker = _InFlightTracker()
+    writes_tracker = _InFlightTracker()
+    events: list[tuple[str, str]] = []
+
+    async def _list_resource(
+        client: object,
+        _kind: str,
+        *,
+        timeout_ms: int,
+        product: ProductsCore | None = None,
+        group_id: str | None = None,
+        security: Security | None = None,
+        hydrate_lookup_content: bool = False,
+    ) -> list[dict[str, Any]]:
+        role = "source" if client is source_resolved.client else "target"
+        list_calls.append((role, hydrate_lookup_content))
+        return list(source_lookups) if role == "source" else []
+
+    async def _upload_lookup_content(
+        _client: object,
+        *,
+        item: dict[str, Any],
+        timeout_ms: int,
+        security: Security,
+        group_id: str | None,
+    ) -> str:
+        async with uploads_tracker.track():
+            events.append(("upload", str(item["id"])))
+            await asyncio.sleep(0.02)
+            return f"tmp-{item['id']}"
+
+    async def _direct_request_json(
+        _client: object,
+        *,
+        method: str,
+        url: str,
+        security: Security,
+        timeout_ms: int,
+        json_body: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        async with writes_tracker.track():
+            assert method == "POST"
+            assert json_body is not None
+            events.append(("write", str(json_body["id"])))
+            await asyncio.sleep(0.02)
+            return {"items": [json_body]}
+
+    maybe_get_item = AsyncMock()
+    monkeypatch.setattr(sync_module, "connect_server_pair", _pair)
+    monkeypatch.setattr(sync_module, "list_resource", _list_resource)
+    monkeypatch.setattr(sync_module, "_maybe_get_item", maybe_get_item)
+    monkeypatch.setattr(resource_actions_module, "_upload_lookup_content", _upload_lookup_content)
+    monkeypatch.setattr(resource_actions_module, "_direct_request_json", _direct_request_json)
+    monkeypatch.setattr(
+        resource_actions_module,
+        "_direct_collection_url",
+        lambda _client, _spec, _group_id: "https://cribl.example/api/v1/m/default/system/lookups",
+    )
+
+    result = await sync_module.copy_resource_config(
+        "lookups",
+        "golden.oak",
+        "cribl.cloud",
+        group_id="default",
+        validate_after=False,
+    )
+
+    maybe_get_item.assert_not_awaited()
+    assert ("source", True) in list_calls
+    assert ("target", False) in list_calls
+    assert 1 < uploads_tracker.peak <= sync_module._DEFAULT_COPY_CONCURRENCY
+    assert 1 < writes_tracker.peak <= sync_module._DEFAULT_COPY_CONCURRENCY
+    assert result["created_count"] == 10
+    assert [item["item_id"] for item in result["items"]] == [item["id"] for item in source_lookups]
+    for lookup in source_lookups:
+        lookup_id = str(lookup["id"])
+        assert events.index(("upload", lookup_id)) < events.index(("write", lookup_id))
+
+
+@pytest.mark.asyncio
+async def test_validate_resource_sync_parallelizes_group_resolution_and_reads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """validate_resource_sync should overlap group resolution and source/target reads."""
+    source_resolved = _resolved("source")
+    target_resolved = _resolved("target")
+
+    @asynccontextmanager
+    async def _pair(_source: str, _target: str) -> AsyncGenerator[tuple[SimpleNamespace, SimpleNamespace]]:
+        yield source_resolved, target_resolved
+
+    in_flight_groups = 0
+    peak_groups = 0
+    in_flight_lists = 0
+    peak_lists = 0
+    in_flight_gets = 0
+    peak_gets = 0
+
+    async def _list_resource(
+        client: object,
+        kind: str,
+        *,
+        timeout_ms: int,
+        product: ProductsCore | None = None,
+        group_id: str | None = None,
+        security: Security | None = None,
+        hydrate_lookup_content: bool = False,
+    ) -> list[dict[str, Any]]:
+        nonlocal in_flight_groups, peak_groups, in_flight_lists, peak_lists
+        if kind == "groups":
+            in_flight_groups += 1
+            peak_groups = max(peak_groups, in_flight_groups)
+            try:
+                await asyncio.sleep(0.02)
+                if client is source_resolved.client:
+                    return [{"id": "src-group", "description": "Source Group"}]
+                return [{"id": "dst-group", "description": "Target Group"}]
+            finally:
+                in_flight_groups -= 1
+
+        in_flight_lists += 1
+        peak_lists = max(peak_lists, in_flight_lists)
+        try:
+            await asyncio.sleep(0.02)
+            return [{"id": "pipe1", "conf": {"output": "default"}}]
+        finally:
+            in_flight_lists -= 1
+
+    async def _maybe_get_item(
+        resolved: SimpleNamespace,
+        kind: str,
+        *,
+        item_id: str,
+        product: ProductsCore | None = None,
+        group_id: str | None = None,
+        hydrate_lookup_content: bool = False,
+    ) -> dict[str, Any]:
+        nonlocal in_flight_gets, peak_gets
+        in_flight_gets += 1
+        peak_gets = max(peak_gets, in_flight_gets)
+        try:
+            await asyncio.sleep(0.02)
+            return {"id": item_id, "conf": {"output": "default"}}
+        finally:
+            in_flight_gets -= 1
+
+    monkeypatch.setattr(sync_module, "connect_server_pair", _pair)
+    monkeypatch.setattr(sync_module, "list_resource", _list_resource)
+    monkeypatch.setattr(sync_module, "_maybe_get_item", _maybe_get_item)
+
+    collection_result = await sync_module.validate_resource_sync(
+        "pipelines",
+        "golden.oak",
+        "cribl.cloud",
+        product=ProductsCore.STREAM,
+        group_id="Source Group",
+        target_group_id="Target Group",
+    )
+    single_result = await sync_module.validate_resource_sync(
+        "pipelines",
+        "golden.oak",
+        "cribl.cloud",
+        product=ProductsCore.STREAM,
+        group_id="Source Group",
+        target_group_id="Target Group",
+        item_id="pipe1",
+    )
+
+    assert collection_result["in_sync"] is True
+    assert single_result["in_sync"] is True
+    assert peak_groups == 2
+    assert peak_lists == 2
+    assert peak_gets == 2
+
+
+@pytest.mark.asyncio
+async def test_copy_resource_config_single_item_parallel_read_and_target_error_isolation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Single-item copy should overlap source get and target inspect, isolating target errors."""
+    source_resolved = _resolved("source")
+    target_resolved = _resolved("target")
+
+    @asynccontextmanager
+    async def _pair(_source: str, _target: str) -> AsyncGenerator[tuple[SimpleNamespace, SimpleNamespace]]:
+        yield source_resolved, target_resolved
+
+    in_flight_reads = 0
+    peak_reads = 0
+    source_item = {"id": "pipe1", "conf": {"output": "default"}}
+
+    async def _get_resource(*_args: object, **_kwargs: object) -> dict[str, Any]:
+        nonlocal in_flight_reads, peak_reads
+        in_flight_reads += 1
+        peak_reads = max(peak_reads, in_flight_reads)
+        try:
+            await asyncio.sleep(0.02)
+            return source_item
+        finally:
+            in_flight_reads -= 1
+
+    async def _maybe_get_item(*_args: object, **_kwargs: object) -> dict[str, Any] | None:
+        nonlocal in_flight_reads, peak_reads
+        in_flight_reads += 1
+        peak_reads = max(peak_reads, in_flight_reads)
+        try:
+            await asyncio.sleep(0.02)
+            return None
+        finally:
+            in_flight_reads -= 1
+
+    monkeypatch.setattr(sync_module, "connect_server_pair", _pair)
+    monkeypatch.setattr(sync_module, "get_resource", _get_resource)
+    monkeypatch.setattr(sync_module, "_maybe_get_item", _maybe_get_item)
+
+    dry_run_result = await sync_module.copy_resource_config(
+        "pipelines",
+        "golden.oak",
+        "cribl.cloud",
+        group_id="default",
+        item_id="pipe1",
+        dry_run=True,
+    )
+    assert peak_reads == 2
+    assert dry_run_result["items"] == [{"item_id": "pipe1", "action": "would_create"}]
+
+    monkeypatch.setattr(sync_module, "_maybe_get_item", AsyncMock(side_effect=RuntimeError("target read failed")))
+    failed_plan = await sync_module.copy_resource_config(
+        "pipelines",
+        "golden.oak",
+        "cribl.cloud",
+        group_id="default",
+        item_id="pipe1",
+        dry_run=True,
+    )
+    assert failed_plan["failed_count"] == 1
+    assert failed_plan["items"] == [
+        {
+            "item_id": "pipe1",
+            "action": "failed",
+            "attempted_action": "inspect_target",
+            "error": {"type": "RuntimeError", "message": "target read failed"},
+        }
+    ]
+
+
+@pytest.mark.asyncio
+async def test_copy_resource_config_batch_target_list_failure_records_inspect_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Batch target list failures during planning should surface as per-item inspect errors."""
+    source_resolved = _resolved("source")
+    target_resolved = _resolved("target")
+
+    @asynccontextmanager
+    async def _pair(_source: str, _target: str) -> AsyncGenerator[tuple[SimpleNamespace, SimpleNamespace]]:
+        yield source_resolved, target_resolved
+
+    source_items = [
+        {"id": "pipe1", "conf": {"output": "default"}},
+        {"id": "pipe2", "conf": {"output": "default"}},
+    ]
+
+    async def _list_resource(client: object, *_args: object, **_kwargs: object) -> list[dict[str, Any]]:
+        if client is source_resolved.client:
+            return source_items
+        msg = "target collection unavailable"
+        raise RuntimeError(msg)
+
+    create_resource = AsyncMock()
+    monkeypatch.setattr(sync_module, "connect_server_pair", _pair)
+    monkeypatch.setattr(sync_module, "list_resource", _list_resource)
+    monkeypatch.setattr(sync_module, "create_resource", create_resource)
+
+    result = await sync_module.copy_resource_config(
+        "pipelines",
+        "golden.oak",
+        "cribl.cloud",
+        group_id="default",
+        dry_run=False,
+        validate_after=False,
+    )
+
+    assert result["failed_count"] == 2
+    assert result["copied_count"] == 0
+    assert result["items"] == [
+        {
+            "item_id": "pipe1",
+            "action": "failed",
+            "attempted_action": "inspect_target",
+            "error": {"type": "RuntimeError", "message": "target collection unavailable"},
+        },
+        {
+            "item_id": "pipe2",
+            "action": "failed",
+            "attempted_action": "inspect_target",
+            "error": {"type": "RuntimeError", "message": "target collection unavailable"},
+        },
+    ]
+    create_resource.assert_not_awaited()

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import re
@@ -19,6 +20,7 @@ from ..client.cribl_client import ResolvedControlPlane, connect_server_pair
 from .common import HTTP_NOT_FOUND, exception_detail
 from .resource_actions import (
     ResourceKind,
+    ResourceSpec,
     append_resource,
     canonicalize_resource_item,
     create_resource,
@@ -30,11 +32,13 @@ from .resource_actions import (
 
 _MAX_DIFF_PATHS = 25
 _MAX_VALIDATE_RESPONSE_BYTES = 900_000
+_DEFAULT_COPY_CONCURRENCY = 5
 _SELECTOR_TOKEN_RE = re.compile(r"\(|\)|\bAND\b|\bOR\b|\bNOT\b|[^\s()]+", re.IGNORECASE)
 type GroupMatchField = Literal["description", "id", "name", "passthrough"]
 type JsonValue = dict[str, JsonValue] | list[JsonValue] | str | int | float | bool | None
 type CompareKind = ResourceKind | Literal["raw"]
 type ItemPredicate = Callable[[str], bool]
+type CopyInspection = tuple[str, dict[str, Any], dict[str, Any] | None, dict[str, Any]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -745,6 +749,212 @@ def _copy_plan_snapshot(kind: ResourceKind, item: dict[str, Any]) -> dict[str, A
     return snapshot
 
 
+async def _bounded_map[T, R](
+    values: Iterable[T],
+    *,
+    concurrency: int,
+    operation: Callable[[T], Awaitable[R]],
+) -> list[R]:
+    """Run an async operation over values with bounded concurrency, preserving input order."""
+    semaphore = asyncio.Semaphore(concurrency)
+
+    async def _one(value: T) -> R:
+        async with semaphore:
+            return await operation(value)
+
+    return list(await asyncio.gather(*(_one(value) for value in values)))
+
+
+async def _list_scope_items(
+    resolved: ResolvedControlPlane,
+    kind: ResourceKind,
+    *,
+    product: ProductsCore | None = None,
+    group_id: str | None = None,
+    hydrate_lookup_content: bool = False,
+) -> list[dict[str, Any]]:
+    """List items for one resolved control plane using fresh security."""
+    return await list_resource(
+        resolved.client,
+        kind,
+        timeout_ms=resolved.config.timeout_ms,
+        product=product,
+        group_id=group_id,
+        security=await _resolved_security(resolved),
+        hydrate_lookup_content=hydrate_lookup_content,
+    )
+
+
+async def _get_scope_item(
+    resolved: ResolvedControlPlane,
+    kind: ResourceKind,
+    *,
+    item_id: str,
+    product: ProductsCore | None = None,
+    group_id: str | None = None,
+    hydrate_lookup_content: bool = False,
+) -> dict[str, Any]:
+    """Fetch one item for a resolved control plane using fresh security."""
+    return await get_resource(
+        resolved.client,
+        kind,
+        item_id=item_id,
+        timeout_ms=resolved.config.timeout_ms,
+        product=product,
+        group_id=group_id,
+        security=await _resolved_security(resolved),
+        hydrate_lookup_content=hydrate_lookup_content,
+    )
+
+
+async def _inspect_target_item_for_plan(
+    target: ResolvedControlPlane,
+    kind: ResourceKind,
+    *,
+    item_id: str,
+    product: ProductsCore | None = None,
+    group_id: str | None = None,
+) -> tuple[dict[str, Any] | None, Exception | None]:
+    """Fetch one target item for planning, capturing read errors for the reviewed plan."""
+    try:
+        item = await _maybe_get_item(
+            target,
+            kind,
+            item_id=item_id,
+            product=product,
+            group_id=group_id,
+        )
+    except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - include target read failures in the reviewed plan
+        return None, exc
+    return item, None
+
+
+async def _list_target_items_for_plan(
+    target: ResolvedControlPlane,
+    kind: ResourceKind,
+    *,
+    product: ProductsCore | None = None,
+    group_id: str | None = None,
+) -> tuple[list[dict[str, Any]] | None, Exception | None]:
+    """List target items for batch planning without hydrating lookup bodies, capturing read errors."""
+    try:
+        items = await _list_scope_items(
+            target,
+            kind,
+            product=product,
+            group_id=group_id,
+            hydrate_lookup_content=False,
+        )
+    except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - include target read failures in the reviewed plan
+        return None, exc
+    return items, None
+
+
+def _plan_copy_item(
+    kind: ResourceKind,
+    spec: ResourceSpec,
+    *,
+    item_id: str,
+    source_item: dict[str, Any],
+    target_item: dict[str, Any] | None,
+    overwrite: bool,
+    append_routes: bool,
+) -> dict[str, Any]:
+    """Compute the dry-run plan entry for one source/target item pair."""
+    if target_item is None:
+        if spec.supports("create"):
+            return {"item_id": item_id, "action": "would_create"}
+        reason = (
+            "Routes require an existing target route set before they can be updated or appended."
+            if kind == "routes" and spec.supports("update")
+            else f"Create is not supported for resource kind '{kind}'."
+        )
+        return {"item_id": item_id, "action": "unsupported", "reason": reason}
+    if not overwrite:
+        return {
+            "item_id": item_id,
+            "action": "would_skip",
+            "reason": "Target item already exists and overwrite is disabled.",
+        }
+    if kind == "routes" and append_routes:
+        return {"item_id": item_id, "action": "would_append"}
+
+    comparison = _compare_items(kind, item_id, source_item, target_item)
+    if comparison["status"] == "in_sync":
+        return {
+            "item_id": item_id,
+            "action": "would_skip",
+            "reason": "Target item is already semantically in sync.",
+        }
+    return {
+        "item_id": item_id,
+        "action": "would_update",
+        "semantic_changes": _semantic_change_summary(kind, source_item, target_item),
+    }
+
+
+async def _execute_copy_inspection(
+    inspection: CopyInspection,
+    *,
+    target: ResolvedControlPlane,
+    kind: ResourceKind,
+    product: ProductsCore | None,
+    resolved_target_group_id: str | None,
+) -> dict[str, Any]:
+    """Execute one planned copy mutation with per-item failure isolation."""
+    current_item_id, source_item, _target_item, plan_result = inspection
+    planned_action = plan_result.get("action")
+    if planned_action in {"failed", "unsupported"}:
+        return plan_result
+    if planned_action == "would_skip":
+        return {**plan_result, "action": "skipped"}
+
+    attempted_action = str(planned_action).removeprefix("would_")
+    try:
+        if planned_action == "would_create":
+            await create_resource(
+                target.client,
+                kind,
+                item=source_item,
+                timeout_ms=target.config.timeout_ms,
+                product=product,
+                group_id=resolved_target_group_id,
+                security=await _resolved_security(target),
+            )
+            action = "created"
+        elif planned_action == "would_append":
+            await append_resource(
+                target.client,
+                kind,
+                item_id=current_item_id,
+                item=source_item,
+                timeout_ms=target.config.timeout_ms,
+                group_id=_require_resolved_target_group_id(resolved_target_group_id),
+                security=await _resolved_security(target),
+            )
+            action = "appended"
+        else:
+            await update_resource(
+                target.client,
+                kind,
+                item_id=current_item_id,
+                item=source_item,
+                timeout_ms=target.config.timeout_ms,
+                product=product,
+                group_id=resolved_target_group_id,
+                security=await _resolved_security(target),
+            )
+            action = "updated"
+    except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - accumulate per-item failures in batch copy results
+        return _build_failed_copy_result(current_item_id, attempted_action=attempted_action, exc=exc)
+
+    result: dict[str, Any] = {"item_id": current_item_id, "action": action}
+    semantic_changes = plan_result.get("semantic_changes")
+    if isinstance(semantic_changes, dict):
+        result["semantic_changes"] = semantic_changes
+    return result
+
+
 async def validate_resource_sync(
     kind: ResourceKind,
     source_server: str,
@@ -779,33 +989,37 @@ async def validate_resource_sync(
         resolved_source_group_id = group_id
         resolved_target_group_id = effective_target_group
         if spec.scope == "group":
-            source_group = await _resolve_group_selector(
-                source,
-                selector=group_id,
-                product=product,
-            )
-            target_group = await _resolve_group_selector(
-                target,
-                selector=effective_target_group,
-                product=product,
+            source_group, target_group = await asyncio.gather(
+                _resolve_group_selector(
+                    source,
+                    selector=group_id,
+                    product=product,
+                ),
+                _resolve_group_selector(
+                    target,
+                    selector=effective_target_group,
+                    product=product,
+                ),
             )
             resolved_source_group_id = source_group.group_id
             resolved_target_group_id = target_group.group_id
 
         if item_id is not None:
-            source_item = await _maybe_get_item(
-                source,
-                kind,
-                item_id=item_id,
-                product=product,
-                group_id=resolved_source_group_id,
-            )
-            target_item = await _maybe_get_item(
-                target,
-                kind,
-                item_id=item_id,
-                product=product,
-                group_id=resolved_target_group_id,
+            source_item, target_item = await asyncio.gather(
+                _maybe_get_item(
+                    source,
+                    kind,
+                    item_id=item_id,
+                    product=product,
+                    group_id=resolved_source_group_id,
+                ),
+                _maybe_get_item(
+                    target,
+                    kind,
+                    item_id=item_id,
+                    product=product,
+                    group_id=resolved_target_group_id,
+                ),
             )
             item_result = _compare_items(
                 kind,
@@ -835,21 +1049,19 @@ async def validate_resource_sync(
                 }
             )
 
-        source_items = await list_resource(
-            source.client,
-            kind,
-            timeout_ms=source.config.timeout_ms,
-            product=product,
-            group_id=resolved_source_group_id,
-            security=await _resolved_security(source),
-        )
-        target_items = await list_resource(
-            target.client,
-            kind,
-            timeout_ms=target.config.timeout_ms,
-            product=product,
-            group_id=resolved_target_group_id,
-            security=await _resolved_security(target),
+        source_items, target_items = await asyncio.gather(
+            _list_scope_items(
+                source,
+                kind,
+                product=product,
+                group_id=resolved_source_group_id,
+            ),
+            _list_scope_items(
+                target,
+                kind,
+                product=product,
+                group_id=resolved_target_group_id,
+            ),
         )
         source_index = _index_items(source_items)
         target_index = _index_items(target_items)
@@ -941,93 +1153,76 @@ async def copy_resource_config(  # ruff: ignore[complex-structure, too-many-bran
         resolved_source_group_id = group_id
         resolved_target_group_id = effective_target_group
         if spec.scope == "group":
-            source_group = await _resolve_group_selector(source, selector=group_id, product=product)
-            target_group = await _resolve_group_selector(target, selector=effective_target_group, product=product)
+            source_group, target_group = await asyncio.gather(
+                _resolve_group_selector(source, selector=group_id, product=product),
+                _resolve_group_selector(target, selector=effective_target_group, product=product),
+            )
             resolved_source_group_id = source_group.group_id
             resolved_target_group_id = target_group.group_id
 
+        target_items_by_id: dict[str, dict[str, Any]] = {}
+        target_read_error: Exception | None = None
         if item_id is not None:
-            source_item = await get_resource(
-                source.client,
-                kind,
-                item_id=item_id,
-                timeout_ms=source.config.timeout_ms,
-                product=product,
-                group_id=resolved_source_group_id,
-                security=await _resolved_security(source),
-                hydrate_lookup_content=kind == "lookups",
+            source_item, (single_target_item, target_read_error) = await asyncio.gather(
+                _get_scope_item(
+                    source,
+                    kind,
+                    item_id=item_id,
+                    product=product,
+                    group_id=resolved_source_group_id,
+                    hydrate_lookup_content=kind == "lookups",
+                ),
+                _inspect_target_item_for_plan(
+                    target,
+                    kind,
+                    item_id=item_id,
+                    product=product,
+                    group_id=resolved_target_group_id,
+                ),
             )
             source_items = {item_id: source_item}
+            if single_target_item is not None:
+                target_items_by_id[item_id] = single_target_item
         else:
-            source_items = _filter_indexed_items(
-                _index_items(
-                    await list_resource(
-                        source.client,
-                        kind,
-                        timeout_ms=source.config.timeout_ms,
-                        product=product,
-                        group_id=resolved_source_group_id,
-                        security=await _resolved_security(source),
-                        hydrate_lookup_content=kind == "lookups",
-                    )
+            raw_source_items, (raw_target_items, target_read_error) = await asyncio.gather(
+                _list_scope_items(
+                    source,
+                    kind,
+                    product=product,
+                    group_id=resolved_source_group_id,
+                    hydrate_lookup_content=kind == "lookups",
                 ),
-                item_filter,
+                _list_target_items_for_plan(
+                    target,
+                    kind,
+                    product=product,
+                    group_id=resolved_target_group_id,
+                ),
             )
+            source_items = _filter_indexed_items(_index_items(raw_source_items), item_filter)
+            if raw_target_items is not None:
+                target_items_by_id = _index_items(raw_target_items)
 
-        inspections: list[tuple[str, dict[str, Any], dict[str, Any] | None, dict[str, Any]]] = []
+        inspections: list[CopyInspection] = []
         plan_items: list[dict[str, Any]] = []
         for current_item_id, source_item in source_items.items():
             target_item: dict[str, Any] | None = None
-            try:
-                target_item = await _maybe_get_item(
-                    target,
-                    kind,
-                    item_id=current_item_id,
-                    product=product,
-                    group_id=resolved_target_group_id,
-                )
-                if target_item is None:
-                    if spec.supports("create"):
-                        plan_result = {"item_id": current_item_id, "action": "would_create"}
-                    elif kind == "routes" and spec.supports("update"):
-                        plan_result = {
-                            "item_id": current_item_id,
-                            "action": "unsupported",
-                            "reason": "Routes require an existing target route set before they can be updated or appended.",
-                        }
-                    else:
-                        plan_result = {
-                            "item_id": current_item_id,
-                            "action": "unsupported",
-                            "reason": f"Create is not supported for resource kind '{kind}'.",
-                        }
-                elif not overwrite:
-                    plan_result = {
-                        "item_id": current_item_id,
-                        "action": "would_skip",
-                        "reason": "Target item already exists and overwrite is disabled.",
-                    }
-                elif kind == "routes" and append_routes:
-                    plan_result = {"item_id": current_item_id, "action": "would_append"}
-                else:
-                    comparison = _compare_items(kind, current_item_id, source_item, target_item)
-                    if comparison["status"] == "in_sync":
-                        plan_result = {
-                            "item_id": current_item_id,
-                            "action": "would_skip",
-                            "reason": "Target item is already semantically in sync.",
-                        }
-                    else:
-                        plan_result = {
-                            "item_id": current_item_id,
-                            "action": "would_update",
-                            "semantic_changes": _semantic_change_summary(kind, source_item, target_item),
-                        }
-            except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - include target read failures in the reviewed plan
+            if target_read_error is not None:
                 plan_result = _build_failed_copy_result(
                     current_item_id,
                     attempted_action="inspect_target",
-                    exc=exc,
+                    exc=target_read_error,
+                )
+            else:
+                target_item = target_items_by_id.get(current_item_id)
+                plan_result = _plan_copy_item(
+                    kind,
+                    spec,
+                    item_id=current_item_id,
+                    source_item=source_item,
+                    target_item=target_item,
+                    overwrite=overwrite,
+                    append_routes=append_routes,
                 )
 
             inspections.append((current_item_id, source_item, target_item, plan_result))
@@ -1095,61 +1290,20 @@ async def copy_resource_config(  # ruff: ignore[complex-structure, too-many-bran
             )
             raise ValueError(msg)
 
-        item_results: list[dict[str, Any]] = []
-        for current_item_id, source_item, _target_item, plan_result in inspections:
-            planned_action = plan_result.get("action")
-            if planned_action in {"failed", "unsupported"}:
-                item_results.append(plan_result)
-                continue
-            if planned_action == "would_skip":
-                item_results.append({**plan_result, "action": "skipped"})
-                continue
+        async def _execute_one(inspection: CopyInspection) -> dict[str, Any]:
+            return await _execute_copy_inspection(
+                inspection,
+                target=target,
+                kind=kind,
+                product=product,
+                resolved_target_group_id=resolved_target_group_id,
+            )
 
-            attempted_action = str(planned_action).removeprefix("would_")
-            try:
-                if planned_action == "would_create":
-                    await create_resource(
-                        target.client,
-                        kind,
-                        item=source_item,
-                        timeout_ms=target.config.timeout_ms,
-                        product=product,
-                        group_id=resolved_target_group_id,
-                        security=await _resolved_security(target),
-                    )
-                    action = "created"
-                elif planned_action == "would_append":
-                    await append_resource(
-                        target.client,
-                        kind,
-                        item_id=current_item_id,
-                        item=source_item,
-                        timeout_ms=target.config.timeout_ms,
-                        group_id=_require_resolved_target_group_id(resolved_target_group_id),
-                        security=await _resolved_security(target),
-                    )
-                    action = "appended"
-                else:
-                    await update_resource(
-                        target.client,
-                        kind,
-                        item_id=current_item_id,
-                        item=source_item,
-                        timeout_ms=target.config.timeout_ms,
-                        product=product,
-                        group_id=resolved_target_group_id,
-                        security=await _resolved_security(target),
-                    )
-                    action = "updated"
-            except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - accumulate per-item failures in batch copy results
-                item_results.append(_build_failed_copy_result(current_item_id, attempted_action=attempted_action, exc=exc))
-                continue
-
-            result: dict[str, Any] = {"item_id": current_item_id, "action": action}
-            semantic_changes = plan_result.get("semantic_changes")
-            if isinstance(semantic_changes, dict):
-                result["semantic_changes"] = semantic_changes
-            item_results.append(result)
+        item_results = await _bounded_map(
+            inspections,
+            concurrency=_DEFAULT_COPY_CONCURRENCY,
+            operation=_execute_one,
+        )
 
         successful_results = [result for result in item_results if result.get("action") in {"appended", "created", "updated"}]
         if validate_after and successful_results:
