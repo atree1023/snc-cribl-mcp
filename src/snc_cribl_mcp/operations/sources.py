@@ -16,7 +16,6 @@ from cribl_control_plane import CriblControlPlane
 from cribl_control_plane.models.productscore import ProductsCore
 from fastmcp import Context
 
-from ..models.collectors import filter_collector_jobs
 from .common import (
     CollectionContext,
     ProductResult,
@@ -127,6 +126,19 @@ async def _collect_collector_sources(
         result["total_count"] = sum(g.get("count", 0) for g in filtered_groups)
 
     return result
+
+
+def filter_collector_jobs(jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Filter a list of jobs to include only collector sources.
+
+    Args:
+        jobs: List of raw job dictionaries from the API.
+
+    Returns:
+        List of jobs where type is 'collection'.
+
+    """
+    return [job for job in jobs if job.get("type") == "collection"]
 
 
 def _require_collectors_list_method(client: CriblControlPlane) -> CollectorListMethod:
