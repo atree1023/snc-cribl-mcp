@@ -6,9 +6,12 @@ user-friendly error responses.
 
 import json
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
+from cribl_control_plane.errors import ResponseValidationError
+from fastmcp import Context
 from pydantic import BaseModel, ValidationError
 
 from snc_cribl_mcp.operations.validation_errors import (
@@ -21,8 +24,11 @@ from snc_cribl_mcp.operations.validation_errors import (
     _format_json_value,
     _parse_error_location,
     _redact_sensitive_values,
+    format_response_validation_error,
+    format_validation_error_log_message,
     format_validation_error_response,
     parse_validation_error,
+    report_response_validation_error,
 )
 
 
@@ -904,3 +910,101 @@ class TestFormatValidationErrorResponse:
         assert error_entry["object_type"] is None
         # actual_value should not be present when object_index is None
         assert "actual_value" not in error_entry
+
+
+class _StrictGroupItem(BaseModel):
+    """Strict model used to trigger a real Pydantic ValidationError with sensitive input values."""
+
+    id: str
+
+
+class _StrictGroupsBody(BaseModel):
+    items: list[_StrictGroupItem]
+
+
+class _StrictGroupsEnvelope(BaseModel):
+    body: _StrictGroupsBody
+
+
+class TestReportResponseValidationError:
+    """Tests for shared ResponseValidationError formatting and MCP notification redaction."""
+
+    @pytest.mark.asyncio
+    async def test_report_redacts_secrets_from_ctx_error_and_preserves_diagnostics(self) -> None:
+        """MCP error notifications must omit raw secrets while keeping actionable context."""
+        secrets = {
+            "apiKey": "CANARY-APIKEY-111",
+            "password": "CANARY-PASSWORD-222",
+            "token": "CANARY-TOKEN-333",
+            "secret": "CANARY-SECRET-444",
+            "privateKey": "CANARY-PRIVKEY-555",
+        }
+        raw_payload = {"items": [{"type": "tcpjson", **secrets}]}
+        raw_body = json.dumps(raw_payload)
+
+        with pytest.raises(ValidationError) as exc_info:
+            _StrictGroupsEnvelope.model_validate({"body": raw_payload})
+        pydantic_err = exc_info.value
+
+        # Confirm the raw ResponseValidationError string actually contains canary secrets.
+        exc = ResponseValidationError(
+            "Response validation failed",
+            httpx.Response(200, request=httpx.Request("GET", "https://cribl.example/api/v1/products/stream/groups")),
+            pydantic_err,
+            body=raw_body,
+        )
+        exc.__cause__ = pydantic_err
+        assert any(secret_val in str(exc) for secret_val in secrets.values())
+
+        mock_ctx = MagicMock(spec=Context)
+        mock_ctx.error = AsyncMock()
+
+        result = await report_response_validation_error(
+            mock_ctx,
+            exc=exc,
+            resource_type="sources",
+            product="stream",
+            group_id="prod-group",
+        )
+
+        assert result["status"] == "validation_error"
+        assert result["product"] == "stream"
+        assert result["group_id"] == "prod-group"
+        assert result["resource_type"] == "sources"
+        actual_value = result["errors"][0]["actual_value"]
+        assert "[REDACTED]" in actual_value
+
+        mock_ctx.error.assert_awaited_once()
+        logged_message = mock_ctx.error.call_args.args[0]
+        assert "sources" in logged_message
+        assert "stream" in logged_message
+        assert "prod-group" in logged_message
+        assert "id" in logged_message
+        for secret_val in secrets.values():
+            assert secret_val not in logged_message
+            assert secret_val not in actual_value
+
+    def test_format_response_validation_error_handles_non_validation_cause(self) -> None:
+        """Non-ValidationError causes produce a safe default summary without leaking exception text."""
+        exc = ResponseValidationError(
+            "Validation failed with CANARY-RAW-EXC",
+            httpx.Response(200, request=httpx.Request("GET", "https://cribl.example/api/v1/packs")),
+            RuntimeError("CANARY-CAUSE-SECRET"),
+            body='{"apiKey": "CANARY-BODY-SECRET"}',
+        )
+
+        response = format_response_validation_error(
+            exc=exc,
+            resource_type="packs",
+            product="packs",
+            group_id="leader",
+        )
+        log_message = format_validation_error_log_message(response)
+
+        assert response["status"] == "validation_error"
+        assert response["errors"] == []
+        assert "packs" in log_message
+        assert "leader" in log_message
+        assert "CANARY-RAW-EXC" not in log_message
+        assert "CANARY-CAUSE-SECRET" not in log_message
+        assert "CANARY-BODY-SECRET" not in log_message

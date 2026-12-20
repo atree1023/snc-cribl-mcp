@@ -12,6 +12,8 @@ import json
 from dataclasses import dataclass
 from typing import Any, cast
 
+from cribl_control_plane.errors import ResponseValidationError
+from fastmcp import Context
 from pydantic import ValidationError
 
 type JsonValue = dict[str, Any] | list[Any] | str | int | float | bool | None
@@ -517,10 +519,95 @@ def format_validation_error_response(
     }
 
 
+def format_response_validation_error(
+    *,
+    exc: ResponseValidationError,
+    resource_type: str,
+    product: str,
+    group_id: str,
+) -> dict[str, Any]:
+    """Convert an SDK ``ResponseValidationError`` into a redacted response dictionary.
+
+    Args:
+        exc: The ``ResponseValidationError`` raised by the SDK.
+        resource_type: The type of resource being fetched (e.g., "sources").
+        product: The product name (e.g., "stream", "edge", "packs").
+        group_id: The group ID or scope label where the error occurred.
+
+    Returns:
+        A structured ``validation_error`` dictionary with sensitive values redacted.
+
+    """
+    cause = exc.cause
+    body = exc.body if hasattr(exc, "body") else None
+    validation_errors = parse_validation_error(cause) if isinstance(cause, ValidationError) else []
+    return format_validation_error_response(
+        resource_type=resource_type,
+        product=product,
+        group_id=group_id,
+        body=body,
+        validation_errors=validation_errors,
+    )
+
+
+def format_validation_error_log_message(error_response: dict[str, Any]) -> str:
+    """Format a concise, redacted summary message for MCP error notifications.
+
+    Args:
+        error_response: A formatted error response returned by ``format_validation_error_response``.
+
+    Returns:
+        A notification string naming the resource, product, group, and redacted validation summary.
+
+    """
+    product = error_response.get("product", "unknown")
+    group_id = error_response.get("group_id", "unknown")
+    resource_type = error_response.get("resource_type", "resources")
+    summary = error_response.get(
+        "message",
+        f"The Cribl API returned {resource_type} data that the SDK could not validate.",
+    )
+    return f"SDK validation error for {resource_type} in {product} ({group_id}): {summary}"
+
+
+async def report_response_validation_error(
+    ctx: Context,
+    *,
+    exc: ResponseValidationError,
+    resource_type: str,
+    product: str,
+    group_id: str,
+) -> dict[str, Any]:
+    """Format a redacted validation error response and emit a redacted MCP error notification.
+
+    Args:
+        ctx: FastMCP context used to emit the error notification.
+        exc: The ``ResponseValidationError`` raised by the SDK.
+        resource_type: The type of resource being fetched (e.g., "sources").
+        product: The product name (e.g., "stream", "edge").
+        group_id: The group ID or scope label where the error occurred.
+
+    Returns:
+        The structured ``validation_error`` dictionary with sensitive values redacted.
+
+    """
+    error_response = format_response_validation_error(
+        exc=exc,
+        resource_type=resource_type,
+        product=product,
+        group_id=group_id,
+    )
+    await ctx.error(format_validation_error_log_message(error_response))
+    return error_response
+
+
 __all__ = [
     "SDKValidationError",
     "ValidationErrorDetails",
+    "format_response_validation_error",
+    "format_validation_error_log_message",
     "format_validation_error_response",
     "is_sensitive_field_name",
     "parse_validation_error",
+    "report_response_validation_error",
 ]

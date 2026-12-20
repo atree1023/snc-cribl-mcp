@@ -15,7 +15,6 @@ from cribl_control_plane import CriblControlPlane
 from cribl_control_plane.errors import CriblControlPlaneError, ResponseValidationError
 from cribl_control_plane.models.productscore import ProductsCore
 from cribl_control_plane.models.security import Security
-from pydantic import ValidationError
 
 from .common import (
     HTTP_NOT_FOUND,
@@ -35,7 +34,7 @@ from .common import (
 )
 from .config_objects import ConfigObjectKind, extract_config_object_refs
 from .pipeline_api import request_pipelines
-from .validation_errors import format_validation_error_response, parse_validation_error
+from .validation_errors import format_response_validation_error
 
 type GroupMatchField = Literal["description", "id", "name"]
 type PackObjectDetail = Literal["summary", "refs", "full"]
@@ -467,14 +466,11 @@ def _pack_api_error_payload(
 ) -> dict[str, Any]:
     """Convert SDK errors into structured Pack operation payloads."""
     if isinstance(exc, ResponseValidationError):
-        cause = exc.cause
-        validation_errors = parse_validation_error(cause) if isinstance(cause, ValidationError) else []
-        return format_validation_error_response(
+        return format_response_validation_error(
+            exc=exc,
             resource_type=resource_type,
             product="packs",
             group_id=_pack_scope_label(server_url),
-            body=exc.body,
-            validation_errors=validation_errors,
         )
 
     if exc.status_code == HTTP_NOT_FOUND:

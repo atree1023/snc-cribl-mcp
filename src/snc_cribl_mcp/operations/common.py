@@ -19,7 +19,7 @@ import logging
 import unicodedata
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
-from typing import Any, NoReturn, cast
+from typing import Any, cast
 from urllib.parse import quote, unquote
 
 import httpx
@@ -28,13 +28,8 @@ from cribl_control_plane.errors import CriblControlPlaneError, ResponseValidatio
 from cribl_control_plane.models.productscore import ProductsCore
 from cribl_control_plane.models.security import Security
 from fastmcp import Context
-from pydantic import ValidationError
 
-from .validation_errors import (
-    SDKValidationError,
-    format_validation_error_response,
-    parse_validation_error,
-)
+from .validation_errors import SDKValidationError, report_response_validation_error
 
 logger = logging.getLogger("snc_cribl_mcp.operations.common")
 
@@ -485,17 +480,13 @@ async def discover_product_group_ids(coll_ctx: CollectionContext) -> GroupDiscov
             timeout_ms=coll_ctx.timeout_ms,
         )
     except ResponseValidationError as exc:
-        await coll_ctx.ctx.error(f"SDK validation error listing {coll_ctx.product.value} groups: {exc}")
-        cause = exc.cause
-        body = exc.body if hasattr(exc, "body") else None
-        validation_errors = parse_validation_error(cause) if isinstance(cause, ValidationError) else []
         return GroupDiscoveryResult(
-            early_result=format_validation_error_response(
+            early_result=await report_response_validation_error(
+                coll_ctx.ctx,
+                exc=exc,
                 resource_type="groups",
                 product=coll_ctx.product.value,
                 group_id="(listing groups)",
-                body=body,
-                validation_errors=validation_errors,
             )
         )
     except CriblControlPlaneError as exc:
@@ -575,43 +566,6 @@ async def collect_items_via_sdk(
     return build_success_result([], is_grouped=True, groups=group_results)
 
 
-def _handle_response_validation_error(
-    *,
-    exc: ResponseValidationError,
-    resource_type: str,
-    product: str,
-    group_id: str,
-) -> NoReturn:
-    """Handle a ResponseValidationError by raising SDKValidationError.
-
-    Extracts validation error details from the SDK exception and formats them
-    into a user-friendly error response.
-
-    Args:
-        exc: The ResponseValidationError from the SDK.
-        resource_type: The type of resource being fetched (e.g., "sources").
-        product: The product name (e.g., "stream", "edge").
-        group_id: The group ID where the error occurred.
-
-    Raises:
-        SDKValidationError: Always raised with formatted error details.
-
-    """
-    cause = exc.cause
-    body = exc.body if hasattr(exc, "body") else None
-
-    validation_errors = parse_validation_error(cause) if isinstance(cause, ValidationError) else []
-
-    error_response = format_validation_error_response(
-        resource_type=resource_type,
-        product=product,
-        group_id=group_id,
-        body=body,
-        validation_errors=validation_errors,
-    )
-    raise SDKValidationError(error_response) from exc
-
-
 async def _collect_group_items_sdk(
     *,
     coll_ctx: CollectionContext,
@@ -642,15 +596,14 @@ async def _collect_group_items_sdk(
             timeout_ms=coll_ctx.timeout_ms,
         )
     except ResponseValidationError as exc:
-        await coll_ctx.ctx.error(
-            f"SDK validation error for {coll_ctx.resource_type} in {coll_ctx.product.value} group '{group_id}': {exc}"
-        )
-        _handle_response_validation_error(
+        error_response = await report_response_validation_error(
+            coll_ctx.ctx,
             exc=exc,
             resource_type=coll_ctx.resource_type,
             product=coll_ctx.product.value,
             group_id=group_id,
         )
+        raise SDKValidationError(error_response) from exc
     except CriblControlPlaneError as exc:
         if exc.status_code == HTTP_NOT_FOUND:
             await coll_ctx.ctx.warning(
