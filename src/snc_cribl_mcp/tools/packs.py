@@ -11,6 +11,7 @@ from cribl_control_plane.models.security import Security
 from fastmcp import Context, FastMCP
 
 from ..operations.packs import (
+    PackSecurityPolicy,
     PackUpdateRequest,
     PackUpgradeOptions,
     collect_packs,
@@ -20,6 +21,8 @@ from ..operations.packs import (
     resolve_pack_group_scope,
     update_pack,
     upload_pack,
+    validate_pack_install_request,
+    validate_pack_update_request,
 )
 from .common import resolve_tool_deps
 from .params import (
@@ -42,7 +45,11 @@ from .params import (
 )
 from .sync_common import ProductName, parse_product
 
-type PackOperation = Callable[[CriblControlPlane, int, str | None, Security], Awaitable[dict[str, Any]]]
+type PackOperation = Callable[
+    [CriblControlPlane, int, str | None, Security, PackSecurityPolicy],
+    Awaitable[dict[str, Any]],
+]
+type PackPreflightValidator = Callable[[PackSecurityPolicy], None]
 
 _PACK_SCOPE_DESCRIPTION = (
     'For distributed environments, pass both product="stream" or product="edge" and a group selector. '
@@ -61,14 +68,23 @@ class PackToolCall:
     section_name: str
     product: ProductName
     group: str | None
+    preflight_validator: PackPreflightValidator | None = None
 
 
-def _validation_error_payload(message: str) -> dict[str, Any]:
+def _pack_security_policy(deps: SimpleNamespace) -> PackSecurityPolicy:
+    """Build a PackSecurityPolicy from the resolved server configuration."""
+    return PackSecurityPolicy(
+        allow_custom_functions=bool(getattr(deps.config, "allow_custom_pack_functions", False)),
+        allowed_source_hosts=tuple(getattr(deps.config, "allowed_pack_source_hosts", ())),
+    )
+
+
+def _validation_error_payload(message: str, *, error_type: str = "ValueError") -> dict[str, Any]:
     """Build a structured validation error payload for Pack tool input issues."""
     return {
         "status": "validation_error",
         "message": message,
-        "error_type": "ValueError",
+        "error_type": error_type,
     }
 
 
@@ -109,6 +125,7 @@ async def _run_pack_operation(
     await ctx.info(call.log_message)
 
     resolved_deps = resolve_tool_deps(deps, call.server)
+    policy = _pack_security_policy(resolved_deps)
     validation_payload = _validate_requested_scope(call)
     if validation_payload is not None:
         return _build_pack_response(
@@ -116,6 +133,16 @@ async def _run_pack_operation(
             section_name=call.section_name,
             payload=validation_payload,
         )
+
+    if call.preflight_validator is not None:
+        try:
+            call.preflight_validator(policy)
+        except (TypeError, ValueError) as exc:
+            return _build_pack_response(
+                resolved_deps,
+                section_name=call.section_name,
+                payload=_validation_error_payload(str(exc), error_type=type(exc).__name__),
+            )
 
     security = await resolved_deps.token_manager.get_security()
     scope: dict[str, str | None] | None = None
@@ -131,9 +158,9 @@ async def _run_pack_operation(
                 )
                 server_url = resolved_scope.server_url
                 scope = resolved_scope.as_dict()
-            payload = await call.operation(client, resolved_deps.config.timeout_ms, server_url, security)
-    except ValueError as exc:
-        payload = _validation_error_payload(str(exc))
+            payload = await call.operation(client, resolved_deps.config.timeout_ms, server_url, security, policy)
+    except (TypeError, ValueError) as exc:
+        payload = _validation_error_payload(str(exc), error_type=type(exc).__name__)
 
     return _build_pack_response(
         resolved_deps,
@@ -171,6 +198,7 @@ def register(app: FastMCP, *, deps: SimpleNamespace) -> None:  # ruff: ignore[co
             timeout_ms: int,
             server_url: str | None,
             security: Security,  # ruff: ignore[unused-function-parameter]
+            policy: PackSecurityPolicy,  # ruff: ignore[unused-function-parameter]
         ) -> dict[str, Any]:
             return await collect_packs(client, timeout_ms=timeout_ms, with_=with_, server_url=server_url)
 
@@ -218,6 +246,7 @@ def register(app: FastMCP, *, deps: SimpleNamespace) -> None:  # ruff: ignore[co
             timeout_ms: int,
             server_url: str | None,
             security: Security,
+            policy: PackSecurityPolicy,  # ruff: ignore[unused-function-parameter]
         ) -> dict[str, Any]:
             return await get_pack(
                 client,
@@ -249,8 +278,10 @@ def register(app: FastMCP, *, deps: SimpleNamespace) -> None:  # ruff: ignore[co
         name="install_pack",
         description=(
             "Install a Cribl Pack. Pass the SDK Pack request body as JSON, such as an id for an empty Pack, "
-            "a source URL, git+ repository URL, or an uploaded source returned by upload_pack. "
-            "Validate remote sources before invoking this tool because Cribl will fetch and install that content. "
+            "an https:// or git+https:// remote URL pointing to a public host (or an operator-allowlisted host "
+            "in config.toml), or an uploaded source identifier returned by upload_pack. Disallowed schemes, "
+            "embedded credentials, and non-public IP ranges are rejected. allowCustomFunctions defaults to false "
+            "and true is rejected unless allow_custom_pack_functions = true is configured in config.toml. "
             f"{_PACK_SCOPE_DESCRIPTION}"
         ),
         annotations={
@@ -267,13 +298,23 @@ def register(app: FastMCP, *, deps: SimpleNamespace) -> None:  # ruff: ignore[co
         product: PackProduct = "stream",
         group: PackGroup = None,
     ) -> dict[str, Any]:
+        def _preflight(policy: PackSecurityPolicy) -> None:
+            validate_pack_install_request(request, policy=policy)
+
         async def _operation(
             client: CriblControlPlane,
             timeout_ms: int,
             server_url: str | None,
             security: Security,  # ruff: ignore[unused-function-parameter]
+            policy: PackSecurityPolicy,
         ) -> dict[str, Any]:
-            return await install_pack(client, timeout_ms=timeout_ms, request=request, server_url=server_url)
+            return await install_pack(
+                client,
+                timeout_ms=timeout_ms,
+                request=request,
+                server_url=server_url,
+                policy=policy,
+            )
 
         return await _run_pack_operation(
             ctx,
@@ -285,6 +326,7 @@ def register(app: FastMCP, *, deps: SimpleNamespace) -> None:  # ruff: ignore[co
                 section_name="install",
                 product=product,
                 group=group,
+                preflight_validator=_preflight,
             ),
         )
 
@@ -314,6 +356,7 @@ def register(app: FastMCP, *, deps: SimpleNamespace) -> None:  # ruff: ignore[co
             timeout_ms: int,
             server_url: str | None,
             security: Security,  # ruff: ignore[unused-function-parameter]
+            policy: PackSecurityPolicy,  # ruff: ignore[unused-function-parameter]
         ) -> dict[str, Any]:
             return await upload_pack(client, timeout_ms=timeout_ms, file_path=file_path, server_url=server_url)
 
@@ -332,7 +375,13 @@ def register(app: FastMCP, *, deps: SimpleNamespace) -> None:  # ruff: ignore[co
 
     @app.tool(
         name="update_pack",
-        description=f"Upgrade an installed Cribl Pack from a source URL or uploaded source ID. {_PACK_SCOPE_DESCRIPTION}",
+        description=(
+            "Upgrade an installed Cribl Pack from a validated https:// or git+https:// URL pointing to a public "
+            "host (or an operator-allowlisted host in config.toml), or an uploaded source identifier returned by "
+            "upload_pack. Disallowed schemes, embedded credentials, and non-public IP ranges are rejected. "
+            "allow_custom_functions defaults to false and true is rejected unless allow_custom_pack_functions = true "
+            f"is configured in config.toml. {_PACK_SCOPE_DESCRIPTION}"
+        ),
         annotations={
             "title": "Upgrade Pack",
             "readOnlyHint": False,
@@ -351,25 +400,32 @@ def register(app: FastMCP, *, deps: SimpleNamespace) -> None:  # ruff: ignore[co
         minor: PackMinor = None,
         spec: PackSpec = None,
     ) -> dict[str, Any]:
+        update_request = PackUpdateRequest(
+            source=source,
+            options=PackUpgradeOptions(
+                allow_custom_functions=allow_custom_functions,
+                minor=minor,
+                spec=spec,
+            ),
+        )
+
+        def _preflight(policy: PackSecurityPolicy) -> None:
+            validate_pack_update_request(pack_id=pack_id, request=update_request, policy=policy)
+
         async def _operation(
             client: CriblControlPlane,
             timeout_ms: int,
             server_url: str | None,
             security: Security,  # ruff: ignore[unused-function-parameter]
+            policy: PackSecurityPolicy,
         ) -> dict[str, Any]:
             return await update_pack(
                 client,
                 timeout_ms=timeout_ms,
                 pack_id=pack_id,
                 server_url=server_url,
-                request=PackUpdateRequest(
-                    source=source,
-                    options=PackUpgradeOptions(
-                        allow_custom_functions=allow_custom_functions,
-                        minor=minor,
-                        spec=spec,
-                    ),
-                ),
+                request=update_request,
+                policy=policy,
             )
 
         return await _run_pack_operation(
@@ -382,6 +438,7 @@ def register(app: FastMCP, *, deps: SimpleNamespace) -> None:  # ruff: ignore[co
                 section_name="update",
                 product=product,
                 group=group,
+                preflight_validator=_preflight,
             ),
         )
 
@@ -407,6 +464,7 @@ def register(app: FastMCP, *, deps: SimpleNamespace) -> None:  # ruff: ignore[co
             timeout_ms: int,
             server_url: str | None,
             security: Security,  # ruff: ignore[unused-function-parameter]
+            policy: PackSecurityPolicy,  # ruff: ignore[unused-function-parameter]
         ) -> dict[str, Any]:
             return await delete_pack(client, timeout_ms=timeout_ms, pack_id=pack_id, server_url=server_url)
 

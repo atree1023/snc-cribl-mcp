@@ -452,12 +452,35 @@ class CriblConfig(BaseModel):
     verify_ssl: bool = True
     timeout_ms: int = Field(default=10000, ge=1000, le=600000)
     server_name: str | None = None
+    allow_custom_pack_functions: bool = False
+    allowed_pack_source_hosts: tuple[str, ...] = ()
 
     @field_validator("base_url", mode="before")
     @classmethod
     def _normalize_url(cls, value: str) -> str:
         """Normalize the base URL and ensure /api/v1 is present."""
         return _normalize_base_url(value)
+
+    @field_validator("allowed_pack_source_hosts", mode="before")
+    @classmethod
+    def _normalize_allowed_pack_source_hosts(cls, value: object) -> tuple[str, ...]:
+        """Normalize operator-configured Pack source host allowlist entries."""
+        if value is None:
+            return ()
+        if isinstance(value, str) or not isinstance(value, (list, tuple)):
+            msg = "allowed_pack_source_hosts must be a list of hostnames, wildcards, IPs, or CIDRs."
+            raise ValueError(msg)  # ruff: ignore[type-check-without-type-error]
+        normalized: list[str] = []
+        for entry in value:
+            if not isinstance(entry, str):
+                msg = "Each allowed_pack_source_hosts entry must be a string."
+                raise ValueError(msg)  # ruff: ignore[type-check-without-type-error]
+            cleaned = entry.strip().rstrip(".").lower()
+            if not cleaned or "://" in cleaned or any(ch.isspace() for ch in cleaned) or "@" in cleaned:
+                msg = f"Invalid allowed_pack_source_hosts entry '{entry}'."
+                raise ValueError(msg)
+            normalized.append(cleaned)
+        return tuple(dict.fromkeys(normalized))
 
     @model_validator(mode="after")
     def _validate_credentials(self) -> CriblConfig:

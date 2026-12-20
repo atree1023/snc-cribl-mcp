@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import textwrap
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import pytest
 from pydantic import ValidationError
@@ -625,3 +625,59 @@ def test_invalid_job_poll_interval_is_rejected(monkeypatch: pytest.MonkeyPatch, 
     monkeypatch.setattr(config_module, "_load_config_sections", lambda: ({"job_poll_interval_seconds": configured}, {}))
     with pytest.raises((ValueError, TypeError), match="job_poll_interval_seconds"):
         config_module.job_poll_interval_seconds()
+
+
+def test_pack_security_policy_config_defaults_and_overrides(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pack security options should default safely and merge [defaults] with per-server overrides."""
+    config_path = tmp_path / "config.toml"
+    _write_config(
+        config_path,
+        """
+        [defaults]
+        allowed_pack_source_hosts = ["Artifacts.Internal.Local.", "10.20.0.0/16", "artifacts.internal.local"]
+
+        [alpha]
+        url = "https://alpha.example.com"
+        username = "user"
+        password = "pass"
+
+        [beta]
+        url = "https://beta.example.com"
+        username = "user"
+        password = "pass"
+        allow_custom_pack_functions = true
+        allowed_pack_source_hosts = ["*.corp.internal"]
+        """,
+    )
+    monkeypatch.setattr(config_module, "CONFIG_PATH", config_path)
+    config_module.clear_config_cache()
+
+    alpha = CriblConfig.resolve("alpha")
+    beta = CriblConfig.resolve("beta")
+
+    assert alpha.allow_custom_pack_functions is False
+    assert alpha.allowed_pack_source_hosts == ("artifacts.internal.local", "10.20.0.0/16")
+    assert beta.allow_custom_pack_functions is True
+    assert beta.allowed_pack_source_hosts == ("*.corp.internal",)
+
+
+@pytest.mark.parametrize(
+    "bad_hosts",
+    [
+        "artifacts.internal.local",
+        [123],
+        [""],
+        ["https://artifacts.internal.local"],
+        ["bad host"],
+        ["user@artifacts.internal.local"],
+    ],
+)
+def test_invalid_allowed_pack_source_hosts_is_rejected(bad_hosts: object) -> None:
+    """Malformed allowed_pack_source_hosts values should fail model validation."""
+    with pytest.raises(ValidationError):
+        CriblConfig(
+            url="https://cribl.example.com",
+            username="user",
+            password="pass",
+            allowed_pack_source_hosts=cast("Any", bad_hosts),
+        )

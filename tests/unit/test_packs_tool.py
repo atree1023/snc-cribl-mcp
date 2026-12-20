@@ -1,5 +1,6 @@
 """Unit tests for Pack MCP tool wrappers."""
 
+import socket
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,9 +11,10 @@ import httpx
 import pytest
 from cribl_control_plane.models.productscore import ProductsCore
 from cribl_control_plane.models.security import Security
-from fastmcp import Context
+from fastmcp import Client, Context, FastMCP
 
 from snc_cribl_mcp.config import CriblConfig
+from snc_cribl_mcp.operations import packs as packs_ops
 from snc_cribl_mcp.tools.packs import register as register_pack_tools
 
 
@@ -22,6 +24,7 @@ class _FakeApp:
     def __init__(self) -> None:
         self.tools: dict[str, Callable[..., Awaitable[dict[str, Any]]]] = {}
         self.annotations: dict[str, dict[str, Any] | None] = {}
+        self.descriptions: dict[str, str] = {}
 
     def tool(
         self,
@@ -33,7 +36,7 @@ class _FakeApp:
         """Register a tool by name and return a decorator that captures the function."""
 
         def _decorator(func: Callable[..., Awaitable[dict[str, Any]]]) -> Callable[..., Awaitable[dict[str, Any]]]:
-            _ = description
+            self.descriptions[name] = description
             self.tools[name] = func
             self.annotations[name] = annotations
             return func
@@ -71,8 +74,13 @@ def mock_ctx() -> Context:
 
 
 @pytest.fixture
-def deps() -> SimpleNamespace:
+def deps(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     """Return dependencies with a fake Pack-capable client."""
+    monkeypatch.setattr(
+        packs_ops.socket,
+        "getaddrinfo",
+        lambda _host, port, **_kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))],
+    )
     config = CriblConfig(
         url="https://cribl.example.com/api/v1",
         username="user",
@@ -230,13 +238,20 @@ async def test_pack_mutation_tools_forward_arguments(
     mock_ctx: Context,
     tmp_path: Path,
 ) -> None:
-    """Mutating Pack tools should forward tool arguments to the SDK operations."""
+    """Mutating Pack tools should forward validated tool arguments to the SDK operations."""
     pack_file = tmp_path / "uploaded.crbl"
     pack_file.write_bytes(b"pack")
+    deps.config = CriblConfig(
+        url="https://cribl.example.com/api/v1",
+        username="user",
+        password="pass",
+        allow_custom_pack_functions=True,
+    )
+    deps.resolve_config.return_value = deps.config
     app = _FakeApp()
     register_pack_tools(app, deps=deps)  # ty: ignore[invalid-argument-type]
 
-    install_result = await app.tools["install_pack"](mock_ctx, request={"source": "git+repo"})
+    install_result = await app.tools["install_pack"](mock_ctx, request={"source": "uploaded.crbl"})
     upload_result = await app.tools["upload_pack"](mock_ctx, file_path=str(pack_file))
     update_result = await app.tools["update_pack"](
         mock_ctx,
@@ -246,7 +261,10 @@ async def test_pack_mutation_tools_forward_arguments(
     )
     delete_result = await app.tools["delete_pack"](mock_ctx, pack_id="cribl-duo")
 
-    deps.client.packs.install_async.assert_awaited_once_with(request={"source": "git+repo"}, timeout_ms=10000)
+    deps.client.packs.install_async.assert_awaited_once_with(
+        request={"source": "uploaded.crbl", "allow_custom_functions": False},
+        timeout_ms=10000,
+    )
     deps.client.packs.upload_async.assert_awaited_once()
     deps.client.packs.update_async.assert_awaited_once_with(
         id="cribl-duo",
@@ -267,6 +285,13 @@ async def test_pack_mutation_tools_support_distributed_group_scope(
     mock_ctx: Context,
 ) -> None:
     """Mutating Pack tools should forward resolved group-scoped server URLs."""
+    deps.config = CriblConfig(
+        url="https://cribl.example.com/api/v1",
+        username="user",
+        password="pass",
+        allow_custom_pack_functions=True,
+    )
+    deps.resolve_config.return_value = deps.config
     app = _FakeApp()
     register_pack_tools(app, deps=deps)  # ty: ignore[invalid-argument-type]
 
@@ -362,3 +387,71 @@ async def test_pack_tool_rejects_product_without_group(deps: SimpleNamespace, mo
     assert result["packs"]["status"] == "validation_error"
     assert "product is only used when group is provided" in result["packs"]["message"]
     deps.client.packs.list_async.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_pack_tool_descriptions_document_enforced_source_and_custom_function_rules(
+    deps: SimpleNamespace,
+) -> None:
+    """install_pack and update_pack descriptions should document the enforced security rules."""
+    app = _FakeApp()
+    register_pack_tools(app, deps=deps)  # ty: ignore[invalid-argument-type]
+
+    for name in ("install_pack", "update_pack"):
+        description = app.descriptions[name]
+        assert "https://" in description
+        assert "git+https://" in description
+        assert "allow_custom_pack_functions = true" in description
+
+
+@pytest.mark.asyncio
+async def test_install_and_update_pack_reject_disallowed_sources_without_contacting_leader(
+    deps: SimpleNamespace,
+) -> None:
+    """Disallowed Pack sources and custom functions must return validation_error with zero leader requests."""
+    app = FastMCP("test-packs")
+    register_pack_tools(app, deps=deps)
+
+    async with Client(app) as client:
+        install_result = await client.call_tool(
+            "install_pack",
+            {
+                "server": "local",
+                "request": {
+                    "source": "http://169.254.169.254/latest/meta-data/inert-pack.crbl",
+                    "allowCustomFunctions": True,
+                },
+            },
+        )
+        update_result = await client.call_tool(
+            "update_pack",
+            {
+                "server": "local",
+                "pack_id": "inert-pack",
+                "source": "file:///tmp/inert-pack.crbl",
+                "allow_custom_functions": True,
+            },
+        )
+        loopback_result = await client.call_tool(
+            "install_pack",
+            {
+                "server": "local",
+                "request": {"source": "https://127.0.0.1:9999/inert-pack.crbl"},
+            },
+        )
+        custom_fn_result = await client.call_tool(
+            "install_pack",
+            {
+                "server": "local",
+                "request": {"source": "uploaded.crbl", "allowCustomFunctions": True},
+            },
+        )
+
+    assert cast("dict[str, Any]", install_result.data)["install"]["status"] == "validation_error"
+    assert cast("dict[str, Any]", update_result.data)["update"]["status"] == "validation_error"
+    assert cast("dict[str, Any]", loopback_result.data)["install"]["status"] == "validation_error"
+    assert cast("dict[str, Any]", custom_fn_result.data)["install"]["status"] == "validation_error"
+    deps.token_manager.get_security.assert_not_awaited()
+    deps.create_cp.assert_not_called()
+    deps.client.packs.install_async.assert_not_awaited()
+    deps.client.packs.update_async.assert_not_awaited()

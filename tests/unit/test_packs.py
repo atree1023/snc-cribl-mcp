@@ -1,5 +1,6 @@
 """Unit tests for top-level Pack operations."""
 
+import socket
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -248,6 +249,11 @@ def mock_client(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
         return await client.packs.pipelines.list_async(**kwargs)
 
     monkeypatch.setattr(packs, "request_pipelines", pipeline_transport)
+
+    def _public_getaddrinfo(host: str, port: int, **_kwargs: object) -> list[tuple[object, ...]]:
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+    monkeypatch.setattr(packs.socket, "getaddrinfo", _public_getaddrinfo)
     return client
 
 
@@ -826,7 +832,7 @@ async def test_upload_pack_rejects_non_crbl_file(mock_client: MagicMock, tmp_pat
 
 @pytest.mark.asyncio
 async def test_update_pack_forwards_upgrade_options(mock_client: MagicMock) -> None:
-    """Pack upgrade should forward optional SDK upgrade flags."""
+    """Pack upgrade should forward optional SDK upgrade flags when explicitly permitted by policy."""
     result = await packs.update_pack(
         mock_client,
         timeout_ms=1234,
@@ -840,6 +846,7 @@ async def test_update_pack_forwards_upgrade_options(mock_client: MagicMock) -> N
                 spec="2.0.0",
             ),
         ),
+        policy=packs.PackSecurityPolicy(allow_custom_functions=True),
     )
 
     mock_client.packs.update_async.assert_awaited_once_with(
@@ -856,7 +863,7 @@ async def test_update_pack_forwards_upgrade_options(mock_client: MagicMock) -> N
 
 @pytest.mark.asyncio
 async def test_update_pack_omits_unset_upgrade_options(mock_client: MagicMock) -> None:
-    """Pack upgrade should avoid forwarding optional fields that callers did not set."""
+    """Pack upgrade should default allow_custom_functions to False and omit other unset options."""
     result = await packs.update_pack(
         mock_client,
         timeout_ms=1234,
@@ -867,6 +874,7 @@ async def test_update_pack_omits_unset_upgrade_options(mock_client: MagicMock) -
     mock_client.packs.update_async.assert_awaited_once_with(
         id="cribl-duo",
         source="https://example.com/cribl-duo.crbl",
+        allow_custom_functions=False,
         timeout_ms=1234,
     )
     assert result["items"] == [{"id": "cribl-duo", "source": "git+repo"}]
@@ -914,3 +922,196 @@ async def test_resolve_pack_group_scope_rejects_blank_missing_and_idless_matches
     mock_client.groups.list_async = AsyncMock(return_value=MagicMock(items=[group_model]))
     with pytest.raises(ValueError, match="did not include an id"):
         await packs.resolve_pack_group_scope(mock_client, product=ProductsCore.STREAM, group="Nameless", timeout_ms=1234)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "cribl-duo-1.0.0.crbl",
+        "uploaded.crbl",
+        "pack_name-1.2.3+build1.crbl",
+        "https://example.com/packs/cribl-duo.crbl",
+        "git+https://github.com/criblpacks/cribl-duo-rest-io",
+    ],
+)
+def test_validate_pack_source_allows_uploaded_ids_and_public_https_urls(
+    monkeypatch: pytest.MonkeyPatch,
+    source: str,
+) -> None:
+    """Safe uploaded Pack identifiers and public https/git+https URLs should pass validation."""
+    monkeypatch.setattr(
+        packs.socket,
+        "getaddrinfo",
+        lambda _host, port, **_kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))],
+    )
+    assert packs.validate_pack_source(source) == source
+
+
+@pytest.mark.parametrize(
+    ("source", "match"),
+    [
+        ("file:///tmp/inert-pack.crbl", "Unsupported Pack source URL scheme"),
+        ("http://example.com/pack.crbl", "Unsupported Pack source URL scheme"),
+        ("http://169.254.169.254/latest/meta-data/inert-pack.crbl", "Unsupported Pack source URL scheme"),
+        ("ftp://example.com/pack.crbl", "Unsupported Pack source URL scheme"),
+        ("git+ssh://git@github.com/org/repo.git", "Unsupported Pack source URL scheme"),
+        ("git+repo", "Unsupported Pack source URL scheme"),
+        ("https://user:pass@example.com/pack.crbl", "embedded credentials"),
+        ("git+https://token@github.com/org/repo", "embedded credentials"),
+        ("https:///missing-host/pack.crbl", "hostname is required"),
+        ("https://localhost/pack.crbl", "not allowed"),
+        ("https://sub.localhost/pack.crbl", "not allowed"),
+        ("https://127.0.0.1/pack.crbl", "disallowed non-public IP"),
+        ("https://[::1]/pack.crbl", "disallowed non-public IP"),
+        ("https://10.0.0.5/pack.crbl", "disallowed non-public IP"),
+        ("https://172.16.0.1/pack.crbl", "disallowed non-public IP"),
+        ("https://192.168.1.10/pack.crbl", "disallowed non-public IP"),
+        ("https://169.254.169.254/latest/meta-data/", "disallowed non-public IP"),
+        ("https://[fe80::1]/pack.crbl", "disallowed non-public IP"),
+        ("https://[::ffff:169.254.169.254]/pack.crbl", "disallowed non-public IP"),
+        ("https://224.0.0.1/pack.crbl", "disallowed non-public IP"),
+        ("https://0.0.0.0/pack.crbl", "disallowed non-public IP"),
+        ("https://100.64.0.1/pack.crbl", "disallowed non-public IP"),
+        ("../escape.crbl", "Invalid Pack source"),
+        ("dir/pack.crbl", "Invalid Pack source"),
+        (r"dir\pack.crbl", "Invalid Pack source"),
+        ("-flag.crbl", "Invalid Pack source"),
+        ("   ", "must not be blank"),
+        ("pack.crbl\n", "whitespace or control"),
+    ],
+)
+def test_validate_pack_source_rejects_disallowed_sources(source: str, match: str) -> None:
+    """Disallowed schemes, credentials, non-public IPs, and path traversal must be rejected."""
+    with pytest.raises(ValueError, match=match):
+        packs.validate_pack_source(source)
+
+
+def test_validate_pack_source_rejects_non_string_and_dns_failures(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Non-string sources, DNS resolution failures, and private DNS answers must fail cleanly."""
+    with pytest.raises(TypeError, match="must be a string"):
+        packs.validate_pack_source(123)
+
+    def _raise_gaierror(_host: str, _port: int, **_kwargs: object) -> list[tuple[object, ...]]:
+        msg = "Name or service not known"
+        raise socket.gaierror(msg)
+
+    monkeypatch.setattr(packs.socket, "getaddrinfo", _raise_gaierror)
+    with pytest.raises(ValueError, match="Could not resolve Pack source host"):
+        packs.validate_pack_source("https://missing.example.invalid/pack.crbl")
+
+    monkeypatch.setattr(packs.socket, "getaddrinfo", lambda _host, _port, **_kwargs: [])
+    with pytest.raises(ValueError, match="did not resolve to any IP address"):
+        packs.validate_pack_source("https://empty.example.invalid/pack.crbl")
+
+    monkeypatch.setattr(
+        packs.socket,
+        "getaddrinfo",
+        lambda _host, port, **_kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", port))],
+    )
+    with pytest.raises(ValueError, match="disallowed non-public IP"):
+        packs.validate_pack_source("https://rebind.example.com/pack.crbl")
+
+
+def test_validate_pack_source_respects_operator_allowlist(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Operator-configured allowed_source_hosts should permit explicit internal hosts and CIDRs."""
+    policy = packs.PackSecurityPolicy(
+        allowed_source_hosts=("artifacts.internal.local", "*.corp.internal", "10.20.0.0/16"),
+    )
+
+    assert packs.validate_pack_source("https://artifacts.internal.local/pack.crbl", policy=policy) == (
+        "https://artifacts.internal.local/pack.crbl"
+    )
+    assert packs.validate_pack_source("git+https://packs.corp.internal/org/repo", policy=policy) == (
+        "git+https://packs.corp.internal/org/repo"
+    )
+    assert packs.validate_pack_source("https://10.20.1.5/pack.crbl", policy=policy) == "https://10.20.1.5/pack.crbl"
+
+    monkeypatch.setattr(
+        packs.socket,
+        "getaddrinfo",
+        lambda _host, port, **_kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.20.9.9", port))],
+    )
+    assert packs.validate_pack_source("https://internal-alias.example/pack.crbl", policy=policy) == (
+        "https://internal-alias.example/pack.crbl"
+    )
+
+    with pytest.raises(ValueError, match="Unsupported Pack source URL scheme"):
+        packs.validate_pack_source("http://artifacts.internal.local/pack.crbl", policy=policy)
+    with pytest.raises(ValueError, match="embedded credentials"):
+        packs.validate_pack_source("https://user:pass@artifacts.internal.local/pack.crbl", policy=policy)
+
+
+@pytest.mark.asyncio
+async def test_install_pack_enforces_allow_custom_functions_and_empty_pack(mock_client: MagicMock) -> None:
+    """install_pack should default allow_custom_functions to False, normalize camelCase, and reject True by default."""
+    await packs.install_pack(mock_client, timeout_ms=1234, request={"id": "empty-pack"})
+    mock_client.packs.install_async.assert_awaited_once_with(
+        request={"id": "empty-pack", "allow_custom_functions": False},
+        timeout_ms=1234,
+    )
+
+    mock_client.packs.install_async.reset_mock()
+    await packs.install_pack(
+        mock_client,
+        timeout_ms=1234,
+        request={"source": "uploaded.crbl", "allowCustomFunctions": False},
+    )
+    mock_client.packs.install_async.assert_awaited_once_with(
+        request={"source": "uploaded.crbl", "allow_custom_functions": False},
+        timeout_ms=1234,
+    )
+
+    mock_client.packs.install_async.reset_mock()
+    with pytest.raises(ValueError, match="Custom JavaScript functions in Packs are disabled by default"):
+        await packs.install_pack(
+            mock_client,
+            timeout_ms=1234,
+            request={"source": "uploaded.crbl", "allowCustomFunctions": True},
+        )
+    with pytest.raises(ValueError, match="Conflicting values"):
+        await packs.install_pack(
+            mock_client,
+            timeout_ms=1234,
+            request={"source": "uploaded.crbl", "allowCustomFunctions": True, "allow_custom_functions": False},
+        )
+    with pytest.raises(TypeError, match="allowCustomFunctions must be a boolean"):
+        await packs.install_pack(
+            mock_client,
+            timeout_ms=1234,
+            request={"source": "uploaded.crbl", "allowCustomFunctions": "true"},
+        )
+    mock_client.packs.install_async.assert_not_awaited()
+
+    await packs.install_pack(
+        mock_client,
+        timeout_ms=1234,
+        request={"source": "uploaded.crbl", "allowCustomFunctions": True},
+        policy=packs.PackSecurityPolicy(allow_custom_functions=True),
+    )
+    mock_client.packs.install_async.assert_awaited_once_with(
+        request={"source": "uploaded.crbl", "allow_custom_functions": True},
+        timeout_ms=1234,
+    )
+
+
+@pytest.mark.asyncio
+async def test_update_pack_rejects_disallowed_source_and_custom_functions(mock_client: MagicMock) -> None:
+    """update_pack should reject disallowed sources and unauthorized custom functions before SDK calls."""
+    with pytest.raises(ValueError, match="Unsupported Pack source URL scheme"):
+        await packs.update_pack(
+            mock_client,
+            timeout_ms=1234,
+            pack_id="cribl-duo",
+            request=packs.PackUpdateRequest(source="file:///tmp/inert-pack.crbl"),
+        )
+    with pytest.raises(ValueError, match="Custom JavaScript functions in Packs are disabled by default"):
+        await packs.update_pack(
+            mock_client,
+            timeout_ms=1234,
+            pack_id="cribl-duo",
+            request=packs.PackUpdateRequest(
+                source="uploaded.crbl",
+                options=packs.PackUpgradeOptions(allow_custom_functions=True),
+            ),
+        )
+    mock_client.packs.update_async.assert_not_awaited()
