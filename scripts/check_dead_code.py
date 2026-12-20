@@ -67,7 +67,6 @@ LEGACY_DEAD_CODE_BASELINE: frozenset[str] = frozenset(
         "snc_cribl_mcp.models.collectors.parse_collector_conf",
         "snc_cribl_mcp.models.collectors.parse_saved_job",
         "snc_cribl_mcp.models.collectors.serialize_saved_job",
-        "snc_cribl_mcp.models.pipeline_functions",
         "snc_cribl_mcp.operations.common.HasItemsCount",
         "snc_cribl_mcp.operations.config_manifest.ManifestOperation",
         "snc_cribl_mcp.operations.resource_actions.build_sdk_capability_matrix",

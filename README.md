@@ -589,8 +589,7 @@ snc-cribl-mcp/
 │   ├── models/           # Pydantic models for Cribl data structures
 │   │   ├── collectors.py     # Typed models for 9 collector source types
 │   │   ├── config_manifest.py  # Strict models and safe manifest loading
-│   │   ├── edge_fleet.py     # Typed creation fields for Edge fleets and subfleets
-│   │   └── pipeline_functions.py  # Typed models for 41 pipeline function types
+│   │   └── edge_fleet.py     # Typed creation fields for Edge fleets and subfleets
 │   ├── operations/       # Core business logic
 │   │   ├── common.py         # Shared utilities and generic collectors
 │   │   ├── groups.py         # Group collection and serialization
