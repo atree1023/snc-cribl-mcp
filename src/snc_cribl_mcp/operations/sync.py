@@ -15,7 +15,13 @@ from cribl_control_plane.models.productscore import ProductsCore
 
 from ..client.cribl_client import ResolvedControlPlane, connect_server_pair, resolve_optional_security
 from ..models.json_types import JsonValue, canonical_json_digest
-from .common import HTTP_NOT_FOUND, exception_detail
+from .common import (
+    HTTP_NOT_FOUND,
+    exception_detail,
+    normalize_group_text,
+    select_group_match,
+)
+from .common import GroupMatchField as CommonGroupMatchField
 from .resource_actions import (
     ResourceKind,
     ResourceSpec,
@@ -32,7 +38,7 @@ _MAX_DIFF_PATHS = 25
 _MAX_VALIDATE_RESPONSE_BYTES = 900_000
 _DEFAULT_COPY_CONCURRENCY = 5
 _SELECTOR_TOKEN_RE = re.compile(r"\(|\)|\bAND\b|\bOR\b|\bNOT\b|[^\s()]+", re.IGNORECASE)
-type GroupMatchField = Literal["description", "id", "name", "passthrough"]
+type GroupMatchField = CommonGroupMatchField | Literal["passthrough"]
 type CompareKind = ResourceKind | Literal["raw"]
 type ItemPredicate = Callable[[str], bool]
 type CopyInspection = tuple[str, dict[str, Any], dict[str, Any] | None, dict[str, Any]]
@@ -395,61 +401,6 @@ def _semantic_change_summary(  # ruff: ignore[complex-structure]
     }
 
 
-def _normalize_group_text(value: object) -> str | None:
-    """Normalize group metadata values into comparable strings."""
-    if value is None:
-        return None
-    text = str(value).strip()
-    return text or None
-
-
-def _match_groups(
-    groups: Iterable[dict[str, Any]],
-    *,
-    selector: str,
-    field: Literal["description", "id", "name"],
-    case_sensitive: bool,
-) -> list[dict[str, Any]]:
-    """Return all groups whose field matches the selector."""
-    expected = selector if case_sensitive else selector.casefold()
-    matches: list[dict[str, Any]] = []
-    for group in groups:
-        actual = _normalize_group_text(group.get(field))
-        if actual is None:
-            continue
-        candidate = actual if case_sensitive else actual.casefold()
-        if candidate == expected:
-            matches.append(group)
-    return matches
-
-
-def _select_group_match(
-    groups: list[dict[str, Any]],
-    *,
-    selector: str,
-    server_name: str,
-    product: ProductsCore,
-) -> tuple[dict[str, Any], GroupMatchField] | None:
-    """Find the best matching group by id, name, or description."""
-    for case_sensitive in (True, False):
-        for field in ("id", "name", "description"):
-            matched = _match_groups(
-                groups,
-                selector=selector,
-                field=field,
-                case_sensitive=case_sensitive,
-            )
-            if len(matched) == 1:
-                return matched[0], field
-            if len(matched) > 1:
-                msg = (
-                    f"Group selector '{selector}' matched multiple groups by {field} "
-                    f"on server '{server_name}' for product '{product.value}'."
-                )
-                raise ValueError(msg)
-    return None
-
-
 async def _resolve_group_selector(
     resolved: ResolvedControlPlane,
     *,
@@ -479,7 +430,7 @@ async def _resolve_group_selector(
         timeout_ms=resolved.config.timeout_ms,
         product=product,
     )
-    matched = _select_group_match(
+    matched = select_group_match(
         groups,
         selector=normalized_selector,
         server_name=resolved.server_name,
@@ -502,8 +453,8 @@ async def _resolve_group_selector(
         selector=selector,
         group_id=group_id,
         matched_by=matched_by,
-        name=_normalize_group_text(group.get("name")),
-        description=_normalize_group_text(group.get("description")),
+        name=normalize_group_text(group.get("name")),
+        description=normalize_group_text(group.get("description")),
     )
 
 

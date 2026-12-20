@@ -17,6 +17,7 @@ from cribl_control_plane.models.security import Security
 import snc_cribl_mcp.operations.resource_actions as resource_actions_module
 import snc_cribl_mcp.operations.sync as sync_module
 from snc_cribl_mcp.client.cribl_client import ResolvedControlPlane, resolve_optional_security
+from snc_cribl_mcp.operations.common import match_groups, normalize_group_text, select_group_match
 
 
 def _resolved(name: str) -> SimpleNamespace:
@@ -37,25 +38,37 @@ def test_sync_diff_and_group_text_helpers_cover_edge_cases() -> None:
     assert len(sync_module._diff_paths({f"key_{index:03d}": index for index in range(30)}, {})) == 25
     assert len(sync_module._diff_paths({"nested": {f"key_{index:03d}": index for index in range(30)}}, {"nested": {}})) == 25
 
-    assert sync_module._normalize_group_text(None) is None
-    assert sync_module._normalize_group_text("  ") is None
-    assert sync_module._normalize_group_text("  Default  ") == "Default"
+    assert normalize_group_text(None) is None
+    assert normalize_group_text("  ") is None
+    assert normalize_group_text("  Default  ") == "Default"
 
     groups = [
         {"id": "one", "name": None},
         {"id": "two", "name": "Default"},
         {"id": "three", "name": "default"},
     ]
-    assert sync_module._match_groups(groups, selector="DEFAULT", field="name", case_sensitive=False) == groups[1:]
+    assert match_groups(groups, selector="DEFAULT", field="name", case_sensitive=False) == groups[1:]
     duplicate_groups = [
         {"id": "one", "description": "duplicate"},
         {"id": "two", "description": "duplicate"},
     ]
-    with pytest.raises(ValueError, match="matched multiple groups"):
-        sync_module._select_group_match(
+    with pytest.raises(
+        ValueError,
+        match=r"Group selector 'duplicate' matched multiple groups by description on server 'leader' for product 'stream'\.",
+    ):
+        select_group_match(
             duplicate_groups,
             selector="duplicate",
             server_name="leader",
+            product=ProductsCore.STREAM,
+        )
+    with pytest.raises(
+        ValueError,
+        match=r"Group selector 'duplicate' matched multiple stream groups by description\.",
+    ):
+        select_group_match(
+            duplicate_groups,
+            selector="duplicate",
             product=ProductsCore.STREAM,
         )
 
