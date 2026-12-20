@@ -647,6 +647,8 @@ snc-cribl-mcp/
 │   ├── config.py         # Configuration management
 │   ├── resources.py      # MCP resource definitions
 │   └── server.py         # FastMCP app entry point
+├── scripts/
+│   └── check_dead_code.py # AST entry-point reachability gate
 ├── tests/
 │   └── unit/             # Unit tests with pytest
 ├── pyproject.toml        # Project dependencies and tool config
@@ -671,7 +673,7 @@ This also covers Pack pipeline inspection and follows pagination to exhaustion.
 ### Running Tests
 
 ```bash
-# Run all tests
+# Run all tests (includes the AST entry-point reachability gate)
 uv run pytest
 
 # Run with coverage
@@ -690,13 +692,41 @@ uv run ty check
 # Linting and formatting
 uv run ruff check
 uv run ruff format
+
+# Standalone AST entry-point reachability check (also enforced by pytest)
+uv run python scripts/check_dead_code.py
+
+# Report all unreachable symbols including pre-existing baselined items
+uv run python scripts/check_dead_code.py --no-baseline
 ```
 
-`ty check` covers both `src` and `tests`, with warnings treated as failures.
+`ty check` covers `src`, `tests`, and `scripts`, with warnings treated as failures.
 Use scoped `# ty: ignore[rule-name]` comments only for deliberate invalid-input tests
 or test doubles. Ruff keeps its correctness and security checks enabled; the
 explicit exceptions in `pyproject.toml` allow concise Google-style docstrings,
 pytest callbacks, and existing workflow orchestration complexity.
+
+#### Dead-Code Reachability Gate and Allowlist Policy
+
+`tests/unit/test_dead_code_reachability.py` runs `scripts/check_dead_code.py` automatically
+during `uv run pytest`. Using only the Python standard library `ast` and `tomllib` modules,
+it walks `src/snc_cribl_mcp/` starting from the `[project.scripts]` entry point in
+`pyproject.toml` (`snc_cribl_mcp.server:main`) without importing `tests/`. Any new orphaned
+module or unreachable top-level function, class, or type alias fails the test with its
+repo-relative path, line number, and fully qualified symbol name—even if a unit test imports
+it.
+
+- **Intentional test-only hooks (`TEST_HOOK_ALLOWLIST`)**: Keep this allowlist minimal and
+  reserve it for deliberate test-reset hooks (such as `snc_cribl_mcp.config.clear_config_cache`).
+  Add the fully qualified symbol name to `TEST_HOOK_ALLOWLIST` in `scripts/check_dead_code.py`
+  with both an inline comment and a non-empty reason string explaining why the hook exists.
+- **Pre-existing dead code (`LEGACY_DEAD_CODE_BASELINE`)**: Tracks pre-existing unreachable
+  symbols so new dead code is blocked immediately. When you remove or wire up a baselined
+  symbol, the gate fails on the stale entry until you remove it from `LEGACY_DEAD_CODE_BASELINE`
+  (stale entries in `TEST_HOOK_ALLOWLIST` also fail the gate).
+- **CI integration**: Any future CI workflow should run `uv run pytest`, `uv run ty check`,
+  and `uv run ruff check` (or invoke `uv run python scripts/check_dead_code.py` directly as
+  a dedicated step).
 
 ### Adding a New Tool
 
