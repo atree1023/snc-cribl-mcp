@@ -7,8 +7,6 @@ import logging
 import secrets
 from collections import OrderedDict
 from datetime import UTC, datetime, timedelta
-from types import TracebackType
-from typing import Self
 
 from cribl_control_plane import CriblControlPlane
 from cribl_control_plane.models import Security
@@ -41,22 +39,6 @@ class TokenManager:
         self._token_expires_at: datetime | None = None
         self._lock: asyncio.Lock | None = None
         self._lock_loop: asyncio.AbstractEventLoop | None = None
-
-    def __enter__(self) -> Self:
-        """Return the token manager for context manager usage."""
-        return self
-
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc: BaseException | None,
-        tb: TracebackType | None,
-    ) -> None:
-        """Close resources when leaving a context manager block."""
-        self.close()
-
-    def close(self) -> None:
-        """Clean up resources (no-op; retained for interface compatibility)."""
 
     def _ensure_lock(self) -> asyncio.Lock:
         """Return an asyncio lock bound to the current event loop.
@@ -362,8 +344,7 @@ def _evict_stale_token_managers() -> None:
     while _cached_token_manager_count() > _TOKEN_MANAGER_CACHE_MAXSIZE:
         oldest_key = next(iter(_TOKEN_MANAGERS))
         oldest_bucket = _TOKEN_MANAGERS[oldest_key]
-        stale_manager = oldest_bucket.pop(0)
-        stale_manager.close()
+        oldest_bucket.pop(0)
         if not oldest_bucket:
             del _TOKEN_MANAGERS[oldest_key]
 
