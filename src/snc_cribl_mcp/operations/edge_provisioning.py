@@ -9,12 +9,12 @@ from cribl_control_plane.models.productscore import ProductsCore
 
 from ..client.cribl_client import ResolvedControlPlane, connect_to_server
 from ..models.edge_fleet import EdgeFleet, ordered_fleets
+from ..models.json_types import canonical_json_digest
 from .common import HTTP_NOT_FOUND, encode_path_segment
 from .resource_actions import _direct_request_json, create_resource
 from .version_control import (
     _GROUP_GIT_FIELDS,
     GroupTarget,
-    _canonical_digest,
     _compact_git_status,
     _deployment_order,
     _global_status,
@@ -125,7 +125,7 @@ def leader_item_digest(kind: str, source: dict[str, Any], target: dict[str, Any]
     """Hash relevant target config without transient node or deployment counters."""
     if kind == "fleets" and target is not None:
         target = {key: target.get(key) for key in {*source, "inherits"}}
-    return _canonical_digest(target)
+    return canonical_json_digest(target)
 
 
 def mapping_dependencies(item: dict[str, Any]) -> tuple[set[str], int]:
@@ -242,15 +242,15 @@ async def provision_preflight(
         blocked.append(f"Leader Git repository: behind={status['behind']}; reconcile remote Git state.")
     guard = {
         "server": resolved.server_name,
-        "hierarchy_sha256": _canonical_digest(sorted((key, item.get("inherits")) for key, item in merged.items())),
+        "hierarchy_sha256": canonical_json_digest(sorted((key, item.get("inherits")) for key, item in merged.items())),
         "fleet_count": len(merged),
         "existing_fleet_count": len(existing),
         "planned_create_count": len(merged) - len(existing),
-        "parents_sha256": _canonical_digest(parents),
+        "parents_sha256": canonical_json_digest(parents),
         "parent_count": len(parents),
         "parents": [{"id": key, **parents[key]} for key in sorted(parents)[:_PREVIEW_LIMIT]],
         "parents_truncated": len(parents) > _PREVIEW_LIMIT,
-        "leader_git_sha256": _canonical_digest(status),
+        "leader_git_sha256": canonical_json_digest(status),
         "leader_git": _compact_git_status(status),
         "dynamic_mapping_expressions": dynamic,
     }
@@ -332,7 +332,7 @@ async def _provision(
             "item_id": item["id"],
             "action": action,
             "overwrite": overwrite,
-            "source_sha256": _canonical_digest(item),
+            "source_sha256": canonical_json_digest(item),
             "target_sha256": leader_item_digest(kind, item, target),
             "guard": guard,
             "blocked_reasons": blocked,
@@ -343,8 +343,8 @@ async def _provision(
         if not fleet:
             functions = cast("list[dict[str, Any]]", item["conf"]["functions"])
             body["rule_count"] = len(functions)
-            body["rule_order_sha256"] = _canonical_digest(functions)
-        plan = {**body, "plan_sha256": _canonical_digest(body)}
+            body["rule_order_sha256"] = canonical_json_digest(functions)
+        plan = {**body, "plan_sha256": canonical_json_digest(body)}
         if dry_run:
             return {
                 "status": "planned",

@@ -1,8 +1,6 @@
 """Parallel, review-gated configuration-manifest workflows."""
 
 import asyncio
-import hashlib
-import json
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any, Literal, Protocol, cast
@@ -12,7 +10,9 @@ from cribl_control_plane.models.productscore import ProductsCore
 from ..client.cribl_client import ResolvedControlPlane, connect_to_server
 from ..models.config_manifest import ConfigManifest, DriftPolicy, LoadedConfigManifest, load_config_manifest
 from ..models.edge_fleet import ordered_fleets
+from ..models.json_types import canonical_json_digest
 from . import edge_provisioning as edge
+from .common import build_bounded_error_payload
 from .manifest_state import ManifestStateStore
 from .resource_actions import (
     ResourceKind,
@@ -26,7 +26,6 @@ from .resource_actions import (
 from .semantic_diff import compare_config_objects
 from .sync import (
     _compare_items,
-    _copy_plan_digest,
     _copy_plan_snapshot,
     _maybe_get_item,
     _semantic_change_summary,
@@ -118,7 +117,6 @@ _CONTENT_ORDER = {
     "sources": 5,
     "routes": 6,
 }
-_MAX_ERROR_MESSAGE_CHARS = 2000
 _MAX_RESPONSE_DETAILS = 25
 _MAX_VALIDATION_DETAILS = 100
 _MAX_ACTION_ITEM_PREVIEW = 25
@@ -127,11 +125,6 @@ _MAX_CONCURRENCY = 10
 
 def _now() -> str:
     return datetime.now(UTC).isoformat()
-
-
-def _digest(value: object) -> str:
-    encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
-    return hashlib.sha256(encoded).hexdigest()
 
 
 def _product(manifest: ConfigManifest) -> ProductsCore:
@@ -145,17 +138,6 @@ def resolve_manifest_concurrency(manifest: ConfigManifest, override: int | None)
         msg = f"concurrency must be between 1 and {_MAX_CONCURRENCY}."
         raise ValueError(msg)
     return effective
-
-
-def _error(exc: Exception) -> dict[str, Any]:
-    message = str(exc)
-    result: dict[str, Any] = {"type": type(exc).__name__, "message": message[:_MAX_ERROR_MESSAGE_CHARS]}
-    if len(message) > _MAX_ERROR_MESSAGE_CHARS:
-        result["message_truncated"] = True
-    status_code = getattr(exc, "status_code", None)
-    if isinstance(status_code, int):
-        result["status_code"] = status_code
-    return result
 
 
 def _ordered_content(
@@ -180,7 +162,7 @@ def _leader_snapshot_item(kind: str, item: dict[str, Any]) -> SnapshotItem:
         "group_id": "@leader",
         "kind": kind,
         "item_id": item["id"],
-        "source_sha256": _digest(item),
+        "source_sha256": canonical_json_digest(item),
         "item": item,
     }
 
@@ -237,7 +219,7 @@ async def _source_snapshot(loaded: LoadedConfigManifest) -> dict[str, Any]:
                         "group_id": group_id,
                         "kind": kind,
                         "item_id": item_id,
-                        "source_sha256": _copy_plan_digest(_copy_plan_snapshot(kind, item)),
+                        "source_sha256": canonical_json_digest(_copy_plan_snapshot(kind, item)),
                         "item": item,
                     }
                 )
@@ -254,7 +236,7 @@ async def _source_snapshot(loaded: LoadedConfigManifest) -> dict[str, Any]:
             items, key=lambda value: (str(value["group_id"]), _CONTENT_ORDER.get(str(value["kind"]), -1), str(value["item_id"]))
         )
     ]
-    snapshot_sha256 = _digest({"groups": groups, "items": stable})
+    snapshot_sha256 = canonical_json_digest({"groups": groups, "items": stable})
     return {"groups": groups, "items": items, "snapshot_sha256": snapshot_sha256}
 
 
@@ -265,7 +247,7 @@ def _intent(loaded: LoadedConfigManifest, source_snapshot: dict[str, Any]) -> di
         "manifest_sha256": loaded.manifest_sha256,
         "source_snapshot_sha256": source_snapshot["snapshot_sha256"],
     }
-    return {**body, "intent_sha256": _digest(body)}
+    return {**body, "intent_sha256": canonical_json_digest(body)}
 
 
 async def _target_git_snapshot(
@@ -443,7 +425,7 @@ async def _target_replication_plan(  # ruff: ignore[complex-structure, too-many-
                     "action": action,
                     "source_sha256": snapshot_item["source_sha256"],
                     "target_sha256": (
-                        _copy_plan_digest(_copy_plan_snapshot(kind, target_item)) if target_item is not None else None
+                        canonical_json_digest(_copy_plan_snapshot(kind, target_item)) if target_item is not None else None
                     ),
                 }
                 if action == "update" and target_item is not None:
@@ -459,12 +441,12 @@ async def _target_replication_plan(  # ruff: ignore[complex-structure, too-many-
                         "item_id": item_id,
                         "action": "failed",
                         "source_sha256": snapshot_item["source_sha256"],
-                        "error": _error(exc),
+                        "error": build_bounded_error_payload(exc),
                     }
                 )
 
     digest_body = {"server": target_server, "git": git, "items": plan_items, "blocked_reasons": blocked}
-    return {**digest_body, "target_plan_sha256": _digest(digest_body)}
+    return {**digest_body, "target_plan_sha256": canonical_json_digest(digest_body)}
 
 
 async def _bounded_map(
@@ -483,8 +465,8 @@ async def _bounded_map(
             try:
                 result = await operation(value)
             except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - aggregate operations preserve partial target results
-                body = {"server": value, "blocked_reasons": [str(exc)], "error": _error(exc)}
-                result = {**body, "target_plan_sha256": _digest(body)}
+                body = {"server": value, "blocked_reasons": [str(exc)], "error": build_bounded_error_payload(exc)}
+                result = {**body, "target_plan_sha256": canonical_json_digest(body)}
             if progress_callback is not None:
                 await progress_callback("completed", value, result)
             return result
@@ -516,7 +498,7 @@ async def collect_manifest_git_status(
                 try:
                     selected.append(_resolve_target_from_list(inventory, selector))
                 except ValueError as exc:
-                    results.append({"group": selector, "status": "error", "error": _error(exc)})
+                    results.append({"group": selector, "status": "error", "error": build_bounded_error_payload(exc)})
             # Include descendants affected by inherited configuration; a mappings-only
             # manifest has no group scope and must not expand to the entire inventory.
             # Order the complete hierarchy before restricting it: a selected subfleet's
@@ -530,7 +512,7 @@ async def collect_manifest_git_status(
                     status = await _group_status(resolved, item)
                     results.append({"target": _target_status_snapshot(item, status), "status": "ok", "git": status})
                 except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - preserve other groups and Leaders
-                    results.append({"target": item.as_dict(), "status": "error", "error": _error(exc)})
+                    results.append({"target": item.as_dict(), "status": "error", "error": build_bounded_error_payload(exc)})
             return {
                 "server": server,
                 "status": "partial_failure" if any(row["status"] == "error" for row in results) else "ok",
@@ -569,7 +551,7 @@ def _public_action_items(items: list[dict[str, Any]], actions: set[str]) -> dict
         "count": len(identities),
         "items": identities[:_MAX_ACTION_ITEM_PREVIEW],
         "items_truncated": len(identities) > _MAX_ACTION_ITEM_PREVIEW,
-        "items_sha256": _digest(identities),
+        "items_sha256": canonical_json_digest(identities),
     }
 
 
@@ -596,7 +578,7 @@ def _public_apply_order(source_snapshot: dict[str, Any]) -> list[dict[str, Any]]
                 "item_count": len(item_ids),
                 "item_ids": item_ids[:_MAX_ACTION_ITEM_PREVIEW],
                 "item_ids_truncated": len(item_ids) > _MAX_ACTION_ITEM_PREVIEW,
-                "item_ids_sha256": _digest(item_ids),
+                "item_ids_sha256": canonical_json_digest(item_ids),
             }
         )
     return blocks
@@ -704,7 +686,7 @@ async def plan_config_manifest_replication(
         "prior_receipt_sha256": prior_receipt["receipt_sha256"] if prior_receipt else None,
         "targets": target_plans,
     }
-    plan_sha256 = _digest(plan_body)
+    plan_sha256 = canonical_json_digest(plan_body)
     stored = {
         **plan_body,
         "plan_sha256": plan_sha256,
@@ -846,7 +828,7 @@ async def _write_target(  # ruff: ignore[complex-structure, too-many-branches, t
                         "kind": kind,
                         "item_id": item_id,
                         "action": "failed",
-                        "error": _error(exc),
+                        "error": build_bounded_error_payload(exc),
                     }
                 )
                 if progress_callback is not None:
@@ -861,7 +843,7 @@ async def _write_target(  # ruff: ignore[complex-structure, too-many-branches, t
     try:
         receipt_fleets = await _fleet_receipt_snapshot(target_server, manifest)
     except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - fail closed if ownership cannot be recorded
-        receipt_fleets = {"error": _error(exc)}
+        receipt_fleets = {"error": build_bounded_error_payload(exc)}
     for group_id in sorted(set(cast("dict[str, str]", source_snapshot["groups"]).values())):
         if receipt_fleets.get(group_id, {}).get("missing"):
             receipt_groups[group_id] = {"missing": True}
@@ -880,13 +862,13 @@ async def _write_target(  # ruff: ignore[complex-structure, too-many-branches, t
                 "file_count": diff["summary"]["file_count"],
             }
         except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - a missing receipt guard makes this target unusable for deployment
-            receipt_groups[group_id] = {"error": _error(exc)}
+            receipt_groups[group_id] = {"error": build_bounded_error_payload(exc)}
 
     receipt_leader: dict[str, Any] = {}
     try:
         receipt_leader = await edge.leader_file_snapshot(target_server, _manifest_leader_files(manifest))
     except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - an incomplete receipt must never authorize commits
-        receipt_leader = {"error": _error(exc)}
+        receipt_leader = {"error": build_bounded_error_payload(exc)}
     failed = sum(result["action"] == "failed" for result in results) + int("error" in receipt_leader)
     receipt_failed = sum("error" in value for value in receipt_groups.values()) + int("error" in receipt_fleets)
     return {
@@ -1098,7 +1080,7 @@ async def execute_config_manifest_replication(  # ruff: ignore[complex-structure
         "created_at": _now(),
         "targets": receipt_targets,
     }
-    receipt_sha256 = _digest(receipt_body)
+    receipt_sha256 = canonical_json_digest(receipt_body)
     receipt = {**receipt_body, "receipt_sha256": receipt_sha256}
     state_store.save_receipt(
         receipt_sha256=receipt_sha256,
@@ -1462,7 +1444,7 @@ async def plan_manifest_commit_deploy(
                 for index, item in enumerate(cast("list[dict[str, Any]]", inner_plan["targets"]), start=1)
             ],
         }
-        return {**body, "target_plan_sha256": _digest(body)}
+        return {**body, "target_plan_sha256": canonical_json_digest(body)}
 
     target_plans = await _bounded_map(list(receipt_targets), concurrency=effective_concurrency, operation=_plan)
     body = {
@@ -1484,7 +1466,7 @@ async def plan_manifest_commit_deploy(
             for plan in target_plans
         ],
     }
-    plan_sha256 = _digest(body)
+    plan_sha256 = canonical_json_digest(body)
     stored = {**body, "plan_sha256": plan_sha256, "created_at": _now()}
     state_store.save_plan(
         plan_sha256=plan_sha256,
@@ -1632,7 +1614,7 @@ async def execute_manifest_commit_deploy(  # ruff: ignore[complex-structure, too
                             "leader_commit": result.get("leader_commit"),
                         }
                 except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - preserve one leader failure without aborting peer leaders
-                    detail = {"server": target, "status": "failed", "error": _error(exc)}
+                    detail = {"server": target, "status": "failed", "error": build_bounded_error_payload(exc)}
                     remaining = max(fleet_counts[target] - fleet_completed, 0)
                     await update_progress(completed=remaining, failed=remaining)
                 finally:

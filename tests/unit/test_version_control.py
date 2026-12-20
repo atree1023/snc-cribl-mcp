@@ -22,9 +22,11 @@ from pytest_httpx import HTTPXMock
 from snc_cribl_mcp.client.cribl_client import ResolvedControlPlane, create_control_plane
 from snc_cribl_mcp.config import CriblConfig
 from snc_cribl_mcp.models.config_manifest import ConfigManifest, LoadedConfigManifest, ManifestContent, ManifestSource
+from snc_cribl_mcp.models.json_types import canonical_json_digest
 from snc_cribl_mcp.operations import config_manifest as manifest_ops
 from snc_cribl_mcp.operations import leader_git
 from snc_cribl_mcp.operations import version_control as vc
+from snc_cribl_mcp.operations.common import MAX_ERROR_MESSAGE_CHARS, build_bounded_error_payload
 from snc_cribl_mcp.operations.git_diff import MAX_DIFF_BYTES
 from snc_cribl_mcp.operations.manifest_state import ManifestStateStore
 
@@ -434,11 +436,11 @@ def test_status_diff_and_remote_helpers_cover_response_shapes() -> None:
     assert diff_summary["file_count"] == 1
     assert diff_summary["added_lines"] == 2
     assert diff_summary["deleted_lines"] == 1
-    assert vc._canonical_digest(vc._diff_files(diff_payload)) == vc._canonical_digest(vc._diff_files(diff_payload))
+    assert canonical_json_digest(vc._diff_files(diff_payload)) == canonical_json_digest(vc._diff_files(diff_payload))
     assert vc._safe_remote("https://user:password@git.example.test/repo.git") == "https://git.example.test/repo.git"
     assert vc._safe_remote("git@example.test:repo.git") == "configured"
-    bounded_error = vc._error_payload(RuntimeError("x" * 3000))
-    assert len(bounded_error["message"]) == vc._MAX_ERROR_MESSAGE_CHARS
+    bounded_error = build_bounded_error_payload(RuntimeError("x" * 3000))
+    assert len(bounded_error["message"]) == MAX_ERROR_MESSAGE_CHARS
     assert bounded_error["message_truncated"] is True
 
 

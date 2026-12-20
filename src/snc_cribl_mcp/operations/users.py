@@ -2,13 +2,17 @@
 
 import os
 import re
-from collections.abc import Awaitable, Callable
 from typing import Any, cast
 
 import httpx
-from cribl_control_plane.models.security import Security
 
-from ..client.cribl_client import ResolvedControlPlane, connect_server_pair, connect_to_server
+from ..client.cribl_client import (
+    ResolvedControlPlane,
+    connect_server_pair,
+    connect_to_server,
+    resolve_security,
+    sdk_http_client,
+)
 from .common import HTTP_NOT_FOUND, encode_path_segment, get_auth_headers, validate_path_segment
 from .sync import _compare_items, _serialize_copy_error
 from .validation_errors import is_sensitive_field_name
@@ -109,14 +113,6 @@ def _users_url(resolved: ResolvedControlPlane, username: str | None = None) -> s
     return f"{base_url}/system/users/{encode_path_segment(username, field_name='username')}"
 
 
-async def _resolved_security(resolved: ResolvedControlPlane) -> Security:
-    """Return fresh security for direct user API calls when available."""
-    get_security = cast("Callable[[], Awaitable[Security]] | None", getattr(resolved, "get_security", None))
-    if get_security is not None:
-        return await get_security()
-    return resolved.security
-
-
 async def _request_user_json(
     resolved: ResolvedControlPlane,
     *,
@@ -125,12 +121,8 @@ async def _request_user_json(
     body: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Perform a direct local-user JSON API request."""
-    http_client = resolved.client.sdk_configuration.async_client
-    if not isinstance(http_client, httpx.AsyncClient):
-        msg = "Cribl SDK client does not expose an httpx.AsyncClient."
-        raise TypeError(msg)
-
-    security = await _resolved_security(resolved)
+    http_client = sdk_http_client(resolved.client)
+    security = await resolve_security(resolved)
     response = await http_client.request(
         method,
         url,

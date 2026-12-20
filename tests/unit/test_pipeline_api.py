@@ -14,6 +14,7 @@ from pytest_httpx import HTTPXMock
 
 from snc_cribl_mcp.client.cribl_client import create_control_plane
 from snc_cribl_mcp.config import CriblConfig
+from snc_cribl_mcp.models.json_types import canonical_json_digest
 from snc_cribl_mcp.operations import sync
 from snc_cribl_mcp.operations.packs import get_pack
 from snc_cribl_mcp.operations.pipeline_api import request_pipelines
@@ -147,7 +148,7 @@ def test_pipeline_drift_digest_distinguishes_explicit_null(pipeline: dict[str, A
     original = sync._copy_plan_snapshot("pipelines", pipeline)
     del pipeline["conf"]["functions"][0]["conf"]["optional"]
     changed = sync._copy_plan_snapshot("pipelines", pipeline)
-    assert sync._copy_plan_digest(original) != sync._copy_plan_digest(changed)
+    assert canonical_json_digest(original) != canonical_json_digest(changed)
 
 
 @pytest.mark.parametrize("payload", [{}, {"count": 0, "items": None}, {"count": 1, "items": ["bad"]}])

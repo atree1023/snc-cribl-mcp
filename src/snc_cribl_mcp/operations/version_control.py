@@ -7,8 +7,6 @@ between review and execution.
 """
 
 import asyncio
-import hashlib
-import json
 import re
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
@@ -20,9 +18,11 @@ from cribl_control_plane.errors import CriblControlPlaneError
 from cribl_control_plane.models.productscore import ProductsCore
 
 from ..client.cribl_client import ResolvedControlPlane, connect_to_server
+from ..models.json_types import canonical_json_digest
 from . import leader_git
 from .common import (
     HTTP_NOT_FOUND,
+    build_bounded_error_payload,
     collect_paginated_sdk_response_items,
     counted_sdk_response_count,
     counted_sdk_response_items,
@@ -40,7 +40,6 @@ _DEFAULT_READ_CONCURRENCY = 8
 _GROUP_GIT_FIELDS = "git.commit,git.localChanges"
 _MAX_SUMMARY_PATHS = 100
 _MAX_STATUS_PATHS = 25
-_MAX_ERROR_MESSAGE_CHARS = 2000
 _MAX_GIT_PATH_CHARS = 1024
 _MAX_LEADER_PATH_CHARS = _MAX_GIT_PATH_CHARS
 _GIT_PATHSPEC_METACHARS = "*?[]:\\"
@@ -204,12 +203,6 @@ def _first_counted_item(response: object) -> dict[str, Any] | None:
     payload = _serialize_counted_response(response)
     items = cast("list[dict[str, Any]]", payload["items"])
     return items[0] if items else None
-
-
-def _canonical_digest(payload: object) -> str:
-    """Return a deterministic SHA-256 digest for a JSON-compatible payload."""
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
-    return hashlib.sha256(encoded).hexdigest()
 
 
 def _same_version(left: str | None, right: str | None) -> bool:
@@ -427,11 +420,11 @@ def _status_summary(status: dict[str, Any], *, ignore_groups_yml: bool = False) 
         "changed_count": len(changed_paths),
         "changed_paths": changed_paths[:_MAX_STATUS_PATHS],
         "changed_paths_truncated": len(changed_paths) > _MAX_STATUS_PATHS,
-        "changed_paths_sha256": _canonical_digest(changed_paths),
+        "changed_paths_sha256": canonical_json_digest(changed_paths),
         "conflicted": conflicted[:_MAX_STATUS_PATHS],
         "conflict_count": len(conflicted),
         "conflicts_truncated": len(conflicted) > _MAX_STATUS_PATHS,
-        "conflicts_sha256": _canonical_digest(conflicted),
+        "conflicts_sha256": canonical_json_digest(conflicted),
         "ignored_paths": ignored,
     }
 
@@ -605,7 +598,7 @@ def _diff_summary(payload: dict[str, Any], *, files: set[str] | None = None) -> 
         "paths": paths[:_MAX_SUMMARY_PATHS],
         "path_count": len(paths),
         "paths_truncated": len(paths) > _MAX_SUMMARY_PATHS,
-        "paths_sha256": _canonical_digest(paths),
+        "paths_sha256": canonical_json_digest(paths),
     }
 
 
@@ -629,7 +622,7 @@ async def _fetch_diff(
     files = _diff_files(payload)
     return {
         "payload": payload,
-        "sha256": _canonical_digest(files),
+        "sha256": canonical_json_digest(files),
         "summary": _diff_summary(payload),
     }
 
@@ -803,7 +796,7 @@ async def _edge_ancestor_preflight(
         try:
             git_status = await _group_status(resolved, parent)
         except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - return a reviewable blocked plan
-            ancestors.append({"target": _target_ref(parent), "status": "error", "error": _error_payload(exc)})
+            ancestors.append({"target": _target_ref(parent), "status": "error", "error": build_bounded_error_payload(exc)})
             blocked_reasons.append(
                 f"Cannot verify Edge ancestor '{parent_id}'; deploy the parent chain before targeting '{target.group_id}'."
             )
@@ -879,7 +872,9 @@ async def _manifest_ancestor_preflight(  # ruff: ignore[complex-structure, too-m
                 break
             outcome = fetched_statuses[parent_id]
             if isinstance(outcome, Exception):
-                inspected.append({"target": _target_ref(parent), "status": "error", "error": _error_payload(outcome)})
+                inspected.append(
+                    {"target": _target_ref(parent), "status": "error", "error": build_bounded_error_payload(outcome)}
+                )
                 blocked_reasons.append(
                     f"Cannot verify Edge ancestor '{parent_id}'; deploy the parent chain before targeting '{target.group_id}'."
                 )
@@ -895,21 +890,6 @@ async def _manifest_ancestor_preflight(  # ruff: ignore[complex-structure, too-m
         for ancestor in inspected:
             ancestors[str(ancestor["target"]["id"])] = ancestor
     return [ancestors[target.group_id] for target in edge_targets.values() if target.group_id in ancestors], blocked_reasons
-
-
-def _error_payload(exc: Exception) -> dict[str, Any]:
-    """Return a compact structured workflow error."""
-    message = str(exc)
-    payload: dict[str, Any] = {
-        "type": type(exc).__name__,
-        "message": message[:_MAX_ERROR_MESSAGE_CHARS],
-    }
-    if len(message) > _MAX_ERROR_MESSAGE_CHARS:
-        payload["message_truncated"] = True
-    status_code = getattr(exc, "status_code", None)
-    if isinstance(status_code, int):
-        payload["status_code"] = status_code
-    return payload
 
 
 def _validate_message(message: str) -> str:
@@ -1090,7 +1070,7 @@ async def _push_with_readback(resolved: ResolvedControlPlane) -> dict[str, Any]:
         result["note"] = "The push API succeeded. Leader Git status may be cached; it does not independently verify the remote."
     except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - failed observation must not turn a successful push into a failed mutation
         result["verification"] = "unavailable"
-        result["verification_error"] = _error_payload(exc)
+        result["verification_error"] = build_bounded_error_payload(exc)
     return result
 
 
@@ -1129,7 +1109,7 @@ async def collect_group_git_status(
             try:
                 status = await _group_status(resolved, target)
             except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - preserve partial inventory results
-                return {"target": target.as_dict(), "status": "error", "error": _error_payload(exc)}
+                return {"target": target.as_dict(), "status": "error", "error": build_bounded_error_payload(exc)}
             return {"target": _target_status_snapshot(target, status), "status": "ok", "git": status}
 
         results = await _bounded_map(ordered_targets, _read_status)
@@ -1227,7 +1207,7 @@ async def collect_leader_git_diff(
             "scope": "leader",
             "filename": filename,
             "git": status,
-            "diff_sha256": _canonical_digest(files),
+            "diff_sha256": canonical_json_digest(files),
             "summary": _diff_summary(payload, files={filename}),
             "diff": diff,
             "diff_page": page,
@@ -1320,7 +1300,7 @@ async def _build_group_plan(
         "edge_ancestors": edge_ancestors,
         "blocked_reasons": blocked_reasons,
     }
-    return {**plan_body, "plan_sha256": _canonical_digest(plan_body)}
+    return {**plan_body, "plan_sha256": canonical_json_digest(plan_body)}
 
 
 def _validate_execution_plan(plan: dict[str, Any], expected_plan_sha256: str | None) -> None:
@@ -1487,9 +1467,9 @@ async def _build_leader_commit_plan(
                 blocked.append("A selected diff includes another path; select both sides of a Leader rename.")
             if file.get("isTooBig") or file.get("is_too_big"):
                 blocked.append("A selected Leader diff is incomplete; its full content is required for review.")
-            diff_files[_canonical_digest(file)] = file
+            diff_files[canonical_json_digest(file)] = file
     payload = {"items": [{"diffJson": list(diff_files.values())}]}
-    pending = {"payload": payload, "sha256": _canonical_digest(list(diff_files.values()))}
+    pending = {"payload": payload, "sha256": canonical_json_digest(list(diff_files.values()))}
     git_info = await _git_info(resolved)
     if status["conflicted"]:
         blocked.append("The Leader Git working tree contains conflicts.")
@@ -1512,7 +1492,7 @@ async def _build_leader_commit_plan(
         "changes": _plan_change_summary(status, pending, files=pending_files),
         "blocked_reasons": list(dict.fromkeys(blocked)),
     }
-    return {**body, "plan_sha256": _canonical_digest(body)}
+    return {**body, "plan_sha256": canonical_json_digest(body)}
 
 
 async def commit_leader_config(
@@ -1564,7 +1544,9 @@ async def commit_leader_config(
             result["push"] = _push_result(requested=push, pushed=push)
         except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - the Leader commit already succeeded
             result.update(
-                status="partial_failure", error=_error_payload(exc), push=_push_result(requested=True, attempted=True)
+                status="partial_failure",
+                error=build_bounded_error_payload(exc),
+                push=_push_result(requested=True, attempted=True),
             )
         return result
 
@@ -1636,7 +1618,7 @@ async def commit_group_config(
                 ),
                 "push": _push_result(requested=True, attempted=True),
                 "completed_steps": ["group_commit"],
-                "error": _error_payload(exc),
+                "error": build_bounded_error_payload(exc),
             }
         return {
             "status": "committed",
@@ -1682,7 +1664,7 @@ async def _deploy_and_finalize(
             "completed_steps": completed_steps,
             "leader_commit": leader_commit,
             "push": _push_result(requested=push, pushed="push" in completed_steps, attempted=push_attempted),
-            "error": _error_payload(exc),
+            "error": build_bounded_error_payload(exc),
         }
 
     try:
@@ -1696,7 +1678,7 @@ async def _deploy_and_finalize(
             "push": _push_result(requested=push, pushed="push" in completed_steps, attempted=push_attempted),
             "control_plane_version_confirmed": None,
             "rollout": _rollout_summary(target),
-            "error": _error_payload(exc),
+            "error": build_bounded_error_payload(exc),
         }
     return {
         "status": "deployed",
@@ -1755,7 +1737,7 @@ async def deploy_group_config(
             "edge_ancestors": edge_ancestors,
             "blocked_reasons": blocked_reasons,
         }
-        plan = {**plan_body, "plan_sha256": _canonical_digest(plan_body)}
+        plan = {**plan_body, "plan_sha256": canonical_json_digest(plan_body)}
         gated = _gate_execution_plan(
             plan,
             dry_run=dry_run,
@@ -1827,7 +1809,7 @@ async def commit_and_deploy_group(
                     "executed_plan_sha256": plan["plan_sha256"],
                     "push": _push_result(requested=False),
                     "completed_steps": completed_steps,
-                    "error": _error_payload(exc),
+                    "error": build_bounded_error_payload(exc),
                 }
 
         if version is None:
@@ -2004,7 +1986,7 @@ async def _build_all_plan(
         "leader_commit": leader_plan,
         "blocked_reasons": list(dict.fromkeys(blocked_reasons)),
     }
-    return {**plan_body, "plan_sha256": _canonical_digest(plan_body)}, targets, reviewed_leader_files
+    return {**plan_body, "plan_sha256": canonical_json_digest(plan_body)}, targets, reviewed_leader_files
 
 
 async def commit_and_deploy_all(  # ruff: ignore[complex-structure, too-many-branches, too-many-statements]
@@ -2160,7 +2142,7 @@ async def commit_and_deploy_all(  # ruff: ignore[complex-structure, too-many-bra
                 error = {
                     "phase": "commit",
                     "target": _target_ref(planned_target),
-                    "error": _error_payload(exc),
+                    "error": build_bounded_error_payload(exc),
                 }
                 errors.append(error)
                 commit_results.append({"target": _target_ref(planned_target), "status": "failed", **error})
@@ -2177,7 +2159,7 @@ async def commit_and_deploy_all(  # ruff: ignore[complex-structure, too-many-bra
             try:
                 await _guard_predeploy_leader_state(resolved)
             except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - no deployment has started
-                errors.append({"phase": "predeploy", "error": _error_payload(exc)})
+                errors.append({"phase": "predeploy", "error": build_bounded_error_payload(exc)})
                 deploy_allowed = False
         if deploy_allowed:
             for planned_target in targets:
@@ -2206,7 +2188,7 @@ async def commit_and_deploy_all(  # ruff: ignore[complex-structure, too-many-bra
                 try:
                     await _deploy_version(resolved, target, version)
                 except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - preserve earlier successful deployments
-                    error = {"phase": "deploy", "target": _target_ref(target), "error": _error_payload(exc)}
+                    error = {"phase": "deploy", "target": _target_ref(target), "error": build_bounded_error_payload(exc)}
                     errors.append(error)
                     deploy_results.append({"status": "failed", "version": version, **error})
                     if target.product == ProductsCore.EDGE:
@@ -2234,7 +2216,7 @@ async def commit_and_deploy_all(  # ruff: ignore[complex-structure, too-many-bra
                         }
                     )
                 except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - the deployment already succeeded
-                    error = {"phase": "verify", "target": _target_ref(target), "error": _error_payload(exc)}
+                    error = {"phase": "verify", "target": _target_ref(target), "error": build_bounded_error_payload(exc)}
                     errors.append(error)
                     deployment_result["verification_error"] = error["error"]
                 deploy_results.append(deployment_result)
@@ -2258,7 +2240,7 @@ async def commit_and_deploy_all(  # ruff: ignore[complex-structure, too-many-bra
                 reviewed=reviewed_leader_files,
             )
         except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - group commits and deployments already occurred
-            errors.append({"phase": "leader_commit", "error": _error_payload(exc)})
+            errors.append({"phase": "leader_commit", "error": build_bounded_error_payload(exc)})
 
         push_result = _push_result(requested=push)
         if push:
@@ -2271,7 +2253,7 @@ async def commit_and_deploy_all(  # ruff: ignore[complex-structure, too-many-bra
                 try:
                     push_result = await _push_with_readback(resolved)
                 except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - commits/deployments already occurred
-                    errors.append({"phase": "push", "error": _error_payload(exc)})
+                    errors.append({"phase": "push", "error": build_bounded_error_payload(exc)})
             else:
                 push_result = {"requested": True, "status": "noop"}
 
@@ -2336,7 +2318,7 @@ async def push_config_git(
             "leader_git": _compact_git_status(status),
             "blocked_reasons": blocked_reasons,
         }
-        plan = {**plan_body, "plan_sha256": _canonical_digest(plan_body)}
+        plan = {**plan_body, "plan_sha256": canonical_json_digest(plan_body)}
         gated = _gate_execution_plan(plan, dry_run=dry_run, expected_plan_sha256=expected_plan_sha256)
         if gated is not None:
             return gated

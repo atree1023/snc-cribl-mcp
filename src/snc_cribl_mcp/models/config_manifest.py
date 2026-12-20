@@ -1,7 +1,6 @@
 """Strict models and safe loading for multi-leader configuration manifests."""
 
 import hashlib
-import json
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, Literal, Self, cast
@@ -13,6 +12,7 @@ from yaml.nodes import MappingNode, Node
 
 from ..config import config_manifest_root, configured_server_names
 from .edge_fleet import EdgeFleet, ordered_fleets
+from .json_types import canonical_json_digest
 
 type ManifestContentKind = Literal[
     "breakers",
@@ -64,12 +64,6 @@ _UniqueKeyLoader.add_constructor(
     yaml.SafeLoader.DEFAULT_MAPPING_TAG,
     _construct_unique_mapping,
 )
-
-
-def _canonical_digest(value: object) -> str:
-    """Return a deterministic SHA-256 digest for JSON-compatible data."""
-    payload = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
-    return hashlib.sha256(payload).hexdigest()
 
 
 def _yaml_depth(value: object, *, depth: int = 0) -> int:
@@ -317,7 +311,7 @@ def _loaded_manifest(*, manifest: ConfigManifest, path: Path, relative_path: str
         path=path,
         relative_path=relative_path,
         file_sha256=hashlib.sha256(raw).hexdigest(),
-        manifest_sha256=_canonical_digest(manifest.canonical_payload()),
+        manifest_sha256=canonical_json_digest(manifest.canonical_payload()),
     )
 
 

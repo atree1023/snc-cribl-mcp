@@ -17,6 +17,7 @@ from cribl_control_plane.models.productscore import ProductsCore
 from cribl_control_plane.models.security import Security
 from fastmcp import Context
 
+from ..client.cribl_client import sdk_http_client
 from ..config import CriblConfig
 from .common import (
     HTTP_NOT_FOUND,
@@ -411,15 +412,6 @@ async def _collect_health(client: CriblControlPlane, *, timeout_ms: int) -> dict
     return {"status": "ok", "details": serialize_model(health)}
 
 
-def _http_client(client: CriblControlPlane) -> httpx.AsyncClient:
-    """Return the SDK-owned HTTP client for direct calls."""
-    http_client = client.sdk_configuration.async_client
-    if not isinstance(http_client, httpx.AsyncClient):
-        msg = "Cribl SDK client does not expose an httpx.AsyncClient."
-        raise TypeError(msg)
-    return http_client
-
-
 def _system_info_url(config: CriblConfig) -> str:
     """Return the direct system-info endpoint URL."""
     return f"{config.base_url_str.rstrip('/')}/system/info"
@@ -529,7 +521,7 @@ async def _collect_system_info(
 ) -> dict[str, Any]:
     """Collect leader system info through direct HTTP until the Python SDK exposes it."""
     try:
-        response = await _http_client(client).get(
+        response = await sdk_http_client(client).get(
             _system_info_url(config),
             headers=get_auth_headers(security),
             timeout=config.timeout_ms / 1000,

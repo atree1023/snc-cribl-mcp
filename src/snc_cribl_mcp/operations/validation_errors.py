@@ -16,7 +16,7 @@ from cribl_control_plane.errors import ResponseValidationError
 from fastmcp import Context
 from pydantic import ValidationError
 
-type JsonValue = dict[str, Any] | list[Any] | str | int | float | bool | None
+from ..models.json_types import JsonValue
 
 MAX_JSON_VALUE_LENGTH = 500
 REDACTED_VALUE = "[REDACTED]"
@@ -232,7 +232,7 @@ def _extract_field_value(
         return current
 
 
-def _format_json_value(value: JsonValue, max_length: int = MAX_JSON_VALUE_LENGTH) -> str:
+def _format_json_value(value: object, max_length: int = MAX_JSON_VALUE_LENGTH) -> str:
     """Format a value as JSON with truncation for large values.
 
     Args:

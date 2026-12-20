@@ -9,12 +9,12 @@ boundary.
 
 from typing import Any, Literal
 
-import httpx
 from cribl_control_plane import CriblControlPlane
 from cribl_control_plane.errors import CriblControlPlaneError
 from cribl_control_plane.models.security import Security
 from pydantic import BaseModel, ConfigDict, RootModel
 
+from ..client.cribl_client import sdk_http_client
 from .common import encode_path_segment, get_auth_headers
 
 
@@ -57,10 +57,7 @@ async def request_pipelines(
     url = collection_url.rstrip("/")
     if item_id is not None:
         url = f"{url}/{encode_path_segment(item_id, field_name='item_id')}"
-    http_client = client.sdk_configuration.async_client
-    if not isinstance(http_client, httpx.AsyncClient):
-        msg = "Cribl SDK client does not expose an httpx.AsyncClient."
-        raise TypeError(msg)
+    http_client = sdk_http_client(client)
     security = _pipeline_security(client, security)
 
     items: list[PipelineJSON] = []

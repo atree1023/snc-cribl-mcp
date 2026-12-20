@@ -14,11 +14,12 @@ from dataclasses import dataclass
 from functools import cache
 from typing import Any, Literal, cast
 
-import httpx
 from cribl_control_plane import CriblControlPlane
 from cribl_control_plane.models.productscore import ProductsCore
 from cribl_control_plane.models.security import Security
 
+from ..client.cribl_client import sdk_http_client
+from ..models.json_types import JsonValue
 from .common import (
     collect_paginated_sdk_response_items,
     counted_sdk_response_items,
@@ -31,7 +32,6 @@ from .common import (
 from .pipeline_api import request_pipelines
 
 type CrudAction = Literal["append", "create", "get", "list", "update"]
-type JsonValue = dict[str, JsonValue] | list[JsonValue] | str | int | float | bool | None
 type ResourceKind = Literal[
     "breakers",
     "destinations",
@@ -318,15 +318,6 @@ def _require_http_spec(kind: ResourceKind) -> ResourceSpec:
     return spec
 
 
-def _http_client(client: CriblControlPlane) -> httpx.AsyncClient:
-    """Return the SDK's underlying httpx client for direct HTTP requests."""
-    http_client = client.sdk_configuration.async_client
-    if not isinstance(http_client, httpx.AsyncClient):
-        msg = "Cribl SDK client does not expose an httpx.AsyncClient."
-        raise TypeError(msg)
-    return http_client
-
-
 def _direct_collection_url(client: CriblControlPlane, spec: ResourceSpec, group_id: str | None) -> str:
     """Return the collection URL for a group-scoped direct resource."""
     if group_id is None:
@@ -362,7 +353,7 @@ async def _direct_request_json(
     json_body: dict[str, Any] | list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Perform a direct JSON request through the SDK-owned HTTP client."""
-    response = await _http_client(client).request(
+    response = await sdk_http_client(client).request(
         method,
         url,
         headers={**get_auth_headers(security), "Content-Type": "application/json"},
@@ -389,7 +380,7 @@ async def _hydrate_lookup_content(
 
     spec = _require_http_spec("lookups")
     url = f"{_direct_item_url(client, spec, group_id, item_id)}/content?raw=1"
-    response = await _http_client(client).get(
+    response = await sdk_http_client(client).get(
         url,
         headers=get_auth_headers(security),
         timeout=timeout_ms / 1000,
@@ -507,7 +498,7 @@ async def _upload_lookup_content(
         raise TypeError(msg)
 
     spec = _require_http_spec("lookups")
-    response = await _http_client(client).put(
+    response = await sdk_http_client(client).put(
         _direct_collection_url(client, spec, group_id),
         params={"filename": item_id},
         headers={**get_auth_headers(security), "Content-Type": str(item.get("_content_type") or "text/csv")},
