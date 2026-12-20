@@ -17,6 +17,7 @@ async def collect_product_destinations(
     product: ProductsCore,
     timeout_ms: int,
     ctx: Context,
+    group_id: str | None = None,
 ) -> ProductResult:
     """Fetch all configured destinations for all groups of a product.
 
@@ -25,6 +26,7 @@ async def collect_product_destinations(
         product: The product type (Stream or Edge).
         timeout_ms: Request timeout in milliseconds.
         ctx: FastMCP context for logging.
+        group_id: Optional exact group/fleet id (case-insensitive) to collect from; None collects every group.
 
     Returns:
         Standard result dictionary with grouped destination items.
@@ -36,6 +38,7 @@ async def collect_product_destinations(
         timeout_ms=timeout_ms,
         ctx=ctx,
         resource_type="destinations",
+        group_id=group_id,
     )
     return await collect_items_via_sdk(coll_ctx, client.destinations.list_async)
 

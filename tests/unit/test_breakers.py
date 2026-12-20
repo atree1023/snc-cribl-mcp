@@ -3,8 +3,7 @@
 Covers success paths, 404 handling per-group, error propagation, and HTTP client errors.
 """
 
-# pyright: reportPrivateUsage=false
-
+from typing import cast
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
@@ -24,7 +23,7 @@ def mock_ctx() -> Context:
     ctx = MagicMock(spec=Context)
     ctx.info = AsyncMock()
     ctx.warning = AsyncMock()
-    return ctx
+    return cast("Context", ctx)
 
 
 @pytest.fixture

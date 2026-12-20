@@ -245,7 +245,7 @@ class TestScriptCollectorConf:
 
     def test_basic_script_config(self) -> None:
         """Should parse a basic script collector configuration."""
-        conf = ScriptCollectorConf(  # noqa: S604 - shell is a Pydantic field, not subprocess
+        conf = ScriptCollectorConf(  # ruff: ignore[call-with-shell-equals-true] - shell is a Pydantic field, not subprocess
             discoverScript="/opt/scripts/discover.sh",
             collectScript="/opt/scripts/collect.sh",
             shell="/bin/bash",

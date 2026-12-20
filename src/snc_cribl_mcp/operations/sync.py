@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
+from fnmatch import fnmatchcase
 from typing import Any, Literal, cast
 
 import httpx
@@ -13,7 +16,7 @@ from cribl_control_plane.models.productscore import ProductsCore
 from cribl_control_plane.models.security import Security
 
 from ..client.cribl_client import ResolvedControlPlane, connect_server_pair
-from .common import HTTP_NOT_FOUND
+from .common import HTTP_NOT_FOUND, exception_detail
 from .resource_actions import (
     ResourceKind,
     append_resource,
@@ -27,9 +30,11 @@ from .resource_actions import (
 
 _MAX_DIFF_PATHS = 25
 _MAX_VALIDATE_RESPONSE_BYTES = 900_000
+_SELECTOR_TOKEN_RE = re.compile(r"\(|\)|\bAND\b|\bOR\b|\bNOT\b|[^\s()]+", re.IGNORECASE)
 type GroupMatchField = Literal["description", "id", "name", "passthrough"]
-type JsonValue = dict[str, "JsonValue"] | list["JsonValue"] | str | int | float | bool | None
+type JsonValue = dict[str, JsonValue] | list[JsonValue] | str | int | float | bool | None
 type CompareKind = ResourceKind | Literal["raw"]
+type ItemPredicate = Callable[[str], bool]
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,6 +58,243 @@ class ResolvedGroupSelector:
         }
 
 
+def _and_predicate(left: ItemPredicate, right: ItemPredicate) -> ItemPredicate:
+    """Return a predicate that requires both child predicates to match."""
+
+    def _matches(item_id: str) -> bool:
+        return left(item_id) and right(item_id)
+
+    return _matches
+
+
+def _or_predicate(left: ItemPredicate, right: ItemPredicate) -> ItemPredicate:
+    """Return a predicate that requires either child predicate to match."""
+
+    def _matches(item_id: str) -> bool:
+        return left(item_id) or right(item_id)
+
+    return _matches
+
+
+def _not_predicate(predicate: ItemPredicate) -> ItemPredicate:
+    """Return a predicate that negates another predicate."""
+
+    def _matches(item_id: str) -> bool:
+        return not predicate(item_id)
+
+    return _matches
+
+
+def _wildcard_predicate(pattern: str, *, case_sensitive: bool) -> ItemPredicate:
+    """Compile one wildcard pattern into an item-id predicate."""
+    if not pattern:
+        msg = "Wildcard item patterns must not be blank."
+        raise ValueError(msg)
+    expected = pattern if case_sensitive else pattern.casefold()
+
+    def _matches(item_id: str) -> bool:
+        candidate = item_id if case_sensitive else item_id.casefold()
+        return fnmatchcase(candidate, expected)
+
+    return _matches
+
+
+def _exact_predicate(expected: str) -> ItemPredicate:
+    """Compile one exact item id into an item-id predicate."""
+
+    def _matches(item_id: str) -> bool:
+        return item_id == expected
+
+    return _matches
+
+
+def _regex_predicate(pattern: str, *, case_sensitive: bool, field_name: str) -> ItemPredicate:
+    """Compile one regular expression into an item-id predicate."""
+    if not pattern.strip():
+        msg = f"{field_name} must not be blank."
+        raise ValueError(msg)
+    flags = 0 if case_sensitive else re.IGNORECASE
+    try:
+        compiled = re.compile(pattern, flags)
+    except re.error as exc:
+        msg = f"Invalid {field_name} regular expression: {exc}."
+        raise ValueError(msg) from exc
+
+    def _matches(item_id: str) -> bool:
+        return compiled.search(item_id) is not None
+
+    return _matches
+
+
+def _selector_tokens(expression: str) -> list[str]:
+    """Tokenize a wildcard boolean expression."""
+    normalized = re.sub(r"\bbut\s+not\b", "and not", expression.strip(), flags=re.IGNORECASE)
+    if not normalized:
+        msg = "item_pattern must not be blank."
+        raise ValueError(msg)
+    return [match.group(0) for match in _SELECTOR_TOKEN_RE.finditer(normalized)]
+
+
+def _operator(token: str) -> str | None:
+    """Return the normalized operator for a selector token."""
+    normalized = token.casefold()
+    return normalized if normalized in {"and", "or", "not"} else None
+
+
+class _WildcardExpressionParser:
+    """Parse boolean wildcard expressions into predicates."""
+
+    def __init__(self, tokens: list[str], *, case_sensitive: bool) -> None:
+        self._tokens = tokens
+        self._case_sensitive = case_sensitive
+        self._index = 0
+
+    def parse(self) -> ItemPredicate:
+        """Parse all tokens into a predicate."""
+        predicate = self._parse_or()
+        if self._peek() is not None:
+            msg = f"Unexpected token '{self._peek()}' in item_pattern."
+            raise ValueError(msg)
+        return predicate
+
+    def _peek(self) -> str | None:
+        if self._index >= len(self._tokens):
+            return None
+        return self._tokens[self._index]
+
+    def _pop(self) -> str:
+        current = self._tokens[self._index]
+        self._index += 1
+        return current
+
+    def _parse_or(self) -> ItemPredicate:
+        predicate = self._parse_and()
+        while self._peek() is not None and _operator(cast("str", self._peek())) == "or":
+            self._pop()
+            predicate = _or_predicate(predicate, self._parse_and())
+        return predicate
+
+    def _parse_and(self) -> ItemPredicate:
+        predicate = self._parse_factor()
+        while self._peek() is not None:
+            current = cast("str", self._peek())
+            operator = _operator(current)
+            if current == ")" or operator == "or":
+                break
+            if operator == "and":
+                self._pop()
+            predicate = _and_predicate(predicate, self._parse_factor())
+        return predicate
+
+    def _parse_factor(self) -> ItemPredicate:
+        current = self._peek()
+        if current is None:
+            msg = "item_pattern ended before a wildcard pattern was provided."
+            raise ValueError(msg)
+        operator = _operator(current)
+        if operator == "not":
+            self._pop()
+            return _not_predicate(self._parse_factor())
+        if operator in {"and", "or"}:
+            msg = f"Unexpected operator '{current}' in item_pattern."
+            raise ValueError(msg)
+        if current == "(":
+            self._pop()
+            predicate = self._parse_or()
+            if self._peek() != ")":
+                msg = "item_pattern has an unmatched '('."
+                raise ValueError(msg)
+            self._pop()
+            return predicate
+        if current == ")":
+            msg = "item_pattern has an unmatched ')'."
+            raise ValueError(msg)
+        return _wildcard_predicate(self._pop(), case_sensitive=self._case_sensitive)
+
+
+def _wildcard_expression_predicate(expression: str, *, case_sensitive: bool) -> ItemPredicate:
+    """Compile a boolean wildcard selector expression."""
+    tokens = _selector_tokens(expression)
+    if not tokens:
+        msg = "item_pattern must contain at least one wildcard pattern."
+        raise ValueError(msg)
+    return _WildcardExpressionParser(tokens, case_sensitive=case_sensitive).parse()
+
+
+def _build_item_filter(
+    *,
+    item_id: str | None,
+    item_pattern: str | None,
+    item_regex: str | None,
+    exclude_item_pattern: str | None,
+    exclude_item_regex: str | None,
+    case_sensitive: bool,
+) -> tuple[ItemPredicate, dict[str, Any]]:
+    """Build an item-id predicate and JSON-friendly selector metadata."""
+    non_exact_filter = any((item_pattern, item_regex, exclude_item_pattern, exclude_item_regex))
+    if item_id is not None and non_exact_filter:
+        msg = "item_id cannot be combined with item_pattern, item_regex, exclude_item_pattern, or exclude_item_regex."
+        raise ValueError(msg)
+
+    if item_id is not None:
+        return (
+            _exact_predicate(item_id),
+            {
+                "mode": "exact",
+                "item_id": item_id,
+                "case_sensitive": True,
+            },
+        )
+
+    include_predicates: list[ItemPredicate] = []
+    exclude_predicates: list[ItemPredicate] = []
+    details: dict[str, Any] = {
+        "mode": "all",
+        "case_sensitive": case_sensitive,
+    }
+
+    if item_pattern is not None:
+        include_predicates.append(_wildcard_expression_predicate(item_pattern, case_sensitive=case_sensitive))
+        details["mode"] = "filtered"
+        details["item_pattern"] = item_pattern
+    if item_regex is not None:
+        include_predicates.append(_regex_predicate(item_regex, case_sensitive=case_sensitive, field_name="item_regex"))
+        details["mode"] = "filtered"
+        details["item_regex"] = item_regex
+    if exclude_item_pattern is not None:
+        exclude_predicates.append(_wildcard_expression_predicate(exclude_item_pattern, case_sensitive=case_sensitive))
+        details["mode"] = "filtered"
+        details["exclude_item_pattern"] = exclude_item_pattern
+    if exclude_item_regex is not None:
+        exclude_predicates.append(
+            _regex_predicate(exclude_item_regex, case_sensitive=case_sensitive, field_name="exclude_item_regex")
+        )
+        details["mode"] = "filtered"
+        details["exclude_item_regex"] = exclude_item_regex
+
+    def _matches(candidate_item_id: str) -> bool:
+        included = all(predicate(candidate_item_id) for predicate in include_predicates) if include_predicates else True
+        excluded = any(predicate(candidate_item_id) for predicate in exclude_predicates)
+        return included and not excluded
+
+    return _matches, details
+
+
+def _filter_indexed_items(
+    indexed: dict[str, dict[str, Any]],
+    predicate: ItemPredicate,
+) -> dict[str, dict[str, Any]]:
+    """Return indexed items whose IDs match the selector predicate."""
+    return {item_id: item for item_id, item in indexed.items() if predicate(item_id)}
+
+
+def _selection_warnings(selection: dict[str, Any], *, matched_count: int) -> list[str]:
+    """Return warnings for surprising item-selection outcomes."""
+    if selection["mode"] != "all" and matched_count == 0:
+        return ["No items matched the requested item filters."]
+    return []
+
+
 def _resource_item_id(item: dict[str, Any]) -> str | None:
     """Return the canonical item id from a serialized resource."""
     item_id = item.get("id") or item.get("groupId")
@@ -64,14 +306,14 @@ def _join_path(prefix: str, suffix: str) -> str:
     return suffix if not prefix else f"{prefix}.{suffix}"
 
 
-def _diff_paths(source: JsonValue, target: JsonValue, *, prefix: str = "") -> list[str]:  # noqa: C901
+def _diff_paths(source: JsonValue, target: JsonValue, *, prefix: str = "") -> list[str]:  # ruff: ignore[complex-structure]
     """Return a bounded list of differing paths between two payloads."""
     if source == target:
         return []
 
     if isinstance(source, dict) and isinstance(target, dict):
-        source_dict = cast("dict[str, JsonValue]", source)
-        target_dict = cast("dict[str, JsonValue]", target)
+        source_dict = source
+        target_dict = target
         diffs: list[str] = []
         for key in sorted(set(source_dict) | set(target_dict)):
             if len(diffs) >= _MAX_DIFF_PATHS:
@@ -86,8 +328,8 @@ def _diff_paths(source: JsonValue, target: JsonValue, *, prefix: str = "") -> li
         return diffs[:_MAX_DIFF_PATHS]
 
     if isinstance(source, list) and isinstance(target, list):
-        source_list = cast("list[JsonValue]", source)
-        target_list = cast("list[JsonValue]", target)
+        source_list = source
+        target_list = target
         if len(source_list) != len(target_list):
             return [_join_path(prefix, "length")]
         diffs: list[str] = []
@@ -98,6 +340,58 @@ def _diff_paths(source: JsonValue, target: JsonValue, *, prefix: str = "") -> li
         return diffs[:_MAX_DIFF_PATHS]
 
     return [prefix or "$"]
+
+
+def _semantic_change_summary(  # ruff: ignore[complex-structure]
+    kind: CompareKind,
+    source_item: dict[str, Any],
+    target_item: dict[str, Any],
+) -> dict[str, Any]:
+    """Classify bounded config-path previews as added, changed, or removed."""
+    source = cast("JsonValue", _canonical_compare_payload(kind, source_item))
+    target = cast("JsonValue", _canonical_compare_payload(kind, target_item))
+    paths: dict[str, list[str]] = {"added": [], "changed": [], "removed": []}
+    counts = {"added": 0, "changed": 0, "removed": 0}
+
+    def record(change_type: Literal["added", "changed", "removed"], path: str) -> None:
+        counts[change_type] += 1
+        if sum(len(items) for items in paths.values()) < _MAX_DIFF_PATHS:
+            paths[change_type].append(path or "$")
+
+    def walk(source_value: JsonValue, target_value: JsonValue, *, prefix: str = "") -> None:
+        if source_value == target_value:
+            return
+        if isinstance(source_value, dict) and isinstance(target_value, dict):
+            for key in sorted(set(source_value) | set(target_value)):
+                child = _join_path(prefix, str(key))
+                if key not in target_value:
+                    record("added", child)
+                elif key not in source_value:
+                    record("removed", child)
+                else:
+                    walk(source_value[key], target_value[key], prefix=child)
+            return
+        if isinstance(source_value, list) and isinstance(target_value, list):
+            if len(source_value) != len(target_value):
+                record("changed", _join_path(prefix, "length"))
+                return
+            for index, (source_child, target_child) in enumerate(zip(source_value, target_value, strict=True)):
+                walk(source_child, target_child, prefix=f"{prefix}[{index}]")
+            return
+        record("changed", prefix)
+
+    walk(source, target)
+    total_count = sum(counts.values())
+    return {
+        "added_count": counts["added"],
+        "added_paths": paths["added"],
+        "changed_count": counts["changed"],
+        "changed_paths": paths["changed"],
+        "removed_count": counts["removed"],
+        "removed_paths": paths["removed"],
+        "total_count": total_count,
+        "paths_truncated": total_count > sum(len(items) for items in paths.values()),
+    }
 
 
 def _normalize_group_text(value: object) -> str | None:
@@ -217,14 +511,17 @@ async def _resolved_security(resolved: ResolvedControlPlane) -> Security | None:
     get_security = cast("Callable[[], Awaitable[Security]] | None", getattr(resolved, "get_security", None))
     if get_security is not None:
         return await get_security()
-    return getattr(resolved, "security", None)
+    security = getattr(resolved, "security", None)
+    return security if isinstance(security, Security) else None
 
 
 def _canonical_compare_payload(kind: CompareKind, item: dict[str, Any]) -> dict[str, Any]:
     """Return the payload shape used for sync comparisons."""
     if kind == "raw":
         return item
-    return canonicalize_resource_item(kind, item)
+    payload = canonicalize_resource_item(kind, item)
+    payload.pop("status", None)
+    return payload
 
 
 def _compare_items(
@@ -300,7 +597,7 @@ def _apply_validate_response_limit(response: dict[str, Any]) -> dict[str, Any]:
     adjusted = dict(response)
     adjusted_items = [dict(item) for item in items]
     adjusted["items"] = adjusted_items
-    warnings: list[str] = []
+    warnings = [warning for warning in adjusted.get("warnings", []) if isinstance(warning, str)]
 
     if _estimate_json_size_bytes(adjusted) <= _MAX_VALIDATE_RESPONSE_BYTES:
         return adjusted
@@ -359,7 +656,7 @@ def _serialize_copy_error(exc: Exception) -> dict[str, Any]:
     """Project an exception into a stable, JSON-friendly error payload."""
     error: dict[str, Any] = {
         "type": type(exc).__name__,
-        "message": str(exc),
+        "message": exception_detail(exc),
     }
     status_code = getattr(exc, "status_code", None)
     if isinstance(status_code, int):
@@ -397,6 +694,7 @@ async def _maybe_get_item(
     item_id: str,
     product: ProductsCore | None = None,
     group_id: str | None = None,
+    hydrate_lookup_content: bool = False,
 ) -> dict[str, Any] | None:
     """Fetch one item and return ``None`` on HTTP 404."""
     try:
@@ -408,6 +706,7 @@ async def _maybe_get_item(
             product=product,
             group_id=group_id,
             security=await _resolved_security(resolved),
+            hydrate_lookup_content=hydrate_lookup_content,
         )
     except CriblControlPlaneError as exc:
         if exc.status_code == HTTP_NOT_FOUND:
@@ -429,7 +728,24 @@ def _index_items(items: Iterable[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     return indexed
 
 
-async def validate_resource_sync(  # noqa: PLR0913
+def _copy_plan_digest(payload: object) -> str:
+    """Return a deterministic digest for a copy plan or config snapshot."""
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _copy_plan_snapshot(kind: ResourceKind, item: dict[str, Any]) -> dict[str, Any]:
+    """Return write-relevant config state for copy-plan drift detection."""
+    snapshot = canonicalize_resource_item(kind, item)
+    snapshot.pop("status", None)
+    if kind == "lookups":
+        for key in ("_content", "_content_type"):
+            if key in item:
+                snapshot[key] = item[key]
+    return snapshot
+
+
+async def validate_resource_sync(
     kind: ResourceKind,
     source_server: str,
     target_server: str,
@@ -438,11 +754,24 @@ async def validate_resource_sync(  # noqa: PLR0913
     group_id: str | None = None,
     target_group_id: str | None = None,
     item_id: str | None = None,
+    item_pattern: str | None = None,
+    item_regex: str | None = None,
+    exclude_item_pattern: str | None = None,
+    exclude_item_regex: str | None = None,
+    case_sensitive: bool = False,
     include_payloads: bool = False,
 ) -> dict[str, Any]:
     """Validate whether two leaders are in sync for a resource scope."""
     spec = get_resource_spec(kind)
     effective_target_group = target_group_id or group_id
+    item_filter, item_selection = _build_item_filter(
+        item_id=item_id,
+        item_pattern=item_pattern,
+        item_regex=item_regex,
+        exclude_item_pattern=exclude_item_pattern,
+        exclude_item_regex=exclude_item_regex,
+        case_sensitive=case_sensitive,
+    )
 
     async with connect_server_pair(source_server, target_server) as (source, target):
         source_group = None
@@ -489,6 +818,7 @@ async def validate_resource_sync(  # noqa: PLR0913
                 {
                     "resource_kind": kind,
                     "scope": spec.scope,
+                    "config_scope": "effective" if spec.scope == "group" else "leader",
                     "source_server": source.server_name,
                     "target_server": target.server_name,
                     "product": product.value if product else None,
@@ -498,6 +828,8 @@ async def validate_resource_sync(  # noqa: PLR0913
                     "target_group_id": resolved_target_group_id,
                     "source_group": source_group.as_dict() if source_group else None,
                     "target_group": target_group.as_dict() if target_group else None,
+                    "item_selection": item_selection,
+                    "matched_count": 1,
                     "in_sync": item_result["status"] == "in_sync",
                     "items": [item_result],
                 }
@@ -521,6 +853,7 @@ async def validate_resource_sync(  # noqa: PLR0913
         )
         source_index = _index_items(source_items)
         target_index = _index_items(target_items)
+        compared_ids = sorted(item_id for item_id in set(source_index) | set(target_index) if item_filter(item_id))
 
         results = [
             _compare_items(
@@ -530,37 +863,42 @@ async def validate_resource_sync(  # noqa: PLR0913
                 target_index.get(compared_id),
                 include_payloads=include_payloads,
             )
-            for compared_id in sorted(set(source_index) | set(target_index))
+            for compared_id in compared_ids
         ]
 
-        return _apply_validate_response_limit(
-            {
-                "resource_kind": kind,
-                "scope": spec.scope,
-                "source_server": source.server_name,
-                "target_server": target.server_name,
-                "product": product.value if product else None,
-                "source_group_selector": group_id,
-                "target_group_selector": effective_target_group,
-                "group_id": resolved_source_group_id,
-                "target_group_id": resolved_target_group_id,
-                "source_group": source_group.as_dict() if source_group else None,
-                "target_group": target_group.as_dict() if target_group else None,
-                "in_sync": all(result["status"] == "in_sync" for result in results),
-                "counts": {
-                    "source": len(source_index),
-                    "target": len(target_index),
-                    "in_sync": sum(result["status"] == "in_sync" for result in results),
-                    "different": sum(result["status"] == "different" for result in results),
-                    "missing_on_source": sum(result["status"] == "missing_on_source" for result in results),
-                    "missing_on_target": sum(result["status"] == "missing_on_target" for result in results),
-                },
-                "items": results,
-            }
-        )
+        response: dict[str, Any] = {
+            "resource_kind": kind,
+            "scope": spec.scope,
+            "config_scope": "effective" if spec.scope == "group" else "leader",
+            "source_server": source.server_name,
+            "target_server": target.server_name,
+            "product": product.value if product else None,
+            "source_group_selector": group_id,
+            "target_group_selector": effective_target_group,
+            "group_id": resolved_source_group_id,
+            "target_group_id": resolved_target_group_id,
+            "source_group": source_group.as_dict() if source_group else None,
+            "target_group": target_group.as_dict() if target_group else None,
+            "item_selection": item_selection,
+            "matched_count": len(compared_ids),
+            "in_sync": all(result["status"] == "in_sync" for result in results),
+            "counts": {
+                "source": sum(compared_id in source_index for compared_id in compared_ids),
+                "target": sum(compared_id in target_index for compared_id in compared_ids),
+                "in_sync": sum(result["status"] == "in_sync" for result in results),
+                "different": sum(result["status"] == "different" for result in results),
+                "missing_on_source": sum(result["status"] == "missing_on_source" for result in results),
+                "missing_on_target": sum(result["status"] == "missing_on_target" for result in results),
+            },
+            "items": results,
+        }
+        warnings = _selection_warnings(item_selection, matched_count=len(compared_ids))
+        if warnings:
+            response["warnings"] = warnings
+        return _apply_validate_response_limit(response)
 
 
-async def copy_resource_config(  # noqa: C901, PLR0912, PLR0913, PLR0915
+async def copy_resource_config(  # ruff: ignore[complex-structure, too-many-branches, too-many-statements]
     kind: ResourceKind,
     source_server: str,
     target_server: str,
@@ -569,13 +907,33 @@ async def copy_resource_config(  # noqa: C901, PLR0912, PLR0913, PLR0915
     group_id: str | None = None,
     target_group_id: str | None = None,
     item_id: str | None = None,
+    item_pattern: str | None = None,
+    item_regex: str | None = None,
+    exclude_item_pattern: str | None = None,
+    exclude_item_regex: str | None = None,
+    case_sensitive: bool = False,
     overwrite: bool = True,
     validate_after: bool = True,
     append_routes: bool = False,
+    dry_run: bool = False,
+    expected_plan_sha256: str | None = None,
 ) -> dict[str, Any]:
-    """Copy one or more configs from a source leader to a target leader."""
+    """Copy one or more configs from a source leader to a target leader.
+
+    Exposed callers should first request a dry-run and then return its
+    ``plan_sha256`` for execution. Internal aggregate workflows may omit the
+    digest while they retain their existing orchestration semantics.
+    """
     spec = get_resource_spec(kind)
     effective_target_group = target_group_id or group_id
+    item_filter, item_selection = _build_item_filter(
+        item_id=item_id,
+        item_pattern=item_pattern,
+        item_regex=item_regex,
+        exclude_item_pattern=exclude_item_pattern,
+        exclude_item_regex=exclude_item_regex,
+        case_sensitive=case_sensitive,
+    )
 
     async with connect_server_pair(source_server, target_server) as (source, target):
         source_group = None
@@ -583,21 +941,12 @@ async def copy_resource_config(  # noqa: C901, PLR0912, PLR0913, PLR0915
         resolved_source_group_id = group_id
         resolved_target_group_id = effective_target_group
         if spec.scope == "group":
-            source_group = await _resolve_group_selector(
-                source,
-                selector=group_id,
-                product=product,
-            )
-            target_group = await _resolve_group_selector(
-                target,
-                selector=effective_target_group,
-                product=product,
-            )
+            source_group = await _resolve_group_selector(source, selector=group_id, product=product)
+            target_group = await _resolve_group_selector(target, selector=effective_target_group, product=product)
             resolved_source_group_id = source_group.group_id
             resolved_target_group_id = target_group.group_id
 
         if item_id is not None:
-            source_items = {}
             source_item = await get_resource(
                 source.client,
                 kind,
@@ -608,23 +957,27 @@ async def copy_resource_config(  # noqa: C901, PLR0912, PLR0913, PLR0915
                 security=await _resolved_security(source),
                 hydrate_lookup_content=kind == "lookups",
             )
-            source_items[item_id] = source_item
+            source_items = {item_id: source_item}
         else:
-            source_items = _index_items(
-                await list_resource(
-                    source.client,
-                    kind,
-                    timeout_ms=source.config.timeout_ms,
-                    product=product,
-                    group_id=resolved_source_group_id,
-                    security=await _resolved_security(source),
-                    hydrate_lookup_content=kind == "lookups",
-                )
+            source_items = _filter_indexed_items(
+                _index_items(
+                    await list_resource(
+                        source.client,
+                        kind,
+                        timeout_ms=source.config.timeout_ms,
+                        product=product,
+                        group_id=resolved_source_group_id,
+                        security=await _resolved_security(source),
+                        hydrate_lookup_content=kind == "lookups",
+                    )
+                ),
+                item_filter,
             )
 
-        item_results: list[dict[str, Any]] = []
+        inspections: list[tuple[str, dict[str, Any], dict[str, Any] | None, dict[str, Any]]] = []
+        plan_items: list[dict[str, Any]] = []
         for current_item_id, source_item in source_items.items():
-            attempted_action = "inspect_target"
+            target_item: dict[str, Any] | None = None
             try:
                 target_item = await _maybe_get_item(
                     target,
@@ -633,104 +986,62 @@ async def copy_resource_config(  # noqa: C901, PLR0912, PLR0913, PLR0915
                     product=product,
                     group_id=resolved_target_group_id,
                 )
-
                 if target_item is None:
                     if spec.supports("create"):
-                        attempted_action = "create"
-                        await create_resource(
-                            target.client,
-                            kind,
-                            item=source_item,
-                            timeout_ms=target.config.timeout_ms,
-                            product=product,
-                            group_id=resolved_target_group_id,
-                            security=await _resolved_security(target),
-                        )
-                        action = "created"
+                        plan_result = {"item_id": current_item_id, "action": "would_create"}
                     elif kind == "routes" and spec.supports("update"):
-                        item_results.append(
-                            {
-                                "item_id": current_item_id,
-                                "action": "unsupported",
-                                "reason": "Routes require an existing target route set before they can be updated or appended.",
-                            }
-                        )
-                        continue
-                    else:
-                        item_results.append(
-                            {
-                                "item_id": current_item_id,
-                                "action": "unsupported",
-                                "reason": f"Create is not supported for resource kind '{kind}'.",
-                            }
-                        )
-                        continue
-                elif not overwrite:
-                    item_results.append(
-                        {
+                        plan_result = {
                             "item_id": current_item_id,
-                            "action": "skipped",
-                            "reason": "Target item already exists and overwrite is disabled.",
+                            "action": "unsupported",
+                            "reason": "Routes require an existing target route set before they can be updated or appended.",
                         }
-                    )
-                    continue
+                    else:
+                        plan_result = {
+                            "item_id": current_item_id,
+                            "action": "unsupported",
+                            "reason": f"Create is not supported for resource kind '{kind}'.",
+                        }
+                elif not overwrite:
+                    plan_result = {
+                        "item_id": current_item_id,
+                        "action": "would_skip",
+                        "reason": "Target item already exists and overwrite is disabled.",
+                    }
                 elif kind == "routes" and append_routes:
-                    attempted_action = "append"
-                    await append_resource(
-                        target.client,
-                        kind,
-                        item_id=current_item_id,
-                        item=source_item,
-                        timeout_ms=target.config.timeout_ms,
-                        group_id=_require_resolved_target_group_id(resolved_target_group_id),
-                    )
-                    action = "appended"
+                    plan_result = {"item_id": current_item_id, "action": "would_append"}
                 else:
-                    attempted_action = "update"
-                    await update_resource(
-                        target.client,
-                        kind,
-                        item_id=current_item_id,
-                        item=source_item,
-                        timeout_ms=target.config.timeout_ms,
-                        product=product,
-                        group_id=resolved_target_group_id,
-                        security=await _resolved_security(target),
-                    )
-                    action = "updated"
-            except Exception as exc:  # noqa: BLE001 - accumulate per-item failures in batch copy results
-                item_results.append(
-                    _build_failed_copy_result(
-                        current_item_id,
-                        attempted_action=attempted_action,
-                        exc=exc,
-                    )
+                    comparison = _compare_items(kind, current_item_id, source_item, target_item)
+                    if comparison["status"] == "in_sync":
+                        plan_result = {
+                            "item_id": current_item_id,
+                            "action": "would_skip",
+                            "reason": "Target item is already semantically in sync.",
+                        }
+                    else:
+                        plan_result = {
+                            "item_id": current_item_id,
+                            "action": "would_update",
+                            "semantic_changes": _semantic_change_summary(kind, source_item, target_item),
+                        }
+            except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - include target read failures in the reviewed plan
+                plan_result = _build_failed_copy_result(
+                    current_item_id,
+                    attempted_action="inspect_target",
+                    exc=exc,
                 )
-                continue
 
-            result: dict[str, Any] = {
-                "item_id": current_item_id,
-                "action": action,
-            }
-            if validate_after:
-                try:
-                    result["validation"] = _compare_items(
-                        kind,
-                        current_item_id,
-                        source_item,
-                        await _maybe_get_item(
-                            target,
-                            kind,
-                            item_id=current_item_id,
-                            product=product,
-                            group_id=resolved_target_group_id,
-                        ),
-                    )
-                except Exception as exc:  # noqa: BLE001 - preserve successful writes even if validation lookup fails
-                    result["validation_error"] = _serialize_copy_error(exc)
-            item_results.append(result)
+            inspections.append((current_item_id, source_item, target_item, plan_result))
+            plan_items.append(
+                {
+                    **plan_result,
+                    "source_sha256": _copy_plan_digest(_copy_plan_snapshot(kind, source_item)),
+                    "target_sha256": (
+                        _copy_plan_digest(_copy_plan_snapshot(kind, target_item)) if target_item is not None else None
+                    ),
+                }
+            )
 
-        return {
+        response_base: dict[str, Any] = {
             "resource_kind": kind,
             "scope": spec.scope,
             "source_server": source.server_name,
@@ -742,6 +1053,147 @@ async def copy_resource_config(  # noqa: C901, PLR0912, PLR0913, PLR0915
             "target_group_id": resolved_target_group_id,
             "source_group": source_group.as_dict() if source_group else None,
             "target_group": target_group.as_dict() if target_group else None,
+            "item_selection": item_selection,
+            "matched_count": len(source_items),
+            "overwrite": overwrite,
+            "validate_after": validate_after,
+            "append_routes": append_routes,
+        }
+        stable_plan_items = sorted(plan_items, key=lambda result: str(result["item_id"]))
+        plan_sha256 = _copy_plan_digest({**response_base, "items": stable_plan_items})
+
+        if dry_run:
+            response: dict[str, Any] = {
+                **response_base,
+                "dry_run": True,
+                "plan_sha256": plan_sha256,
+                "copied_count": 0,
+                "created_count": 0,
+                "updated_count": 0,
+                "appended_count": 0,
+                "skipped_count": sum(result.get("action") == "would_skip" for result in plan_items),
+                "unsupported_count": sum(result.get("action") == "unsupported" for result in plan_items),
+                "failed_count": sum(result.get("action") == "failed" for result in plan_items),
+                "planned_count": sum(
+                    result.get("action") in {"would_append", "would_create", "would_update"} for result in plan_items
+                ),
+                "planned_created_count": sum(result.get("action") == "would_create" for result in plan_items),
+                "planned_updated_count": sum(result.get("action") == "would_update" for result in plan_items),
+                "planned_appended_count": sum(result.get("action") == "would_append" for result in plan_items),
+                "planned_skipped_count": sum(result.get("action") == "would_skip" for result in plan_items),
+                "items": [plan_result for _, _, _, plan_result in inspections],
+            }
+            warnings = _selection_warnings(item_selection, matched_count=len(source_items))
+            if warnings:
+                response["warnings"] = warnings
+            return response
+
+        if expected_plan_sha256 is not None and expected_plan_sha256 != plan_sha256:
+            msg = (
+                f"The reviewed copy plan is stale (expected {expected_plan_sha256}, current {plan_sha256}). "
+                "Review a new dry-run plan."
+            )
+            raise ValueError(msg)
+
+        item_results: list[dict[str, Any]] = []
+        for current_item_id, source_item, _target_item, plan_result in inspections:
+            planned_action = plan_result.get("action")
+            if planned_action in {"failed", "unsupported"}:
+                item_results.append(plan_result)
+                continue
+            if planned_action == "would_skip":
+                item_results.append({**plan_result, "action": "skipped"})
+                continue
+
+            attempted_action = str(planned_action).removeprefix("would_")
+            try:
+                if planned_action == "would_create":
+                    await create_resource(
+                        target.client,
+                        kind,
+                        item=source_item,
+                        timeout_ms=target.config.timeout_ms,
+                        product=product,
+                        group_id=resolved_target_group_id,
+                        security=await _resolved_security(target),
+                    )
+                    action = "created"
+                elif planned_action == "would_append":
+                    await append_resource(
+                        target.client,
+                        kind,
+                        item_id=current_item_id,
+                        item=source_item,
+                        timeout_ms=target.config.timeout_ms,
+                        group_id=_require_resolved_target_group_id(resolved_target_group_id),
+                        security=await _resolved_security(target),
+                    )
+                    action = "appended"
+                else:
+                    await update_resource(
+                        target.client,
+                        kind,
+                        item_id=current_item_id,
+                        item=source_item,
+                        timeout_ms=target.config.timeout_ms,
+                        product=product,
+                        group_id=resolved_target_group_id,
+                        security=await _resolved_security(target),
+                    )
+                    action = "updated"
+            except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - accumulate per-item failures in batch copy results
+                item_results.append(_build_failed_copy_result(current_item_id, attempted_action=attempted_action, exc=exc))
+                continue
+
+            result: dict[str, Any] = {"item_id": current_item_id, "action": action}
+            semantic_changes = plan_result.get("semantic_changes")
+            if isinstance(semantic_changes, dict):
+                result["semantic_changes"] = semantic_changes
+            item_results.append(result)
+
+        successful_results = [result for result in item_results if result.get("action") in {"appended", "created", "updated"}]
+        if validate_after and successful_results:
+            try:
+                if item_id is not None:
+                    persisted_target = await _maybe_get_item(
+                        target,
+                        kind,
+                        item_id=item_id,
+                        product=product,
+                        group_id=resolved_target_group_id,
+                        hydrate_lookup_content=kind == "lookups",
+                    )
+                    target_validation_items = {item_id: persisted_target} if persisted_target is not None else {}
+                else:
+                    target_validation_items = _index_items(
+                        await list_resource(
+                            target.client,
+                            kind,
+                            timeout_ms=target.config.timeout_ms,
+                            product=product,
+                            group_id=resolved_target_group_id,
+                            security=await _resolved_security(target),
+                            hydrate_lookup_content=kind == "lookups",
+                        )
+                    )
+            except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - preserve successful writes even if validation lookup fails
+                validation_error = _serialize_copy_error(exc)
+                for result in successful_results:
+                    result["validation_error"] = validation_error
+            else:
+                for result in successful_results:
+                    current_item_id = str(result["item_id"])
+                    result["validation"] = _compare_items(
+                        kind,
+                        current_item_id,
+                        source_items.get(current_item_id),
+                        target_validation_items.get(current_item_id),
+                    )
+
+        response = {
+            **response_base,
+            "dry_run": False,
+            "executed_plan_sha256": plan_sha256,
             "copied_count": sum(result.get("action") in {"appended", "created", "updated"} for result in item_results),
             "created_count": sum(result.get("action") == "created" for result in item_results),
             "updated_count": sum(result.get("action") == "updated" for result in item_results),
@@ -751,6 +1203,10 @@ async def copy_resource_config(  # noqa: C901, PLR0912, PLR0913, PLR0915
             "failed_count": sum(result.get("action") == "failed" for result in item_results),
             "items": item_results,
         }
+        warnings = _selection_warnings(item_selection, matched_count=len(source_items))
+        if warnings:
+            response["warnings"] = warnings
+        return response
 
 
 __all__ = [

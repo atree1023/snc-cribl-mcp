@@ -10,7 +10,7 @@ from typing import Any, cast
 
 from .config_objects import ConfigObjectKind
 
-type JsonValue = dict[str, "JsonValue"] | list["JsonValue"] | str | int | float | bool | None
+type JsonValue = dict[str, JsonValue] | list[JsonValue] | str | int | float | bool | None
 
 _MAX_DIFFERENCES = 100
 _IDENTITY_LEAVES = {
@@ -218,7 +218,7 @@ def _semantic_in_sync(sync_result: dict[str, Any], items: list[dict[str, Any]]) 
 
 
 def _semantic_warnings(sync_result: dict[str, Any]) -> list[str]:
-    warnings = [warning for warning in sync_result.get("warnings", []) if isinstance(warning, str)]
+    warnings: list[str] = [warning for warning in sync_result.get("warnings", []) if isinstance(warning, str)]
     omitted_count = _omitted_item_count(sync_result)
     if _sync_response_was_truncated(sync_result) and sync_result.get("in_sync") is not True:
         warnings.append(
@@ -235,6 +235,16 @@ def semantic_validation_from_sync_result(kind: ConfigObjectKind, sync_result: di
         if isinstance(item, dict)
     ]
     warnings = _semantic_warnings(sync_result)
+    missing_on_source = sum(item["semantic_status"] == "missing_on_source" for item in items)
+    missing_on_target = sum(item["semantic_status"] == "missing_on_target" for item in items)
+    not_evaluated = sum(item["semantic_status"] == "not_evaluated" for item in items)
+    classified_statuses = {
+        "functionally_equivalent",
+        "functional_difference",
+        "missing_on_source",
+        "missing_on_target",
+        "not_evaluated",
+    }
     result: dict[str, Any] = {
         **{key: value for key, value in sync_result.items() if key not in {"in_sync", "items", "counts", "warnings"}},
         "semantic_evaluation_complete": not _sync_response_was_truncated(sync_result),
@@ -242,9 +252,11 @@ def semantic_validation_from_sync_result(kind: ConfigObjectKind, sync_result: di
         "semantic_counts": {
             "functionally_equivalent": sum(item["semantic_status"] == "functionally_equivalent" for item in items),
             "functional_difference": sum(item["semantic_status"] == "functional_difference" for item in items),
-            "missing_or_unavailable": sum(
-                item["semantic_status"] not in {"functionally_equivalent", "functional_difference"} for item in items
-            ),
+            "missing_on_source": missing_on_source,
+            "missing_on_target": missing_on_target,
+            "missing": missing_on_source + missing_on_target,
+            "not_evaluated": not_evaluated,
+            "unavailable": sum(item["semantic_status"] not in classified_statuses for item in items),
         },
         "items": items,
     }

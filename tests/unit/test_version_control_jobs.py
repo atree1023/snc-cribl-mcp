@@ -1,0 +1,265 @@
+"""Unit tests for non-blocking version-control mutation jobs."""
+
+from __future__ import annotations
+
+import asyncio
+import sqlite3
+import threading
+from contextlib import closing
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from snc_cribl_mcp.operations.version_control_jobs import JobContext, VersionControlJobManager
+
+
+async def _wait_for_terminal(manager: VersionControlJobManager, job_id: str) -> dict[str, Any]:
+    """Poll one job until it reaches a terminal state."""
+    for _ in range(100):
+        snapshot = await manager.get(job_id=job_id)
+        if snapshot["status"] in {"completed", "failed"}:
+            return snapshot
+        await asyncio.sleep(0.01)
+    msg = f"Timed out waiting for test job {job_id}."
+    raise AssertionError(msg)
+
+
+@pytest.mark.asyncio
+async def test_blocking_mutation_runs_off_event_loop_and_returns_bounded_result() -> None:
+    """A blocking SDK operation should not prevent job status polling."""
+    manager = VersionControlJobManager()
+    started = threading.Event()
+    release = threading.Event()
+
+    async def _runner() -> dict[str, Any]:
+        started.set()
+        if not release.wait(timeout=2):
+            msg = "Test worker was not released."
+            raise RuntimeError(msg)
+        return {"status": "deployed", "executed_plan_sha256": "plan-1"}
+
+    accepted = await manager.submit(
+        operation="commit_and_deploy_group",
+        server="prod",
+        expected_plan_sha256="plan-1",
+        runner=_runner,
+    )
+
+    assert accepted["status"] == "accepted"
+    assert accepted["poll_with"] == "get_config_deployment_job"
+    assert await asyncio.to_thread(started.wait, 1)
+    running = await asyncio.wait_for(manager.get(job_id=str(accepted["job_id"])), timeout=0.1)
+    pending_target = await manager.get(job_id=str(accepted["job_id"]), target="prod")
+    recent = await manager.get()
+    assert running["status"] == "running"
+    assert pending_target["target_detail"] == {
+        "server": "prod",
+        "status": "pending",
+        "message": "Target detail is not available yet.",
+    }
+    with pytest.raises(ValueError, match="does not include target"):
+        await manager.get(job_id=str(accepted["job_id"]), target="other")
+    assert "result" not in recent["jobs"][0]
+
+    release.set()
+    completed = await _wait_for_terminal(manager, str(accepted["job_id"]))
+
+    assert completed["status"] == "completed"
+    assert completed["result"] == {"status": "deployed", "executed_plan_sha256": "plan-1"}
+    assert completed["started_at"] is not None
+    assert completed["completed_at"] is not None
+
+
+@pytest.mark.asyncio
+async def test_jobs_serialize_per_server_and_report_worker_errors() -> None:
+    """Mutations for one Leader should run in order while failures remain pollable."""
+    manager = VersionControlJobManager()
+    first_started = threading.Event()
+    first_release = threading.Event()
+    second_started = threading.Event()
+
+    async def _first() -> dict[str, Any]:
+        first_started.set()
+        first_release.wait(timeout=2)
+        return {"status": "completed"}
+
+    async def _second() -> dict[str, Any]:
+        second_started.set()
+        return {"status": "completed"}
+
+    first = await manager.submit(
+        operation="first",
+        server="prod",
+        expected_plan_sha256="one",
+        runner=_first,
+    )
+    second = await manager.submit(
+        operation="second",
+        server="prod",
+        expected_plan_sha256="two",
+        runner=_second,
+    )
+    assert await asyncio.to_thread(first_started.wait, 1)
+    await asyncio.sleep(0.05)
+    assert not second_started.is_set()
+
+    first_release.set()
+    assert (await _wait_for_terminal(manager, str(first["job_id"])))["status"] == "completed"
+    assert (await _wait_for_terminal(manager, str(second["job_id"])))["status"] == "completed"
+    assert second_started.is_set()
+
+    class _StatusError(RuntimeError):
+        status_code = 503
+
+    async def _failure() -> dict[str, Any]:
+        raise _StatusError("x" * 3000)
+
+    failed = await manager.submit(
+        operation="push_config_git",
+        server="other",
+        expected_plan_sha256="three",
+        runner=_failure,
+    )
+    failure = await _wait_for_terminal(manager, str(failed["job_id"]))
+    assert failure["status"] == "failed"
+    assert failure["error"] == {
+        "type": "_StatusError",
+        "message": "x" * 2000,
+        "message_truncated": True,
+        "status_code": 503,
+    }
+
+
+@pytest.mark.asyncio
+async def test_job_registry_validates_queries_and_prunes_completed_history() -> None:
+    """The process-local registry should remain bounded and reject invalid lookups."""
+    with pytest.raises(ValueError, match="at least 1"):
+        VersionControlJobManager(max_retained_jobs=0)
+
+    manager = VersionControlJobManager(max_retained_jobs=1)
+
+    async def _runner() -> dict[str, Any]:
+        return {"status": "completed"}
+
+    first = await manager.submit(
+        operation="first",
+        server=None,
+        expected_plan_sha256=None,
+        runner=_runner,
+    )
+    await _wait_for_terminal(manager, str(first["job_id"]))
+    second = await manager.submit(
+        operation="second",
+        server=None,
+        expected_plan_sha256=None,
+        runner=_runner,
+    )
+    await _wait_for_terminal(manager, str(second["job_id"]))
+
+    with pytest.raises(ValueError, match="Unknown"):
+        await manager.get(job_id=str(first["job_id"]))
+    with pytest.raises(ValueError, match="between 1 and 100"):
+        await manager.get(limit=0)
+
+
+@pytest.mark.asyncio
+async def test_durable_jobs_restore_progress_details_and_interrupted_request(tmp_path: Path) -> None:
+    """Restart recovery should preserve request/detail state and mark active jobs resumable."""
+    database = tmp_path / "jobs.sqlite3"
+    manager = VersionControlJobManager(database_path=database)
+
+    async def _runner(context: JobContext) -> dict[str, Any]:
+        context.update_progress({"total": 2, "completed": 1, "failed": 0, "running": 1})
+        context.set_target_detail("leader-a", {"status": "applied"})
+        return {"status": "partial_failure"}
+
+    accepted = await manager.submit_aggregate(
+        operation="replicate_config_manifest",
+        servers=("leader-a", "leader-b"),
+        expected_plan_sha256="plan",
+        runner=_runner,
+        request={"manifest_path": "wave.yaml"},
+    )
+    completed = await _wait_for_terminal(manager, str(accepted["job_id"]))
+    assert completed["servers"] == ["leader-a", "leader-b"]
+    detail = await manager.get(job_id=str(accepted["job_id"]), target="leader-a")
+    assert detail["target_detail"] == {"status": "applied"}
+
+    with closing(sqlite3.connect(database)) as connection, connection:
+        connection.execute(
+            "UPDATE config_jobs SET status = 'running', completed_at = NULL WHERE job_id = ?",
+            (accepted["job_id"],),
+        )
+    restored = VersionControlJobManager(database_path=database)
+    interrupted = await restored.get(job_id=str(accepted["job_id"]))
+    assert interrupted["status"] == "interrupted"
+    assert interrupted["error"]["type"] == "ProcessRestart"
+    assert restored.resume_request(str(accepted["job_id"]), operation="replicate_config_manifest") == {
+        "manifest_path": "wave.yaml"
+    }
+    assert restored.target_details(str(accepted["job_id"]))["leader-a"] == {"status": "applied"}
+
+    with pytest.raises(ValueError, match="belongs to operation"):
+        restored.resume_request(str(accepted["job_id"]), operation="commit_and_deploy_manifest")
+    with pytest.raises(ValueError, match="target requires job_id"):
+        await restored.get(target="leader-a")
+
+    manager.close()
+    restored.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail", [False, True])
+async def test_long_poll_returns_early_on_terminal_without_blocking_reads(*, fail: bool) -> None:
+    """A single call waits for completion/failure while immediate reads remain responsive."""
+    manager = VersionControlJobManager(poll_interval=lambda: 120)
+    release = threading.Event()
+
+    async def _runner() -> dict[str, Any]:
+        await asyncio.to_thread(release.wait, 2)
+        if fail:
+            msg = "expected worker failure"
+            raise RuntimeError(msg)
+        return {"status": "done"}
+
+    accepted = await manager.submit(operation="test", server="one", expected_plan_sha256=None, runner=_runner)
+    assert accepted["poll_interval_seconds"] == 120
+    poll = asyncio.create_task(manager.get(job_id=accepted["job_id"], wait_seconds=120))
+    try:
+        await asyncio.sleep(0.02)
+        assert not poll.done()
+        immediate = await asyncio.wait_for(manager.get(job_id=accepted["job_id"]), timeout=0.2)
+        assert immediate["status"] == "running"
+    finally:
+        release.set()
+    result = await asyncio.wait_for(poll, timeout=1)
+    assert result["status"] == ("failed" if fail else "completed")
+    assert await asyncio.wait_for(manager.get(job_id=accepted["job_id"], wait_seconds=120), timeout=0.2) == result
+
+
+@pytest.mark.asyncio
+async def test_long_poll_timeout_and_cancellation_leave_job_running() -> None:
+    """Waiting can time out or be cancelled without cancelling the durable mutation."""
+    manager = VersionControlJobManager()
+    release = threading.Event()
+
+    async def _runner() -> dict[str, Any]:
+        await asyncio.to_thread(release.wait, 5)
+        return {"status": "done"}
+
+    accepted = await manager.submit(operation="test", server="one", expected_plan_sha256=None, runner=_runner)
+    try:
+        result = await manager.get(job_id=accepted["job_id"], wait_seconds=1)
+        assert result["status"] == "running"
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(manager.get(job_id=accepted["job_id"], wait_seconds=60), timeout=0.02)
+        assert (await manager.get(job_id=accepted["job_id"]))["status"] == "running"
+        with pytest.raises(ValueError, match="requires job_id"):
+            await manager.get(wait_seconds=1)
+        for invalid in (-1, 301):
+            with pytest.raises(ValueError, match="wait_seconds"):
+                await manager.get(job_id=accepted["job_id"], wait_seconds=invalid)
+    finally:
+        release.set()
+    assert (await asyncio.wait_for(manager.get(job_id=accepted["job_id"], wait_seconds=60), 1))["status"] == "completed"

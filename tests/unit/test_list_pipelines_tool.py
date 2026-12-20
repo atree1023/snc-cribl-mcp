@@ -10,10 +10,12 @@ from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from cribl_control_plane import CriblControlPlane
 from cribl_control_plane.errors import CriblControlPlaneError
 from cribl_control_plane.models.productscore import ProductsCore
 from fastmcp import Context
 
+import snc_cribl_mcp.operations.pipelines as pipelines_module
 from snc_cribl_mcp.config import CriblConfig
 from snc_cribl_mcp.operations.pipelines import collect_product_pipelines as _collect_product_pipelines
 from snc_cribl_mcp.tools.list_pipelines import register as register_list_pipelines
@@ -48,8 +50,15 @@ class _FakeApp:
 
 
 @pytest.fixture
-def deps_base() -> SimpleNamespace:
+def deps_base(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     """Return base dependencies object with config and products set."""
+
+    async def collect(client: CriblControlPlane, *, server_url: str, timeout_ms: int, pipeline_id: str | None) -> object:
+        if pipeline_id:
+            return await client.pipelines.get_async(id=pipeline_id, server_url=server_url, timeout_ms=timeout_ms)
+        return await client.pipelines.list_async(server_url=server_url, timeout_ms=timeout_ms)
+
+    monkeypatch.setattr(pipelines_module, "collect_pipelines", collect)
     config = CriblConfig(
         url="https://cribl.example.com/api/v1",
         username="user",
@@ -65,7 +74,7 @@ def mock_ctx() -> Context:
     ctx = MagicMock(spec=Context)
     ctx.info = AsyncMock()
     ctx.warning = AsyncMock()
-    return ctx
+    return cast("Context", ctx)
 
 
 @pytest.mark.asyncio
@@ -112,7 +121,7 @@ async def test_list_pipelines_tool_success(deps_base: SimpleNamespace, mock_ctx:
     )
 
     app = _FakeApp()
-    register_list_pipelines(app, deps=deps)  # type: ignore[arg-type]
+    register_list_pipelines(app, deps=deps)  # ty: ignore[invalid-argument-type]
     assert "list_pipelines" in app.tools
 
     data = await app.tools["list_pipelines"](mock_ctx)
@@ -169,7 +178,7 @@ async def test_list_pipelines_tool_with_pipeline_id(deps_base: SimpleNamespace, 
     )
 
     app = _FakeApp()
-    register_list_pipelines(app, deps=deps)  # type: ignore[arg-type]
+    register_list_pipelines(app, deps=deps)  # ty: ignore[invalid-argument-type]
 
     data = await app.tools["list_pipelines"](mock_ctx, pipeline_id="p1")
     pipelines = cast("dict[str, Any]", data["pipelines"])
@@ -220,7 +229,7 @@ async def test_list_pipelines_tool_handles_unavailable_product(
     )
 
     app = _FakeApp()
-    register_list_pipelines(app, deps=deps)  # type: ignore[arg-type]
+    register_list_pipelines(app, deps=deps)  # ty: ignore[invalid-argument-type]
 
     data = await app.tools["list_pipelines"](mock_ctx)
     pipelines = cast("dict[str, Any]", data["pipelines"])
@@ -252,7 +261,7 @@ async def test_list_pipelines_tool_resolves_server_param(
     )
 
     app = _FakeApp()
-    register_list_pipelines(app, deps=deps)  # type: ignore[arg-type]
+    register_list_pipelines(app, deps=deps)  # ty: ignore[invalid-argument-type]
 
     await app.tools["list_pipelines"](mock_ctx, server="dev")
 

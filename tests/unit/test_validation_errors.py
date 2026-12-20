@@ -15,12 +15,12 @@ from snc_cribl_mcp.operations.validation_errors import (
     ErrorMessageContext,
     SDKValidationError,
     ValidationErrorDetails,
-    _build_user_friendly_message,  # pyright: ignore[reportPrivateUsage]
-    _extract_field_value,  # pyright: ignore[reportPrivateUsage]
-    _extract_object_info,  # pyright: ignore[reportPrivateUsage]
-    _format_json_value,  # pyright: ignore[reportPrivateUsage]
-    _parse_error_location,  # pyright: ignore[reportPrivateUsage]
-    _redact_sensitive_values,  # pyright: ignore[reportPrivateUsage]
+    _build_user_friendly_message,
+    _extract_field_value,
+    _extract_object_info,
+    _format_json_value,
+    _parse_error_location,
+    _redact_sensitive_values,
     format_validation_error_response,
     parse_validation_error,
 )
@@ -505,7 +505,7 @@ class TestParseValidationError:
             value: int
 
         with pytest.raises(ValidationError) as exc_info:
-            TestModel(name="test")  # type: ignore[call-arg]
+            TestModel.model_validate({"name": "test"})
 
         details = parse_validation_error(exc_info.value)
 
@@ -522,7 +522,7 @@ class TestParseValidationError:
             count: int
 
         with pytest.raises(ValidationError) as exc_info:
-            TestModel()  # type: ignore[call-arg]
+            TestModel.model_validate({})
 
         details = parse_validation_error(exc_info.value)
 
@@ -540,7 +540,7 @@ class TestParseValidationError:
             inner: Inner
 
         with pytest.raises(ValidationError) as exc_info:
-            Outer(inner={"port": "not-an-int"})  # type: ignore[arg-type]
+            Outer(inner={"port": "not-an-int"})
 
         details = parse_validation_error(exc_info.value)
 
@@ -615,7 +615,7 @@ class TestParseValidationError:
 
         assert len(details) == 1
         # When no type field exists, field_path should be empty
-        assert details[0].field_path == ""
+        assert not details[0].field_path
         assert details[0].object_type is None
 
 
@@ -713,6 +713,55 @@ class TestFormatValidationErrorResponse:
         assert len(result["errors"]) == 2
         # Primary message should be from first error
         assert result["message"] is not None
+
+    def test_collapses_repeated_schema_errors_without_repeating_large_values(self) -> None:
+        """The same schema drift across many nodes should produce one compact counted error."""
+        validation_errors = [
+            ValidationErrorDetails(
+                object_index=index,
+                object_type="aws",
+                field_path="aws.enabled",
+                error_type="bool_type",
+                error_message="Input should be a valid boolean",
+                input_value={"tags": {"environment": "test"}},
+                raw_location=("body", "items", index, "aws", "enabled"),
+            )
+            for index in range(13)
+        ]
+        body = json.dumps(
+            {
+                "items": [
+                    {
+                        "id": f"node-{index}",
+                        "type": "edge",
+                        "aws": {"enabled": "unknown", "tags": {"instance": f"node-{index}"}},
+                    }
+                    for index in range(13)
+                ]
+            }
+        )
+
+        result = format_validation_error_response(
+            resource_type="nodes",
+            product="edge",
+            group_id="(product)",
+            body=body,
+            validation_errors=validation_errors,
+        )
+
+        assert result["error_count"] == 13
+        assert result["unique_error_count"] == 1
+        assert result["message"] == ("13 node records failed SDK validation for 'aws.enabled': Input should be a valid boolean")
+        assert result["errors"] == [
+            {
+                "message": "13 node records failed SDK validation for 'aws.enabled': Input should be a valid boolean",
+                "object_id": None,
+                "object_type": "edge",
+                "field": "aws.enabled",
+                "error_type": "bool_type",
+                "occurrence_count": 13,
+            }
+        ]
 
     def test_includes_actual_value_and_help(self) -> None:
         """Includes actual_value and help text when field value is found."""

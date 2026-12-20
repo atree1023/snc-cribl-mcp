@@ -1,7 +1,5 @@
 """MCP tool: get_config_objects."""
 
-# pyright: reportUnusedFunction=false
-
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
@@ -14,9 +12,19 @@ from fastmcp import Context, FastMCP
 
 from ..operations.config_objects import (
     CONFIG_OBJECT_CATALOG,
-    ConfigObjectDetail,
     ConfigObjectKind,
     shape_config_object_response,
+)
+from .params import (
+    ConfigCursor,
+    ConfigDetail,
+    ConfigGroupId,
+    ConfigKind,
+    ConfigLimit,
+    ConfigSelector,
+    IncludeDependencies,
+    OptionalProduct,
+    Server,
 )
 from .sync_common import ProductName, parse_product
 
@@ -60,31 +68,28 @@ async def _collect_product_results(
     kind: ConfigObjectKind,
     server: str | None,
     product: ProductName | None,
+    group_id: str | None = None,
 ) -> tuple[str, dict[str, dict[str, Any]]]:
     config = deps.resolve_config(server)
     token_manager = deps.get_token_manager(config)
     security = await token_manager.get_security()
     collector = _collector_for_kind(deps, kind)
+    entry = CONFIG_OBJECT_CATALOG[kind]
     results: dict[str, dict[str, Any]] = {}
+    # Push the group scope down to collection so one group's query reads only that
+    # group. Product-scoped kinds (groups) have no per-group fan-out to restrict.
+    scope: dict[str, Any] = {"group_id": group_id} if group_id is not None and entry.scope == "group" else {}
 
     async with deps.create_cp(config, security=security) as client:
         for selected_product in _selected_products(deps.products, product):
-            if CONFIG_OBJECT_CATALOG[kind].requires_security:
-                result = await collector(
-                    client,
-                    security,
-                    product=selected_product,
-                    timeout_ms=config.timeout_ms,
-                    ctx=ctx,
-                )
-            else:
-                result = await collector(
-                    client,
-                    product=selected_product,
-                    timeout_ms=config.timeout_ms,
-                    ctx=ctx,
-                )
-            results[selected_product.value] = result
+            positional = (client, security) if entry.requires_security else (client,)
+            results[selected_product.value] = await collector(
+                *positional,
+                product=selected_product,
+                timeout_ms=config.timeout_ms,
+                ctx=ctx,
+                **scope,
+            )
 
     return config.base_url_str, results
 
@@ -97,25 +102,29 @@ def register(app: FastMCP, *, deps: SimpleNamespace) -> None:
         description=(
             "Query Cribl config objects with bounded results. Supports groups, sources, destinations, "
             "pipelines, routes, breakers, lookups, and variables. Returns compact summaries by default; use filters "
-            "and detail='full' for selected payloads."
+            "and detail='full' for selected payloads. The selector is case-insensitive and supports shell-style "
+            "wildcards such as 'source-sysinfo-*'; without wildcards it performs a substring match. "
+            "Use it instead of the list_* tools when you need filtering, paging, or only part of a large deployment; "
+            "pages default to 50 rows (maximum 250). product and group_id narrow what is read from Cribl, so a "
+            "group-scoped query never reads other groups or fleets; selector and limit only narrow the response."
         ),
         annotations={
             "title": "Get config objects",
             "readOnlyHint": True,
         },
     )
-    async def get_config_objects(  # noqa: PLR0913
+    async def get_config_objects(
         ctx: Context,
-        kind: ConfigObjectKind,
-        server: str | None = None,
-        product: ProductName | None = None,
-        group_id: str | None = None,
-        selector: str | None = None,
-        detail: ConfigObjectDetail = "summary",
+        kind: ConfigKind,
+        server: Server = None,
+        product: OptionalProduct = None,
+        group_id: ConfigGroupId = None,
+        selector: ConfigSelector = None,
+        detail: ConfigDetail = "summary",
         *,
-        include_dependencies: bool = False,
-        cursor: str | None = None,
-        limit: int | None = None,
+        include_dependencies: IncludeDependencies = False,
+        cursor: ConfigCursor = None,
+        limit: ConfigLimit = None,
     ) -> dict[str, Any]:
         """Return a bounded, normalized config object listing."""
         await ctx.info(f"Querying Cribl config objects of kind '{kind}'.")
@@ -125,6 +134,7 @@ def register(app: FastMCP, *, deps: SimpleNamespace) -> None:
             kind=kind,
             server=server,
             product=product,
+            group_id=group_id,
         )
         response = shape_config_object_response(
             kind=kind,

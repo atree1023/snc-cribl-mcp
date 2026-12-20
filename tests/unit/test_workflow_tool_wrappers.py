@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -45,7 +45,7 @@ def mock_ctx() -> Context:
     """Return a Context-like AsyncMock for tool logging."""
     ctx = MagicMock(spec=Context)
     ctx.info = AsyncMock()
-    return ctx
+    return cast("Context", ctx)
 
 
 @pytest.mark.asyncio
@@ -55,7 +55,7 @@ async def test_group_sync_tools_forward_replicate_and_validate_arguments(mock_ct
     validate_impl = AsyncMock(return_value={"in_sync": True})
     app = _FakeApp()
 
-    register_group_sync(app, replicate_impl=replicate_impl, validate_impl=validate_impl)  # type: ignore[arg-type]
+    register_group_sync(app, replicate_impl=replicate_impl, validate_impl=validate_impl)  # ty: ignore[invalid-argument-type]
 
     replicate_result = await app.tools["replicate_group_config"](
         mock_ctx,
@@ -114,7 +114,7 @@ async def test_system_settings_tools_forward_arguments(mock_ctx: Context) -> Non
     validate_impl = AsyncMock(return_value={"in_sync": False})
     app = _FakeApp()
 
-    register_system_settings(app, replicate_impl=replicate_impl, validate_impl=validate_impl)  # type: ignore[arg-type]
+    register_system_settings(app, replicate_impl=replicate_impl, validate_impl=validate_impl)  # ty: ignore[invalid-argument-type]
 
     replicate_result = await app.tools["replicate_system_settings"](
         mock_ctx,
@@ -142,7 +142,7 @@ async def test_sync_user_tool_forwards_arguments(mock_ctx: Context) -> None:
     impl = AsyncMock(return_value={"action": "created"})
     app = _FakeApp()
 
-    register_users(app, impl=impl)  # type: ignore[arg-type]
+    register_users(app, impl=impl)  # ty: ignore[invalid-argument-type]
 
     result = await app.tools["sync_user"](
         mock_ctx,

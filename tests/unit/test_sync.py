@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-# pyright: reportPrivateUsage=false
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -206,6 +205,59 @@ def test_index_items_skips_entries_without_ids() -> None:
     }
 
 
+def test_item_filter_supports_boolean_wildcards_regex_and_exclusions() -> None:
+    """Item filters should support wildcard boolean expressions plus regex selectors."""
+    predicate, details = sync_module._build_item_filter(
+        item_id=None,
+        item_pattern="oodp-* but not oodp-source-*",
+        item_regex=r"^oodp-",
+        exclude_item_pattern=None,
+        exclude_item_regex=r"-tmp$",
+        case_sensitive=False,
+    )
+
+    assert details == {
+        "mode": "filtered",
+        "case_sensitive": False,
+        "item_pattern": "oodp-* but not oodp-source-*",
+        "item_regex": r"^oodp-",
+        "exclude_item_regex": r"-tmp$",
+    }
+    assert predicate("oodp-main")
+    assert predicate("OODP-MAIN")
+    assert not predicate("oodp-source-main")
+    assert not predicate("oodp-main-tmp")
+    assert not predicate("other-main")
+
+    with pytest.raises(ValueError, match="cannot be combined"):
+        sync_module._build_item_filter(
+            item_id="one",
+            item_pattern="two*",
+            item_regex=None,
+            exclude_item_pattern=None,
+            exclude_item_regex=None,
+            case_sensitive=False,
+        )
+    with pytest.raises(ValueError, match="unmatched"):
+        sync_module._build_item_filter(
+            item_id=None,
+            item_pattern="(oodp-*",
+            item_regex=None,
+            exclude_item_pattern=None,
+            exclude_item_regex=None,
+            case_sensitive=False,
+        )
+    with pytest.raises(ValueError, match="Invalid item_regex"):
+        sync_module._build_item_filter(
+            item_id=None,
+            item_pattern=None,
+            item_regex="[",
+            exclude_item_pattern=None,
+            exclude_item_regex=None,
+            case_sensitive=False,
+        )
+
+
 def test_compare_items_raw_bypasses_resource_canonicalization() -> None:
     """Raw comparisons should not depend on one resource kind's canonicalizer."""
     result = sync_module._compare_items(
@@ -217,6 +269,49 @@ def test_compare_items_raw_bypasses_resource_canonicalization() -> None:
 
     assert result["status"] == "different"
     assert result["differing_paths"] == ["size"]
+
+
+def test_compare_items_ignores_runtime_status_but_not_config_drift() -> None:
+    """Config validation should exclude volatile runtime status metadata."""
+    source = {"id": "in_tcp", "port": 10060, "status": {"timestamp": 1}}
+    target = {"id": "in_tcp", "port": 10060, "status": {"timestamp": 2}}
+
+    assert sync_module._compare_items("sources", "in_tcp", source, target)["status"] == "in_sync"
+
+    target["port"] = 10061
+    result = sync_module._compare_items("sources", "in_tcp", source, target)
+    assert result["status"] == "different"
+    assert result["differing_paths"] == ["port"]
+
+
+def test_semantic_change_summary_classifies_config_paths_and_ignores_key_order() -> None:
+    """Copy review summaries should separate true field changes from key-order churn."""
+    source = {
+        "id": "in_test",
+        "type": "tcp",
+        "enabled": True,
+        "nested": {"added": "yes", "changed": 2},
+    }
+    target = {
+        "nested": {"changed": 1, "removed": "yes"},
+        "enabled": True,
+        "type": "tcp",
+        "id": "in_test",
+    }
+
+    summary = sync_module._semantic_change_summary("sources", source, target)
+
+    assert summary == {
+        "added_count": 1,
+        "added_paths": ["nested.added"],
+        "changed_count": 1,
+        "changed_paths": ["nested.changed"],
+        "removed_count": 1,
+        "removed_paths": ["nested.removed"],
+        "total_count": 3,
+        "paths_truncated": False,
+    }
+    assert sync_module._semantic_change_summary("sources", source, dict(reversed(list(source.items()))))["total_count"] == 0
 
 
 @pytest.mark.asyncio
@@ -303,6 +398,7 @@ async def test_validate_resource_sync_collection_reports_differences(monkeypatch
     )
 
     assert result["in_sync"] is False
+    assert result["config_scope"] == "effective"
     assert result["counts"] == {
         "source": 2,
         "target": 2,
@@ -319,6 +415,57 @@ async def test_validate_resource_sync_collection_reports_differences(monkeypatch
     }
     assert "source" not in result["items"][0]
     assert "target" not in result["items"][0]
+
+
+@pytest.mark.asyncio
+async def test_validate_resource_sync_filters_collection_with_boolean_pattern(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Collection validation should compare only IDs matched by item filters."""
+
+    @asynccontextmanager
+    async def _pair(_source: str, _target: str) -> AsyncGenerator[tuple[SimpleNamespace, SimpleNamespace]]:
+        yield _resolved("source"), _resolved("target")
+
+    list_resource = AsyncMock(
+        side_effect=[
+            [
+                {"id": "sdpe-rest-main", "type": "http"},
+                {"id": "sdpe-rest-test", "type": "http"},
+                {"id": "other-rest-main", "type": "http"},
+            ],
+            [
+                {"id": "sdpe-rest-main", "type": "http"},
+                {"id": "sdpe-rest-extra", "type": "http"},
+                {"id": "sdpe-rest-test", "type": "http"},
+            ],
+        ]
+    )
+    monkeypatch.setattr(sync_module, "connect_server_pair", _pair)
+    monkeypatch.setattr(sync_module, "list_resource", list_resource)
+
+    result = await sync_module.validate_resource_sync(
+        "sources",
+        "golden.oak",
+        "cribl.cloud",
+        group_id="default",
+        item_pattern="sdpe-rest-* but not sdpe-rest-test",
+    )
+
+    assert result["item_selection"]["item_pattern"] == "sdpe-rest-* but not sdpe-rest-test"
+    assert result["matched_count"] == 2
+    assert result["counts"] == {
+        "source": 1,
+        "target": 2,
+        "in_sync": 1,
+        "different": 0,
+        "missing_on_source": 1,
+        "missing_on_target": 0,
+    }
+    assert {item["item_id"]: item["status"] for item in result["items"]} == {
+        "sdpe-rest-extra": "missing_on_source",
+        "sdpe-rest-main": "in_sync",
+    }
 
 
 @pytest.mark.asyncio
@@ -483,6 +630,170 @@ async def test_copy_resource_config_continues_after_per_item_write_failure(
 
 
 @pytest.mark.asyncio
+async def test_copy_resource_config_dry_run_filters_and_reports_planned_actions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Dry-run copy should inspect targets and report planned actions without writes."""
+
+    @asynccontextmanager
+    async def _pair(_source: str, _target: str) -> AsyncGenerator[tuple[SimpleNamespace, SimpleNamespace]]:
+        yield _resolved("source"), _resolved("target")
+
+    source_items = [
+        {"id": "oodp-main", "conf": {"output": "default"}},
+        {"id": "oodp-extra", "conf": {"output": "default"}},
+        {"id": "oodp-source-main", "conf": {"output": "default"}},
+        {"id": "other-main", "conf": {"output": "default"}},
+    ]
+    list_resource = AsyncMock(return_value=source_items)
+    maybe_get_item = AsyncMock(side_effect=[None, {"id": "oodp-extra", "conf": {"output": "old"}}])
+    create_resource = AsyncMock()
+    update_resource = AsyncMock()
+
+    monkeypatch.setattr(sync_module, "connect_server_pair", _pair)
+    monkeypatch.setattr(sync_module, "list_resource", list_resource)
+    monkeypatch.setattr(sync_module, "_maybe_get_item", maybe_get_item)
+    monkeypatch.setattr(sync_module, "create_resource", create_resource)
+    monkeypatch.setattr(sync_module, "update_resource", update_resource)
+
+    result = await sync_module.copy_resource_config(
+        "pipelines",
+        "golden.oak",
+        "cribl.cloud",
+        group_id="default",
+        item_pattern="oodp-* but not oodp-source-*",
+        dry_run=True,
+    )
+
+    assert result["dry_run"] is True
+    assert result["matched_count"] == 2
+    assert result["copied_count"] == 0
+    assert result["planned_count"] == 2
+    assert result["planned_created_count"] == 1
+    assert result["planned_updated_count"] == 1
+    assert result["items"] == [
+        {"item_id": "oodp-main", "action": "would_create"},
+        {
+            "item_id": "oodp-extra",
+            "action": "would_update",
+            "semantic_changes": {
+                "added_count": 0,
+                "added_paths": [],
+                "changed_count": 1,
+                "changed_paths": ["conf.output"],
+                "removed_count": 0,
+                "removed_paths": [],
+                "total_count": 1,
+                "paths_truncated": False,
+            },
+        },
+    ]
+    create_resource.assert_not_awaited()
+    update_resource.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_copy_resource_config_skips_semantically_identical_reordered_target(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An identical target with different dictionary order must not be rewritten."""
+
+    @asynccontextmanager
+    async def _pair(_source: str, _target: str) -> AsyncGenerator[tuple[SimpleNamespace, SimpleNamespace]]:
+        yield _resolved("source"), _resolved("target")
+
+    source_item = {"id": "in_test", "type": "tcp", "port": 10060}
+    target_item = {"port": 10060, "type": "tcp", "id": "in_test"}
+    list_resource = AsyncMock(return_value=[source_item])
+    maybe_get_item = AsyncMock(side_effect=[target_item, target_item])
+    update_resource = AsyncMock()
+    monkeypatch.setattr(sync_module, "connect_server_pair", _pair)
+    monkeypatch.setattr(sync_module, "list_resource", list_resource)
+    monkeypatch.setattr(sync_module, "_maybe_get_item", maybe_get_item)
+    monkeypatch.setattr(sync_module, "update_resource", update_resource)
+
+    planned = await sync_module.copy_resource_config(
+        "sources",
+        "source",
+        "target",
+        group_id="default",
+        dry_run=True,
+    )
+    executed = await sync_module.copy_resource_config(
+        "sources",
+        "source",
+        "target",
+        group_id="default",
+        expected_plan_sha256=planned["plan_sha256"],
+    )
+
+    assert planned["planned_count"] == 0
+    assert planned["items"] == [
+        {
+            "item_id": "in_test",
+            "action": "would_skip",
+            "reason": "Target item is already semantically in sync.",
+        }
+    ]
+    assert executed["copied_count"] == 0
+    assert executed["items"][0]["action"] == "skipped"
+    update_resource.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_copy_resource_config_executes_only_exact_reviewed_plan(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Copy execution should reject stale state and accept the exact dry-run digest."""
+
+    @asynccontextmanager
+    async def _pair(_source: str, _target: str) -> AsyncGenerator[tuple[SimpleNamespace, SimpleNamespace]]:
+        yield _resolved("source"), _resolved("target")
+
+    source_item = {"id": "pipe1", "conf": {"output": "default"}}
+    list_resource = AsyncMock(return_value=[source_item])
+    maybe_get_item = AsyncMock(side_effect=[None, None, None])
+    create_resource = AsyncMock(return_value=[source_item])
+    monkeypatch.setattr(sync_module, "connect_server_pair", _pair)
+    monkeypatch.setattr(sync_module, "list_resource", list_resource)
+    monkeypatch.setattr(sync_module, "_maybe_get_item", maybe_get_item)
+    monkeypatch.setattr(sync_module, "create_resource", create_resource)
+
+    plan = await sync_module.copy_resource_config(
+        "pipelines",
+        "source",
+        "target",
+        group_id="default",
+        dry_run=True,
+        validate_after=False,
+    )
+    assert len(plan["plan_sha256"]) == 64
+
+    with pytest.raises(ValueError, match="reviewed copy plan is stale"):
+        await sync_module.copy_resource_config(
+            "pipelines",
+            "source",
+            "target",
+            group_id="default",
+            dry_run=False,
+            validate_after=False,
+            expected_plan_sha256="stale",
+        )
+    create_resource.assert_not_awaited()
+
+    result = await sync_module.copy_resource_config(
+        "pipelines",
+        "source",
+        "target",
+        group_id="default",
+        dry_run=False,
+        validate_after=False,
+        expected_plan_sha256=plan["plan_sha256"],
+    )
+    assert result["executed_plan_sha256"] == plan["plan_sha256"]
+    assert result["items"] == [{"item_id": "pipe1", "action": "created"}]
+    create_resource.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_copy_resource_config_preserves_success_when_validation_lookup_fails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -496,16 +807,9 @@ async def test_copy_resource_config_preserves_success_when_validation_lookup_fai
         {"id": "pipe1", "conf": {"output": "default"}},
         {"id": "pipe2", "conf": {"output": "default"}},
     ]
-    list_resource = AsyncMock(return_value=source_items)
+    list_resource = AsyncMock(side_effect=[source_items, RuntimeError("validation lookup failed")])
     create_resource = AsyncMock(side_effect=[[source_items[0]], [source_items[1]]])
-    maybe_get_item = AsyncMock(
-        side_effect=[
-            None,
-            RuntimeError("validation lookup failed"),
-            None,
-            source_items[1],
-        ]
-    )
+    maybe_get_item = AsyncMock(side_effect=[None, None])
 
     monkeypatch.setattr(sync_module, "connect_server_pair", _pair)
     monkeypatch.setattr(sync_module, "list_resource", list_resource)
@@ -529,8 +833,62 @@ async def test_copy_resource_config_preserves_success_when_validation_lookup_fai
             "message": "validation lookup failed",
         },
     }
-    assert result["items"][1]["action"] == "created"
-    assert result["items"][1]["validation"]["status"] == "in_sync"
+    assert result["items"][1] == {
+        "item_id": "pipe2",
+        "action": "created",
+        "validation_error": {
+            "type": "RuntimeError",
+            "message": "validation lookup failed",
+        },
+    }
+
+
+@pytest.mark.asyncio
+async def test_copy_resource_config_validates_batch_with_same_list_shape_as_sync_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Batch validate_after should compare list-to-list shapes, not a source list to a target get."""
+
+    @asynccontextmanager
+    async def _pair(_source: str, _target: str) -> AsyncGenerator[tuple[SimpleNamespace, SimpleNamespace]]:
+        yield _resolved("source"), _resolved("target")
+
+    source_item = {
+        "id": "source-sysinfo-one",
+        "type": "system_metrics",
+        "notifications": [{"id": "runtime-only-list-shape"}],
+    }
+    persisted_list_item = dict(source_item)
+    list_resource = AsyncMock(side_effect=[[source_item], [persisted_list_item]])
+    maybe_get_item = AsyncMock(return_value=None)
+    create_resource = AsyncMock(return_value=[source_item])
+
+    monkeypatch.setattr(sync_module, "connect_server_pair", _pair)
+    monkeypatch.setattr(sync_module, "list_resource", list_resource)
+    monkeypatch.setattr(sync_module, "_maybe_get_item", maybe_get_item)
+    monkeypatch.setattr(sync_module, "create_resource", create_resource)
+
+    result = await sync_module.copy_resource_config(
+        "sources",
+        "golden.oak",
+        "golden.oak.new",
+        group_id="linux",
+        item_pattern="source-sysinfo-*",
+    )
+
+    assert result["items"] == [
+        {
+            "item_id": "source-sysinfo-one",
+            "action": "created",
+            "validation": {
+                "item_id": "source-sysinfo-one",
+                "status": "in_sync",
+                "differing_paths": [],
+            },
+        }
+    ]
+    assert list_resource.await_count == 2
+    maybe_get_item.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -776,7 +1134,22 @@ async def test_copy_resource_config_updates_existing_target_item(monkeypatch: py
     )
 
     assert result["updated_count"] == 1
-    assert result["items"] == [{"item_id": "pipe1", "action": "updated"}]
+    assert result["items"] == [
+        {
+            "item_id": "pipe1",
+            "action": "updated",
+            "semantic_changes": {
+                "added_count": 0,
+                "added_paths": [],
+                "changed_count": 1,
+                "changed_paths": ["conf.functions.length"],
+                "removed_count": 0,
+                "removed_paths": [],
+                "total_count": 1,
+                "paths_truncated": False,
+            },
+        }
+    ]
     update_resource.assert_awaited_once()
 
 

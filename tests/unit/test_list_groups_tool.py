@@ -5,7 +5,7 @@ tool registration layer (without requiring a running FastMCP app).
 """
 
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -46,7 +46,7 @@ def mock_ctx() -> Context:
     ctx = MagicMock(spec=Context)
     ctx.info = AsyncMock()
     ctx.warning = AsyncMock()
-    return ctx
+    return cast("Context", ctx)
 
 
 @pytest.mark.asyncio
@@ -57,7 +57,7 @@ async def test_list_groups_tool_registration(mock_ctx: Context) -> None:
     # Mock implementation
     mock_impl = AsyncMock(return_value={"groups": {"stream": {"status": "ok"}}})
 
-    register_list_groups(app, impl=mock_impl)  # type: ignore[arg-type]
+    register_list_groups(app, impl=mock_impl)  # ty: ignore[invalid-argument-type]
 
     assert "list_groups" in app.tools
 

@@ -3,14 +3,14 @@
 Covers caching behavior and error handling independent of server subclassing.
 """
 
-# pyright: reportPrivateUsage=false
-
+import json
 from collections.abc import Generator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from pytest_httpx import HTTPXMock
 
 import snc_cribl_mcp.client.token_manager as token_manager_module
 from snc_cribl_mcp.client.token_manager import ExpiredTokenError, TokenManager, get_token_manager
@@ -58,8 +58,8 @@ def _config_with_unique_base_url() -> CriblConfig:
 async def test_get_security_returns_existing() -> None:
     """It should return the cached bearer token without network calls."""
     manager = TokenManager(_config_with_credentials())
-    manager._cached_token = "tok"  # type: ignore[reportPrivateUsage]
-    manager._token_expires_at = datetime.now(UTC) + timedelta(hours=1)  # type: ignore[reportPrivateUsage]
+    manager._cached_token = "tok"
+    manager._token_expires_at = datetime.now(UTC) + timedelta(hours=1)
     security = await manager.get_security()
     assert security.bearer_auth == "tok"
 
@@ -86,9 +86,9 @@ async def test_fetch_new_token_success() -> None:
 async def test_fetch_new_token_missing_credentials_raises() -> None:
     """Missing credentials at fetch time should raise a RuntimeError."""
     manager = TokenManager(_config_with_credentials())
-    manager._config.username = None  # type: ignore[reportPrivateUsage]
-    manager._config.password = None  # type: ignore[reportPrivateUsage]
-    manager._cached_token = None  # type: ignore[reportPrivateUsage]
+    manager._config.username = None
+    manager._config.password = None
+    manager._cached_token = None
 
     with pytest.raises(RuntimeError, match="Username/password or client_id/client_secret"):
         await manager.get_security()
@@ -246,6 +246,34 @@ async def test_request_oauth_token_parses_expires_in() -> None:
     assert expires_in == 3600
 
 
+@pytest.mark.parametrize("payload", [None, [], "not-an-object"])
+async def test_request_oauth_token_rejects_non_object_payload(httpx_mock: HTTPXMock, payload: object) -> None:
+    """Malformed OAuth responses must fail before token caching."""
+    httpx_mock.add_response(method="POST", url=token_manager_module.DEFAULT_OAUTH_TOKEN_URL, text=json.dumps(payload))
+    manager = TokenManager(_config_with_oauth())
+
+    with pytest.raises(TypeError, match="JSON object"):
+        await manager.get_security()
+
+    assert manager._cached_token is None
+    assert manager._token_expires_at is None
+
+
+@pytest.mark.parametrize("token", [None, "", "  ", 123, True, {"token": "unexpected"}, ["unexpected"]])
+async def test_request_oauth_token_rejects_invalid_access_token(httpx_mock: HTTPXMock, token: object) -> None:
+    """Only nonempty string access tokens may reach the authorization header."""
+    httpx_mock.add_response(
+        method="POST", url=token_manager_module.DEFAULT_OAUTH_TOKEN_URL, json={"access_token": token, "expires_in": 3600}
+    )
+    manager = TokenManager(_config_with_oauth())
+
+    with pytest.raises(RuntimeError, match="empty or invalid access token"):
+        await manager.get_security()
+
+    assert manager._cached_token is None
+    assert manager._token_expires_at is None
+
+
 @pytest.mark.asyncio
 async def test_request_oauth_token_invalid_expires_in_logs() -> None:
     """Invalid expires_in values should log a warning and return None."""
@@ -386,10 +414,10 @@ def test_get_token_manager_evicts_empty_oldest_bucket_after_bound(monkeypatch: p
 async def test_expired_cached_token_without_refresh_credentials_raises_specific_error() -> None:
     """Expired cached tokens without refresh credentials should use a catchable error type."""
     manager = TokenManager(_config_with_credentials())
-    manager._cached_token = "preexisting-token"  # type: ignore[reportPrivateUsage]
-    manager._config.username = None  # type: ignore[reportPrivateUsage]
-    manager._config.password = None  # type: ignore[reportPrivateUsage]
-    manager._token_expires_at = datetime.now(UTC) - timedelta(hours=1)  # type: ignore[reportPrivateUsage]
+    manager._cached_token = "preexisting-token"
+    manager._config.username = None
+    manager._config.password = None
+    manager._token_expires_at = datetime.now(UTC) - timedelta(hours=1)
 
     with pytest.raises(ExpiredTokenError, match=r"Expired or near-expiration cached token.*refresh credentials"):
         await manager.get_security()

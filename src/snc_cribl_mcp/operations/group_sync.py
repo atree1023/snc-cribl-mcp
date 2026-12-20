@@ -1,7 +1,5 @@
 """Workflow helpers for replicating whole worker groups and Edge fleets."""
 
-# pyright: reportPrivateUsage=false
-
 from __future__ import annotations
 
 from collections.abc import Iterable
@@ -74,7 +72,7 @@ def _group_level_target_supported(source_group_id: str, target_group_id: str) ->
     return target_group_id == source_group_id
 
 
-async def replicate_group_config(  # noqa: PLR0913
+async def replicate_group_config(
     source_server: str,
     target_server: str,
     *,
@@ -158,7 +156,7 @@ async def replicate_group_config(  # noqa: PLR0913
     }
 
 
-async def validate_group_config_sync(  # noqa: PLR0913
+async def validate_group_config_sync(
     source_server: str,
     target_server: str,
     *,
@@ -213,7 +211,7 @@ async def validate_group_config_sync(  # noqa: PLR0913
                 target_group_id=effective_target_group,
                 include_payloads=include_payloads,
             )
-        except Exception as exc:  # noqa: BLE001 - report per-section validation failures
+        except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - report per-section validation failures
             content_results[kind] = {
                 "resource_kind": kind,
                 "scope": "group",

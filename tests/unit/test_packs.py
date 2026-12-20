@@ -1,7 +1,5 @@
 """Unit tests for top-level Pack operations."""
 
-# pyright: reportPrivateUsage=false
-
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -35,6 +33,21 @@ def _single_response(payload: dict[str, Any]) -> MagicMock:
     response = MagicMock()
     response.model_dump.return_value = payload
     return response
+
+
+class _Page:
+    """Small paginated SDK wrapper for multi-page Pack tests."""
+
+    def __init__(self, *items: dict[str, Any], next_page: object | None = None) -> None:
+        self.result = SimpleNamespace(
+            items=[_single_response(item) for item in items],
+            count=len(items),
+        )
+        self._next_page = next_page
+
+    async def next(self) -> object | None:
+        """Return the configured next page."""
+        return self._next_page
 
 
 def _json_response(url: str, payload: dict[str, Any], status_code: int = 200) -> httpx.Response:
@@ -160,7 +173,7 @@ def test_pack_base_url_requires_configured_server_url(mock_client: MagicMock) ->
 
 
 @pytest.fixture
-def mock_client() -> MagicMock:
+def mock_client(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
     """Return a fake Cribl client with Pack SDK methods."""
     client = MagicMock()
     client.packs.list_async = AsyncMock(return_value=_counted_response({"id": "cribl-okta", "source": "git+repo"}))
@@ -221,6 +234,20 @@ def mock_client() -> MagicMock:
         server_url="https://cribl.example.com/api/v1",
         async_client=MagicMock(spec=httpx.AsyncClient),
     )
+
+    async def pipeline_transport(
+        _client: object, *, collection_url: str, timeout_ms: int, item_id: str | None, security: Security | None = None
+    ) -> object:
+        # The real HTTP boundary is covered in test_pipeline_api.
+        base_url, pack_path = collection_url.rsplit("/p/", 1)
+        kwargs: dict[str, Any] = {"pack": pack_path.removesuffix("/pipelines"), "timeout_ms": timeout_ms}
+        if base_url != client.sdk_configuration.server_url:
+            kwargs["server_url"] = base_url
+        if item_id is not None:
+            return await client.packs.pipelines.get_async(id=item_id, **kwargs)
+        return await client.packs.pipelines.list_async(**kwargs)
+
+    monkeypatch.setattr(packs, "request_pipelines", pipeline_transport)
     return client
 
 
@@ -269,6 +296,39 @@ async def test_collect_packs_forwards_with_parameter(mock_client: MagicMock) -> 
         "items": [{"id": "cribl-okta", "source": "git+repo"}],
         "reported_count": 1,
     }
+
+
+@pytest.mark.asyncio
+async def test_collect_packs_exhausts_sdk_pages_and_supports_collector_counts(mock_client: MagicMock) -> None:
+    """SDK 0.11 Pack wrappers should be exhausted and forward the collector expansion."""
+    second = _Page({"id": "second", "collectors": 2})
+    mock_client.packs.list_async = AsyncMock(return_value=_Page({"id": "first", "collectors": 1}, next_page=second))
+
+    result = await packs.collect_packs(mock_client, timeout_ms=1234, with_="collectors")
+
+    mock_client.packs.list_async.assert_awaited_once_with(with_="collectors", timeout_ms=1234)
+    assert result["count"] == 2
+    assert [item["id"] for item in result["items"]] == ["first", "second"]
+
+
+@pytest.mark.asyncio
+async def test_get_pack_sdk_section_exhausts_all_pages(mock_client: MagicMock) -> None:
+    """SDK-backed Pack sections should not truncate after their first page."""
+    second = _Page({"id": "second", "type": "http"})
+    mock_client.packs.sources.list_async = AsyncMock(
+        return_value=_Page({"id": "first", "type": "system_metrics"}, next_page=second)
+    )
+
+    result = await packs.get_pack(
+        mock_client,
+        timeout_ms=1234,
+        pack_id="cribl-okta",
+        kind="sources",
+        security=Security(bearer_auth="test-token"),
+    )
+
+    assert result["objects"]["total_count"] == 2
+    assert [item["id"] for item in result["objects"]["items"]] == ["first", "second"]
 
 
 @pytest.mark.asyncio
@@ -776,7 +836,7 @@ async def test_update_pack_forwards_upgrade_options(mock_client: MagicMock) -> N
             source="https://example.com/cribl-duo.crbl",
             options=packs.PackUpgradeOptions(
                 allow_custom_functions=True,
-                minor="1",
+                minor=True,
                 spec="2.0.0",
             ),
         ),
@@ -786,7 +846,7 @@ async def test_update_pack_forwards_upgrade_options(mock_client: MagicMock) -> N
         id="cribl-duo",
         source="https://example.com/cribl-duo.crbl",
         allow_custom_functions=True,
-        minor="1",
+        minor=True,
         spec="2.0.0",
         timeout_ms=1234,
         server_url="https://cribl.example.com/api/v1/m/worker-main",

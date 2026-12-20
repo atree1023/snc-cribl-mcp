@@ -19,6 +19,7 @@ async def collect_product_variables(
     product: ProductsCore,
     timeout_ms: int,
     ctx: Context,
+    group_id: str | None = None,
 ) -> ProductResult:
     """Fetch all configured variables for all groups of a product."""
     coll_ctx = CollectionContext(
@@ -27,6 +28,7 @@ async def collect_product_variables(
         timeout_ms=timeout_ms,
         ctx=ctx,
         resource_type="variables",
+        group_id=group_id,
     )
     http_ctx = HttpCollectionContext(
         coll_ctx=coll_ctx,

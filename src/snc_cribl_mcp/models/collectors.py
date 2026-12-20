@@ -908,7 +908,7 @@ class SavedJobCollection(BaseModel):
 
     @property
     def collector_type(self) -> str:
-        """Get the collector type from the collector configuration."""
+        """The collector type from the collector configuration."""
         return str(self.collector.get("type", "unknown"))
 
 
@@ -950,7 +950,7 @@ class SavedJobItem(BaseModel):
 
     @property
     def collector_type(self) -> str | None:
-        """Get the collector type if this is a collector job."""
+        """The collector type if this is a collector job."""
         if self.collector:
             return str(self.collector.get("type", "unknown"))
         return None

@@ -3,8 +3,6 @@
 Exposes Cribl configuration as read-only resources.
 """
 
-# pyright: reportUnusedFunction=false
-
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -17,7 +15,7 @@ from fastmcp import Context, FastMCP
 from .tools.common import resolve_tool_deps
 
 
-def register(app: FastMCP, *, deps: SimpleNamespace) -> None:  # noqa: C901 (many nested resource definitions)
+def register(app: FastMCP, *, deps: SimpleNamespace) -> None:  # ruff: ignore[complex-structure] (many nested resource definitions)
     """Register resources on the provided app instance.
 
     Args:
@@ -81,14 +79,14 @@ def register(app: FastMCP, *, deps: SimpleNamespace) -> None:  # noqa: C901 (man
                     client,
                     timeout_ms=resolved_deps.config.timeout_ms,
                 )
-            except Exception as exc:  # noqa: BLE001 - propagated as JSON error payload
+            except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - propagated as JSON error payload
                 return {
                     "status": "error",
                     "error": str(exc),
                     "error_type": exc.__class__.__name__,
                 }
 
-    async def _run_collect_fn(  # noqa: PLR0913
+    async def _run_collect_fn(
         collect_fn: Callable[..., Awaitable[dict[str, Any]]],
         *,
         client: CriblControlPlane,
@@ -117,6 +115,7 @@ def register(app: FastMCP, *, deps: SimpleNamespace) -> None:  # noqa: C901 (man
                 for collector in (
                     getattr(deps, "collect_product_breakers", None),
                     getattr(deps, "collect_product_lookups", None),
+                    getattr(deps, "collect_product_routes", None),
                     getattr(deps, "collect_product_variables", None),
                 )
                 if collector is not None
@@ -135,7 +134,7 @@ def register(app: FastMCP, *, deps: SimpleNamespace) -> None:  # noqa: C901 (man
                 timeout_ms=timeout_ms,
                 ctx=ctx,
             )
-        except Exception as exc:  # noqa: BLE001 - propagated as JSON error payload
+        except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - propagated as JSON error payload
             return {
                 "status": "error",
                 "error": str(exc),
@@ -164,7 +163,10 @@ def register(app: FastMCP, *, deps: SimpleNamespace) -> None:  # noqa: C901 (man
     @app.resource(
         uri="cribl://groups",
         name="Cribl Groups",
-        description="Return a JSON list of all worker groups and Edge fleets.",
+        description=(
+            "Every Stream worker group and Edge fleet "
+            "on the default leader (first in config.toml), keyed by product (stream, edge), with retrieved_at and base_url."
+        ),
         mime_type="application/json",
         tags={"groups", "config"},
     )
@@ -180,7 +182,10 @@ def register(app: FastMCP, *, deps: SimpleNamespace) -> None:  # noqa: C901 (man
     @app.resource(
         uri="cribl://sources",
         name="Cribl Sources",
-        description="Return a JSON list of all configured sources.",
+        description=(
+            "Configured sources for every Stream worker group and Edge fleet "
+            "on the default leader (first in config.toml), keyed by product (stream, edge), with retrieved_at and base_url."
+        ),
         mime_type="application/json",
         tags={"sources", "config"},
     )
@@ -196,7 +201,10 @@ def register(app: FastMCP, *, deps: SimpleNamespace) -> None:  # noqa: C901 (man
     @app.resource(
         uri="cribl://destinations",
         name="Cribl Destinations",
-        description="Return a JSON list of all configured destinations.",
+        description=(
+            "Configured destinations for every Stream worker group and Edge fleet "
+            "on the default leader (first in config.toml), keyed by product (stream, edge), with retrieved_at and base_url."
+        ),
         mime_type="application/json",
         tags={"destinations", "config"},
     )
@@ -212,7 +220,10 @@ def register(app: FastMCP, *, deps: SimpleNamespace) -> None:  # noqa: C901 (man
     @app.resource(
         uri="cribl://pipelines",
         name="Cribl Pipelines",
-        description="Return a JSON list of all configured pipelines.",
+        description=(
+            "Configured pipelines for every Stream worker group and Edge fleet "
+            "on the default leader (first in config.toml), keyed by product (stream, edge), with retrieved_at and base_url."
+        ),
         mime_type="application/json",
         tags={"pipelines", "config"},
     )
@@ -228,7 +239,10 @@ def register(app: FastMCP, *, deps: SimpleNamespace) -> None:  # noqa: C901 (man
     @app.resource(
         uri="cribl://routes",
         name="Cribl Routes",
-        description="Return a JSON list of all configured routes.",
+        description=(
+            "Configured routes for every Stream worker group and Edge fleet "
+            "on the default leader (first in config.toml), keyed by product (stream, edge), with retrieved_at and base_url."
+        ),
         mime_type="application/json",
         tags={"routes", "config"},
     )
@@ -244,7 +258,10 @@ def register(app: FastMCP, *, deps: SimpleNamespace) -> None:  # noqa: C901 (man
     @app.resource(
         uri="cribl://breakers",
         name="Cribl Event Breakers",
-        description="Return a JSON list of all configured event breakers.",
+        description=(
+            "Configured event breakers for every Stream worker group and Edge fleet "
+            "on the default leader (first in config.toml), keyed by product (stream, edge), with retrieved_at and base_url."
+        ),
         mime_type="application/json",
         tags={"breakers", "config"},
     )
@@ -260,7 +277,10 @@ def register(app: FastMCP, *, deps: SimpleNamespace) -> None:  # noqa: C901 (man
     @app.resource(
         uri="cribl://lookups",
         name="Cribl Lookups",
-        description="Return a JSON list of all configured lookups.",
+        description=(
+            "Configured lookups for every Stream worker group and Edge fleet "
+            "on the default leader (first in config.toml), keyed by product (stream, edge), with retrieved_at and base_url."
+        ),
         mime_type="application/json",
         tags={"lookups", "config"},
     )
@@ -276,7 +296,10 @@ def register(app: FastMCP, *, deps: SimpleNamespace) -> None:  # noqa: C901 (man
     @app.resource(
         uri="cribl://variables",
         name="Cribl Variables",
-        description="Return a JSON list of all configured variables.",
+        description=(
+            "Configured variables for every Stream worker group and Edge fleet "
+            "on the default leader (first in config.toml), keyed by product (stream, edge), with retrieved_at and base_url."
+        ),
         mime_type="application/json",
         tags={"variables", "config"},
     )
@@ -292,7 +315,9 @@ def register(app: FastMCP, *, deps: SimpleNamespace) -> None:  # noqa: C901 (man
     @app.resource(
         uri="cribl://packs",
         name="Cribl Packs",
-        description="Return a JSON list of installed Packs.",
+        description=(
+            "Installed leader-level Packs on the default leader (first in config.toml), with retrieved_at and base_url."
+        ),
         mime_type="application/json",
         tags={"packs", "config"},
     )

@@ -1,7 +1,5 @@
 """Unit tests for whole group/fleet sync workflows."""
 
-# pyright: reportPrivateUsage=false
-
 from __future__ import annotations
 
 from collections.abc import AsyncGenerator

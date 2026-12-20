@@ -1,0 +1,186 @@
+"""HTTP contract regressions for lossless pipeline reads and writes."""
+
+import json
+from typing import Any, Literal
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+from cribl_control_plane.errors import CriblControlPlaneError
+from cribl_control_plane.models.productscore import ProductsCore
+from cribl_control_plane.models.security import Security
+from fastmcp import Context
+from pydantic import ValidationError
+from pytest_httpx import HTTPXMock
+
+from snc_cribl_mcp.client.cribl_client import create_control_plane
+from snc_cribl_mcp.config import CriblConfig
+from snc_cribl_mcp.operations import sync
+from snc_cribl_mcp.operations.packs import get_pack
+from snc_cribl_mcp.operations.pipeline_api import request_pipelines
+from snc_cribl_mcp.operations.pipelines import collect_product_pipelines
+from snc_cribl_mcp.operations.resource_actions import create_resource, get_resource, list_resource, update_resource
+
+BASE = "https://cribl.test/api/v1"
+SCOPED = f"{BASE}/m/fleet/pipelines"
+
+
+@pytest.fixture
+def config() -> CriblConfig:
+    """A test-only SDK configuration."""
+    return CriblConfig(url=BASE, username="user", password="pass")
+
+
+@pytest.fixture
+def pipeline() -> dict[str, Any]:
+    """The SDK's empty schema used to discard this function's complete configuration."""
+    return {
+        "id": "schema_mapper",
+        "conf": {
+            "functions": [
+                {
+                    "id": "local_search_datatype_schema_mapper",
+                    "conf": {"schema": "test-schema", "mappings": [{"field": "source", "enabled": False}], "optional": None},
+                }
+            ],
+            "__template_streamtags": "edge.pipeline_tags",
+            "futureOption": {"enabled": False},
+        },
+    }
+
+
+@pytest.mark.parametrize("method", ["POST", "PATCH"])
+async def test_pipeline_writes_preserve_complete_configuration(
+    config: CriblConfig, pipeline: dict[str, Any], httpx_mock: HTTPXMock, method: Literal["POST", "PATCH"]
+) -> None:
+    """Both writes and their responses preserve fields, false values, and explicit nulls."""
+    url = SCOPED if method == "POST" else f"{SCOPED}/schema_mapper"
+    httpx_mock.add_response(method=method, url=url, json={"count": 1, "items": [pipeline]})
+    security = Security(bearer_auth="test-token")
+    async with create_control_plane(config, security=security) as client:
+        if method == "POST":
+            result = await create_resource(
+                client, "pipelines", item=pipeline, group_id="fleet", timeout_ms=1000, security=security
+            )
+        else:
+            result = await update_resource(
+                client,
+                "pipelines",
+                item_id="schema_mapper",
+                item=pipeline,
+                group_id="fleet",
+                timeout_ms=1000,
+                security=security,
+            )
+    assert result == [pipeline]
+    request = httpx_mock.get_request()
+    assert request is not None
+    assert json.loads(request.content) == pipeline
+    assert request.headers["Authorization"] == "Bearer test-token"
+
+
+async def test_pipeline_resource_reads_exhaust_pages_and_preserve_json(
+    config: CriblConfig, pipeline: dict[str, Any], httpx_mock: HTTPXMock
+) -> None:
+    """The comparison/copy path must see all pages and unmodified function config."""
+    second = {**pipeline, "id": "second"}
+    for offset, items in [(0, [pipeline]), (1, [second]), (2, [])]:
+        httpx_mock.add_response(
+            url=SCOPED + (f"?offset={offset}" if offset else ""), json={"count": len(items), "items": items}
+        )
+    httpx_mock.add_response(url=f"{SCOPED}/schema_mapper", json={"count": 1, "items": [pipeline]})
+    security = Security(bearer_auth="test-token")
+    async with create_control_plane(config, security=security) as client:
+        result = await list_resource(client, "pipelines", group_id="fleet", timeout_ms=1000, security=security)
+        single = await get_resource(
+            client, "pipelines", item_id="schema_mapper", group_id="fleet", timeout_ms=1000, security=security
+        )
+    assert result == [pipeline, second]
+    assert single == pipeline
+
+
+@pytest.mark.parametrize("single", [False, True])
+async def test_pipeline_collector_preserves_json(
+    config: CriblConfig, pipeline: dict[str, Any], httpx_mock: HTTPXMock, *, single: bool
+) -> None:
+    """List tools, resources, and config-object queries use the same lossless collector."""
+    httpx_mock.add_response(url=f"{BASE}/products/edge/groups", json={"count": 1, "items": [{"id": "fleet"}]})
+    httpx_mock.add_response(url=f"{BASE}/products/edge/groups?offset=1", json={"count": 0, "items": []})
+    httpx_mock.add_response(url=SCOPED + ("/schema_mapper" if single else ""), json={"count": 1, "items": [pipeline]})
+    if not single:
+        httpx_mock.add_response(url=f"{SCOPED}?offset=1", json={"count": 0, "items": []})
+    ctx = MagicMock(spec=Context)
+    ctx.info = AsyncMock()
+    ctx.debug = AsyncMock()
+    async with create_control_plane(config, security=Security(bearer_auth="test-token")) as client:
+        result = await collect_product_pipelines(
+            client, product=ProductsCore.EDGE, timeout_ms=1000, ctx=ctx, pipeline_id="schema_mapper" if single else None
+        )
+    assert result["groups"][0]["items"] == [pipeline]
+
+
+@pytest.mark.parametrize("single", [False, True])
+async def test_pack_pipeline_reads_preserve_json(
+    config: CriblConfig, pipeline: dict[str, Any], httpx_mock: HTTPXMock, *, single: bool
+) -> None:
+    """Pack pipeline inspection preserves JSON and distributed Pack URL scoping."""
+    url = f"{BASE}/m/fleet/p/test-pack/pipelines"
+    httpx_mock.add_response(url=url + ("/schema_mapper" if single else ""), json={"count": 1, "items": [pipeline]})
+    if not single:
+        httpx_mock.add_response(url=f"{url}?offset=1", json={"count": 0, "items": []})
+    async with create_control_plane(config) as client:
+        result = await get_pack(
+            client,
+            pack_id="test-pack",
+            timeout_ms=1000,
+            server_url=f"{BASE}/m/fleet",
+            kind="pipelines",
+            detail="full",
+            object_id="schema_mapper" if single else None,
+            security=Security(bearer_auth="test-token"),
+        )
+    assert result["objects"]["items"][0]["payload"] == pipeline
+    assert all(request.headers["Authorization"] == "Bearer test-token" for request in httpx_mock.get_requests())
+
+
+def test_pipeline_drift_digest_distinguishes_explicit_null(pipeline: dict[str, Any]) -> None:
+    """Removing a written null must invalidate the reviewed copy plan."""
+    original = sync._copy_plan_snapshot("pipelines", pipeline)
+    del pipeline["conf"]["functions"][0]["conf"]["optional"]
+    changed = sync._copy_plan_snapshot("pipelines", pipeline)
+    assert sync._copy_plan_digest(original) != sync._copy_plan_digest(changed)
+
+
+@pytest.mark.parametrize("payload", [{}, {"count": 0, "items": None}, {"count": 1, "items": ["bad"]}])
+async def test_pipeline_reads_reject_malformed_responses(config: CriblConfig, httpx_mock: HTTPXMock, payload: object) -> None:
+    """Malformed responses cannot be mistaken for empty configuration."""
+    httpx_mock.add_response(url=SCOPED, json=payload)
+    async with create_control_plane(config, security=Security(bearer_auth="test-token")) as client:
+        with pytest.raises(ValidationError):
+            await request_pipelines(client, collection_url=SCOPED, timeout_ms=1000)
+
+
+async def test_pipeline_pagination_rejects_repeated_pages(
+    config: CriblConfig, pipeline: dict[str, Any], httpx_mock: HTTPXMock
+) -> None:
+    """A server ignoring the offset cannot cause an endless loop or duplicate config."""
+    for url in (SCOPED, f"{SCOPED}?offset=1"):
+        httpx_mock.add_response(url=url, json={"count": 1, "items": [pipeline]})
+    async with create_control_plane(config, security=Security(bearer_auth="test-token")) as client:
+        with pytest.raises(RuntimeError, match="repeated ID"):
+            await request_pipelines(client, collection_url=SCOPED, timeout_ms=1000)
+
+
+async def test_pipeline_http_failure_preserves_status(config: CriblConfig, httpx_mock: HTTPXMock) -> None:
+    """Existing per-group and Pack error handling can still recognize a 404."""
+    httpx_mock.add_response(url=SCOPED, status_code=404)
+    async with create_control_plane(config, security=Security(bearer_auth="test-token")) as client:
+        with pytest.raises(CriblControlPlaneError) as error:
+            await request_pipelines(client, collection_url=SCOPED, timeout_ms=1000)
+    assert error.value.status_code == 404
+
+
+async def test_pipeline_item_id_is_url_encoded(config: CriblConfig, httpx_mock: HTTPXMock) -> None:
+    """A pipeline ID cannot change URL scoping or inject a query string."""
+    httpx_mock.add_response(url=f"{SCOPED}/a%2Fb%3Fc", json={"count": 0, "items": []})
+    async with create_control_plane(config, security=Security(bearer_auth="test-token")) as client:
+        await request_pipelines(client, collection_url=SCOPED, item_id="a/b?c", timeout_ms=1000)

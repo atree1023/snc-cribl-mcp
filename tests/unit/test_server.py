@@ -248,8 +248,8 @@ class TestTokenManager:
             password="pass",
         )
         manager = TokenManager(config)
-        manager._cached_token = "cached-token"  # type: ignore[reportPrivateUsage]
-        manager._token_expires_at = datetime.now(UTC) + timedelta(hours=1)  # type: ignore[reportPrivateUsage]
+        manager._cached_token = "cached-token"
+        manager._token_expires_at = datetime.now(UTC) + timedelta(hours=1)
         security = await manager.get_security()
         assert security.bearer_auth == "cached-token"
 
@@ -271,7 +271,7 @@ class TestTokenManager:
         ):
             security = await manager.get_security()
             assert security.bearer_auth == "new-token-456"
-            assert manager._cached_token == "new-token-456"  # type: ignore[reportPrivateUsage]
+            assert manager._cached_token == "new-token-456"
 
         mock_request.assert_awaited_once()
 
@@ -306,9 +306,9 @@ class TestTokenManager:
             password="testpass",
         )
         manager = TokenManager(config)
-        manager._config.username = None  # type: ignore[reportPrivateUsage]
-        manager._config.password = None  # type: ignore[reportPrivateUsage]
-        manager._cached_token = None  # type: ignore[reportPrivateUsage]
+        manager._config.username = None
+        manager._config.password = None
+        manager._cached_token = None
 
         with pytest.raises(RuntimeError, match="Username/password or client_id/client_secret"):
             await manager.get_security()
@@ -403,6 +403,29 @@ class TestCollectProductGroups:
         assert result["count"] == 1
         assert result["reported_count"] == 1
         assert len(result["items"]) == 1
+
+    @pytest.mark.asyncio
+    async def test_collect_groups_supports_current_sdk_result_wrapper(
+        self,
+        sample_config_group: dict[str, Any],
+    ) -> None:
+        """SDK 0.11 group responses should be read from the result payload."""
+        mock_client = MagicMock()
+        group = MagicMock()
+        group.model_dump.return_value = sample_config_group
+        mock_client.groups.list_async = AsyncMock(return_value=SimpleNamespace(result=SimpleNamespace(items=[group], count=1)))
+        mock_ctx = MagicMock(spec=Context)
+
+        result = await collect_product_groups(
+            mock_client,
+            product=ProductsCore.STREAM,
+            timeout_ms=10000,
+            ctx=mock_ctx,
+        )
+
+        assert result["status"] == "ok"
+        assert result["count"] == 1
+        assert result["items"] == [sample_config_group]
 
     @pytest.mark.asyncio
     async def test_collect_groups_empty_items(self) -> None:

@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 import json
 import logging
+from asyncio import sleep
 from collections import Counter
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -22,13 +22,25 @@ from fastmcp import Context
 from pydantic import ValidationError
 
 from ..config import CriblConfig
-from .common import HTTP_NOT_FOUND, extract_group_id, get_auth_headers, get_group_url, serialize_model
+from .common import (
+    HTTP_NOT_FOUND,
+    collect_paginated_sdk_response_items,
+    counted_sdk_response_items,
+    extract_group_id,
+    get_auth_headers,
+    get_group_url,
+    serialize_model,
+    unwrap_sdk_response,
+)
 from .groups import collect_product_groups
 from .validation_errors import format_validation_error_response, parse_validation_error
 
 logger = logging.getLogger("snc_cribl_mcp.operations.leader_overview")
 
 STATUS_PAGE_LIMIT = 500
+STATUS_RETRY_ATTEMPTS = 3
+STATUS_RETRY_BASE_DELAY_SECONDS = 0.2
+TRANSIENT_STATUS_CODES = frozenset({408, 425, 429, 500, 502, 503, 504})
 SYSTEM_INFO_TOP_FIELDS = ("version", "cribl_version", "criblVersion", "build", "distMode", "hostname", "guid")
 SYSTEM_INFO_NODE_FIELDS = ("hostname", "node", "platform", "release", "architecture")
 SYSTEM_INFO_CRIBL_FIELDS = ("version", "distMode", "guid", "group", "startTime", "installType")
@@ -58,6 +70,45 @@ def _error_result(message: str, *, status_code: int | None = None) -> dict[str, 
 def _unavailable_result(message: str) -> dict[str, Any]:
     """Return a compact unavailable result."""
     return {"status": "unavailable", "message": message}
+
+
+def _exception_text(exc: Exception) -> str:
+    """Return a useful exception description even when ``str(exc)`` is empty."""
+    return str(exc).strip() or type(exc).__name__
+
+
+def _transient_error_result(
+    message: str,
+    *,
+    exc: Exception,
+    attempts: int,
+    status_code: int | None = None,
+) -> dict[str, Any]:
+    """Return a structured retry-exhausted result distinct from a permanent error."""
+    result: dict[str, Any] = {
+        "status": "transient_error",
+        "message": f"{message} after {attempts} attempts: {_exception_text(exc)}",
+        "error_type": type(exc).__name__,
+        "transient": True,
+        "retryable": True,
+        "attempts": attempts,
+    }
+    if status_code is not None:
+        result["status_code"] = status_code
+    return result
+
+
+def _http_error_status_code(exc: httpx.HTTPError) -> int | None:
+    """Extract an HTTP response code when a network exception carries one."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code
+    return None
+
+
+def _http_error_is_transient(exc: httpx.HTTPError) -> bool:
+    """Treat transport failures and retryable HTTP status errors as transient."""
+    status_code = _http_error_status_code(exc)
+    return status_code is None or status_code in TRANSIENT_STATUS_CODES
 
 
 def _as_int(value: object) -> int | None:
@@ -94,33 +145,12 @@ def _as_dict(value: object) -> dict[str, Any] | None:
 
 
 async def _collect_paginated_items(response: object | None) -> tuple[list[dict[str, Any]], int | None]:
-    """Collect items from an SDK response that may expose a paginated wrapper."""
-    items: list[dict[str, Any]] = []
-    reported_count: int | None = None
-    current = response
-
-    while current is not None:
-        counted = getattr(current, "result", current)
-        if reported_count is None:
-            reported = getattr(counted, "count", None)
-            reported_count = reported if isinstance(reported, int) else None
-
-        raw_items = getattr(counted, "items", None)
-        if isinstance(raw_items, list | tuple):
-            typed_items = cast("list[object] | tuple[object, ...]", raw_items)
-            items.extend(_serialize_item(item) for item in typed_items)
-
-        next_func = getattr(current, "next", None)
-        if not callable(next_func):
-            break
-
-        maybe_next = next_func()
-        if inspect.isawaitable(maybe_next):
-            current = await cast("Awaitable[object | None]", maybe_next)
-        else:
-            current = cast("object | None", maybe_next)
-
-    return items, reported_count
+    """Serialize all pages through the shared strict SDK response normalizer."""
+    raw_items, reported_count = await collect_paginated_sdk_response_items(
+        response,
+        context="leader overview SDK response",
+    )
+    return [_serialize_item(item) for item in raw_items], reported_count
 
 
 def _status_validation_error(
@@ -141,6 +171,32 @@ def _status_validation_error(
         body=body,
         validation_errors=validation_errors,
     )
+
+
+def _counted_items_from_validation_body(body: str | None) -> tuple[list[dict[str, Any]], int | None] | None:
+    """Recover raw counted items when an SDK response model rejects valid API data."""
+    if not body:
+        return None
+    try:
+        raw_payload = cast("object", json.loads(body))
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(raw_payload, dict):
+        return None
+    payload = cast("dict[str, object]", raw_payload)
+
+    counted_value = payload.get("result", payload)
+    if not isinstance(counted_value, dict):
+        return None
+    counted = cast("dict[str, object]", counted_value)
+    raw_items_value = counted.get("items")
+    if not isinstance(raw_items_value, list):
+        return None
+
+    raw_items = cast("list[object]", raw_items_value)
+    items = [cast("dict[str, Any]", item) for item in raw_items if isinstance(item, dict)]
+    reported_count = _as_int(counted.get("count"))
+    return items, reported_count
 
 
 def _compact_runtime_status(item: dict[str, Any]) -> dict[str, Any]:
@@ -187,7 +243,7 @@ def _runtime_status_response(items: list[dict[str, Any]], reported_count: int | 
     return result
 
 
-async def _collect_group_statuses(
+async def _collect_group_statuses(  # ruff: ignore[complex-structure, too-many-return-statements]
     overview_ctx: ProductOverviewContext,
     *,
     group_id: str,
@@ -195,35 +251,70 @@ async def _collect_group_statuses(
     list_method: StatusListMethod,
 ) -> dict[str, Any]:
     """Collect source or destination runtime statuses for one group/fleet."""
-    try:
-        response = await list_method(
-            metrics=False,
-            offset=0,
-            limit=STATUS_PAGE_LIMIT,
-            server_url=get_group_url(overview_ctx.client, group_id),
-            timeout_ms=overview_ctx.timeout_ms,
-        )
-        items, reported_count = await _collect_paginated_items(response)
-    except ResponseValidationError as exc:
-        await overview_ctx.ctx.error(
-            f"SDK validation error for {resource_type} status in {overview_ctx.product.value} group '{group_id}': {exc}",
-        )
-        return _status_validation_error(
-            exc=exc,
-            resource_type=resource_type,
-            product=overview_ctx.product,
-            group_id=group_id,
-        )
-    except CriblControlPlaneError as exc:
-        if exc.status_code == HTTP_NOT_FOUND:
-            message = f"{resource_type.capitalize()} status endpoint returned HTTP 404 for group '{group_id}'."
-            await overview_ctx.ctx.warning(message)
-            return _unavailable_result(message)
-        return _error_result(f"Cribl API error while listing {resource_type} status for group '{group_id}': {exc}")
-    except httpx.HTTPError as exc:
-        return _error_result(f"Network error while listing {resource_type} status for group '{group_id}': {exc}")
+    for attempt in range(1, STATUS_RETRY_ATTEMPTS + 1):
+        try:
+            response = await list_method(
+                metrics=False,
+                offset=0,
+                limit=STATUS_PAGE_LIMIT,
+                server_url=get_group_url(overview_ctx.client, group_id),
+                timeout_ms=overview_ctx.timeout_ms,
+            )
+            items, reported_count = await _collect_paginated_items(response)
+        except ResponseValidationError as exc:
+            await overview_ctx.ctx.error(
+                f"SDK validation error for {resource_type} status in {overview_ctx.product.value} "
+                f"group '{group_id}': {_exception_text(exc)}",
+            )
+            return _status_validation_error(
+                exc=exc,
+                resource_type=resource_type,
+                product=overview_ctx.product,
+                group_id=group_id,
+            )
+        except CriblControlPlaneError as exc:
+            if exc.status_code == HTTP_NOT_FOUND:
+                message = f"{resource_type.capitalize()} status endpoint returned HTTP 404 for group '{group_id}'."
+                await overview_ctx.ctx.warning(message)
+                return _unavailable_result(message)
+            if exc.status_code not in TRANSIENT_STATUS_CODES:
+                return _error_result(
+                    f"Cribl API error while listing {resource_type} status for group '{group_id}': {_exception_text(exc)}",
+                    status_code=exc.status_code,
+                )
+            if attempt == STATUS_RETRY_ATTEMPTS:
+                return _transient_error_result(
+                    f"Transient Cribl API error while listing {resource_type} status for group '{group_id}'",
+                    exc=exc,
+                    attempts=attempt,
+                    status_code=exc.status_code,
+                )
+        except httpx.HTTPError as exc:
+            status_code = _http_error_status_code(exc)
+            if not _http_error_is_transient(exc):
+                return _error_result(
+                    f"Network HTTP error while listing {resource_type} status for group '{group_id}': {_exception_text(exc)}",
+                    status_code=status_code,
+                )
+            if attempt == STATUS_RETRY_ATTEMPTS:
+                return _transient_error_result(
+                    f"Transient network error while listing {resource_type} status for group '{group_id}'",
+                    exc=exc,
+                    attempts=attempt,
+                    status_code=status_code,
+                )
+        else:
+            return _runtime_status_response(items, reported_count)
 
-    return _runtime_status_response(items, reported_count)
+        delay = STATUS_RETRY_BASE_DELAY_SECONDS * (2 ** (attempt - 1))
+        await overview_ctx.ctx.warning(
+            f"Transient {resource_type} status failure for group '{group_id}' on attempt "
+            f"{attempt}/{STATUS_RETRY_ATTEMPTS}; retrying in {delay:.1f}s.",
+        )
+        await sleep(delay)
+
+    msg = "Unreachable status retry state."
+    raise RuntimeError(msg)
 
 
 async def _collect_health(client: CriblControlPlane, *, timeout_ms: int) -> dict[str, Any]:
@@ -389,7 +480,13 @@ async def _collect_system_info(
 
 def _summary_first_item(summary_response: object) -> dict[str, Any]:
     """Return the first item from a summary SDK response."""
-    data = serialize_model(summary_response)
+    try:
+        items = counted_sdk_response_items(summary_response, context="product summary response")
+    except RuntimeError:
+        items = []
+    if items:
+        return serialize_model(items[0])
+    data = serialize_model(unwrap_sdk_response(summary_response))
     first = _first_counted_item(data)
     return first or {}
 
@@ -463,6 +560,62 @@ def _version_from_node(item: dict[str, Any]) -> str | None:
     return _as_str(cribl.get("version"))
 
 
+def _group_from_node(item: dict[str, Any]) -> str | None:
+    """Extract a group/fleet identifier across raw and generated SDK node shapes."""
+    for key in ("group", "groupId", "group_id", "fleet", "fleetId", "fleet_id"):
+        value = _as_str(item.get(key))
+        if value is not None:
+            return value
+
+    info = _as_dict(item.get("info"))
+    cribl = _as_dict(info.get("cribl")) if info is not None else None
+    if cribl is not None:
+        for key in ("group", "groupId", "group_id", "fleet", "fleetId", "fleet_id"):
+            value = _as_str(cribl.get(key))
+            if value is not None:
+                return value
+    return None
+
+
+def _node_inventory_result(
+    items: list[dict[str, Any]],
+    reported_count: int | None,
+    *,
+    schema_validation: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build node inventory from serialized SDK items or recovered raw response items."""
+    by_group: Counter[str] = Counter()
+    versions: Counter[str] = Counter()
+    statuses: Counter[str] = Counter()
+    for item in items:
+        group_id = _group_from_node(item)
+        if group_id is not None:
+            by_group[group_id] += 1
+        version = _version_from_node(item)
+        if version is not None:
+            versions[version] += 1
+        status = _as_str(item.get("status"))
+        if status is not None:
+            statuses[status] += 1
+
+    result: dict[str, Any] = {
+        "status": "ok_with_warnings" if schema_validation is not None else "ok",
+        "count": len(items),
+        "by_group": dict(sorted(by_group.items())),
+        "versions": dict(sorted(versions.items())),
+        "statuses": dict(sorted(statuses.items())),
+    }
+    if reported_count is not None:
+        result["reported_count"] = reported_count
+    if schema_validation is not None:
+        result["schema_validation"] = {
+            key: schema_validation[key]
+            for key in ("message", "error_count", "unique_error_count", "errors")
+            if key in schema_validation
+        }
+    return result
+
+
 async def _collect_node_inventory(
     client: CriblControlPlane,
     *,
@@ -481,7 +634,12 @@ async def _collect_node_inventory(
         items, reported_count = await _collect_paginated_items(response)
     except ResponseValidationError as exc:
         await ctx.error(f"SDK validation error for {product.value} nodes: {exc}")
-        return _status_validation_error(exc=exc, resource_type="nodes", product=product, group_id="(product)")
+        validation = _status_validation_error(exc=exc, resource_type="nodes", product=product, group_id="(product)")
+        recovered = _counted_items_from_validation_body(exc.body)
+        if recovered is None:
+            return validation
+        items, reported_count = recovered
+        return _node_inventory_result(items, reported_count, schema_validation=validation)
     except CriblControlPlaneError as exc:
         if exc.status_code == HTTP_NOT_FOUND:
             return _unavailable_result(f"Nodes endpoint returned HTTP 404 for {product.value}.")
@@ -489,41 +647,35 @@ async def _collect_node_inventory(
     except httpx.HTTPError as exc:
         return _error_result(f"Network error while fetching {product.value} nodes: {exc}")
 
-    by_group: Counter[str] = Counter()
-    versions: Counter[str] = Counter()
-    statuses: Counter[str] = Counter()
-    for item in items:
-        group_id = _as_str(item.get("group"))
-        if group_id is not None:
-            by_group[group_id] += 1
-        version = _version_from_node(item)
-        if version is not None:
-            versions[version] += 1
-        status = _as_str(item.get("status"))
-        if status is not None:
-            statuses[status] += 1
+    return _node_inventory_result(items, reported_count)
 
-    result: dict[str, Any] = {
-        "status": "ok",
-        "count": len(items),
-        "by_group": dict(sorted(by_group.items())),
-        "versions": dict(sorted(versions.items())),
-        "statuses": dict(sorted(statuses.items())),
-    }
-    if reported_count is not None:
-        result["reported_count"] = reported_count
-    return result
+
+def _reported_group_node_count(group: dict[str, Any]) -> int:
+    """Return the API-reported node count across alias and field-name serialization."""
+    for key in ("workerCount", "worker_count"):
+        count = _as_int(group.get(key))
+        if count is not None:
+            return count
+    workers = _as_dict(group.get("workers"))
+    if workers is not None:
+        count = _as_int(workers.get("count"))
+        if count is not None:
+            return count
+    return 0
 
 
 def _active_group_count(group: dict[str, Any], node_inventory: dict[str, Any]) -> int:
     """Return the best available node count for a group/fleet."""
     group_id = extract_group_id(group)
     by_group = _as_dict(node_inventory.get("by_group"))
-    if by_group is not None and group_id is not None:
-        node_count = _as_int(by_group.get(group_id))
-        if node_count is not None:
-            return node_count
-    return _as_int(group.get("workerCount")) or 0
+    if by_group is not None:
+        selectors = {value.casefold() for value in (group_id, _as_str(group.get("name"))) if value is not None}
+        for reported_group, raw_count in by_group.items():
+            if reported_group.casefold() in selectors:
+                node_count = _as_int(raw_count)
+                if node_count is not None:
+                    return node_count
+    return _reported_group_node_count(group)
 
 
 async def _build_active_group_report(
@@ -555,14 +707,19 @@ async def _build_active_group_report(
     report: dict[str, Any] = {
         "id": group_id,
         "node_count": node_count,
-        "reported_worker_count": group.get("workerCount"),
+        "reported_worker_count": _reported_group_node_count(group),
         "sources": source_statuses,
         "destinations": destination_statuses,
     }
-    for key in ("name", "description", "type", "configVersion"):
-        value = group.get(key)
+    for output_key, input_keys in (
+        ("name", ("name",)),
+        ("description", ("description",)),
+        ("type", ("type",)),
+        ("configVersion", ("configVersion", "config_version")),
+    ):
+        value = next((group.get(key) for key in input_keys if group.get(key) is not None), None)
         if value is not None:
-            report[key] = value
+            report[output_key] = value
     return report
 
 

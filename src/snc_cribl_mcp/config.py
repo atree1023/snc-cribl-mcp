@@ -28,6 +28,7 @@ load_dotenv()
 CONFIG_PATH = Path(__file__).resolve().parents[2] / "config.toml"
 _ENV_PATTERN = re.compile(r"\$\{([A-Z0-9_]+)\}")
 _KEYRING_SERVICE_PREFIX = "snc-cribl-mcp"
+MAX_JOB_POLL_INTERVAL_SECONDS = 300
 
 logger = logging.getLogger("snc_cribl_mcp.config")
 
@@ -407,6 +408,50 @@ def clear_config_cache() -> None:
     _load_configs.cache_clear()
 
 
+def configured_server_names() -> tuple[str, ...]:
+    """Return configured server names without resolving credentials."""
+    _, servers = _load_config_sections()
+    return tuple(servers)
+
+
+def config_manifest_root() -> Path:
+    """Return the only directory from which configuration manifests may be loaded."""
+    configured = os.getenv("SNC_CRIBL_MANIFEST_ROOT")
+    if configured is None:
+        defaults, _ = _load_config_sections()
+        configured = _non_empty_string(defaults.get("manifest_root"))
+    root = Path(configured).expanduser() if configured else CONFIG_PATH.parent / "manifests"
+    return root.resolve()
+
+
+def state_database_path() -> Path:
+    """Return the durable SQLite database path used by mutation jobs and receipts."""
+    configured = os.getenv("SNC_CRIBL_STATE_DATABASE")
+    if configured:
+        return Path(configured).expanduser().resolve()
+    return (CONFIG_PATH.parent / ".snc-cribl-mcp" / "state.sqlite3").resolve()
+
+
+def job_poll_interval_seconds() -> int:
+    """Resolve the default job-status long poll without loading server credentials."""
+    configured: object = os.getenv("SNC_CRIBL_JOB_POLL_INTERVAL_SECONDS")
+    if configured is None:
+        defaults, _ = _load_config_sections()
+        configured = defaults.get("job_poll_interval_seconds", 60)
+    if isinstance(configured, bool) or not isinstance(configured, (int, str)):
+        msg = "job_poll_interval_seconds must be an integer between 0 and 300."
+        raise TypeError(msg)
+    try:
+        seconds = int(configured)
+    except ValueError as exc:
+        msg = "job_poll_interval_seconds must be an integer between 0 and 300."
+        raise ValueError(msg) from exc
+    if not 0 <= seconds <= MAX_JOB_POLL_INTERVAL_SECONDS:
+        msg = "job_poll_interval_seconds must be between 0 and 300."
+        raise ValueError(msg)
+    return seconds
+
+
 class CriblConfig(BaseModel):
     """Configuration values required to interact with a Cribl deployment."""
 
@@ -463,7 +508,7 @@ class CriblConfig(BaseModel):
 
     @property
     def base_url_str(self) -> str:
-        """Return the resolved base URL as a plain string."""
+        """The resolved base URL as a plain string."""
         return str(self.base_url)
 
     @classmethod
@@ -490,4 +535,11 @@ class CriblConfig(BaseModel):
         return _load_config(default_name)
 
 
-__all__ = ["CONFIG_PATH", "CriblConfig", "clear_config_cache"]
+__all__ = [
+    "CONFIG_PATH",
+    "CriblConfig",
+    "clear_config_cache",
+    "config_manifest_root",
+    "configured_server_names",
+    "state_database_path",
+]

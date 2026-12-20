@@ -20,8 +20,12 @@ TASK.md
 
 config.toml
 
-docs/cribl-openapi-spec.yml
+docs/
 
 .clawpatch/
+.snc-cribl-mcp/
 
 TODO.md
+**/settings.json
+
+manifests/

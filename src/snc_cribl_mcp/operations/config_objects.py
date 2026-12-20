@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from fnmatch import fnmatchcase
 from typing import Any, Literal, cast
 
 type ConfigObjectKind = Literal[
@@ -64,9 +65,9 @@ CONFIG_OBJECT_CATALOG: dict[ConfigObjectKind, ConfigObjectCatalogEntry] = {
     "routes": ConfigObjectCatalogEntry(
         kind="routes",
         scope="group",
-        sdk_preferred=True,
-        requires_security=False,
-        description="Configured routing tables.",
+        sdk_preferred=False,
+        requires_security=True,
+        description="Configured routing tables from the lossless direct API path.",
     ),
     "breakers": ConfigObjectCatalogEntry(
         kind="breakers",
@@ -143,6 +144,7 @@ def _selector_matches(item: dict[str, Any], selector: str | None) -> bool:
     if selector is None:
         return True
     needle = selector.casefold()
+    wildcard = any(character in selector for character in "*?[")
     haystack = [
         _optional_str(item.get("id")),
         _optional_str(item.get("groupId")),
@@ -150,6 +152,8 @@ def _selector_matches(item: dict[str, Any], selector: str | None) -> bool:
         _optional_str(item.get("type")),
         _optional_str(item.get("description")),
     ]
+    if wildcard:
+        return any(fnmatchcase(value.casefold(), needle) for value in haystack if value)
     return any(needle in value.casefold() for value in haystack if value)
 
 
@@ -307,7 +311,7 @@ def _status_errors(product_results: dict[str, dict[str, Any]]) -> list[dict[str,
     return errors
 
 
-def shape_config_object_response(  # noqa: PLR0913
+def shape_config_object_response(
     *,
     kind: ConfigObjectKind,
     product_results: dict[str, dict[str, Any]],

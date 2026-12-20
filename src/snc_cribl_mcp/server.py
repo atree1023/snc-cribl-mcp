@@ -5,6 +5,8 @@ logic has been split into focused modules under ``snc_cribl_mcp/`` to avoid
 duplication and improve maintainability.
 
 Registered tools:
+- ``create_edge_fleet``: create an Edge fleet or subfleet with reviewed settings
+- ``replicate_fleet_mapping_ruleset``: copy ordered Leader mapping rules
 - ``list_groups``: list worker groups (Stream) and fleets (Edge)
 - ``get_leader_overview``: summarize leader health, version, nodes, groups, and runtime status
 - ``list_sources``: list configured sources per group across products
@@ -29,8 +31,25 @@ Registered tools:
 - ``validate_group_config``: validate a whole worker group or Edge fleet
 - ``replicate_system_settings``: replicate global system settings
 - ``validate_system_settings``: validate global system settings
+- ``write_manifest``: validate and persist strict YAML manifest content
+- ``delete_manifest``: safely remove a manifest after rollout cleanup
+- ``replicate_config_manifest``: apply one strict YAML manifest to many leaders
+- ``validate_config_manifest``: semantically validate one manifest across many leaders
+- ``check_manifest_receipt_validity``: preflight a durable apply receipt without mutation
+- ``commit_and_deploy_manifest``: receipt-gated commit/deploy for manifest changes
+- ``get_group_git_status``: inspect group/fleet Git and deployment status
+- ``get_group_git_diff``: inspect pending or deployed-baseline group/fleet diffs
+- ``get_leader_git_diff``: inspect Leader deployment-metadata changes
+- ``get_config_deployment_job``: poll asynchronous commit, deploy, and push jobs
+- ``commit_group_config``: commit one group/fleet configuration
+- ``commit_leader_config``: commit explicitly selected Leader configuration files
+- ``deploy_group_config``: deploy an explicit group/fleet commit
+- ``commit_and_deploy_group``: commit and deploy one group/fleet
+- ``commit_and_deploy_all``: commit and deploy groups/fleets in dependency order
+- ``push_config_git``: push committed Cribl configuration to its Git remote
 """
 
+import atexit
 import logging
 import os
 import signal
@@ -42,16 +61,17 @@ from typing import Any
 from cribl_control_plane.models.productscore import ProductsCore
 from fastmcp import Context, FastMCP
 
-from . import prompts, resources
+from . import resources
 from .client.cribl_client import create_control_plane
 from .client.token_manager import TokenManager, get_token_manager
-from .config import CriblConfig
+from .config import CriblConfig, job_poll_interval_seconds, state_database_path
 from .operations.breakers import collect_product_breakers
 from .operations.destinations import collect_product_destinations
 from .operations.group_sync import replicate_group_config, validate_group_config_sync
 from .operations.groups import collect_product_groups, serialize_config_group
 from .operations.leader_overview import collect_leader_overview
 from .operations.lookups import collect_product_lookups
+from .operations.manifest_state import ManifestStateStore
 from .operations.packs import collect_packs
 from .operations.pipelines import collect_product_pipelines
 from .operations.routes import collect_product_routes
@@ -60,7 +80,21 @@ from .operations.sync import copy_resource_config, validate_resource_sync
 from .operations.system_settings import replicate_system_settings, validate_system_settings_sync
 from .operations.users import sync_user
 from .operations.variables import collect_product_variables
+from .operations.version_control import (
+    collect_group_git_diff,
+    collect_group_git_status,
+    collect_leader_git_diff,
+    commit_and_deploy_all,
+    commit_and_deploy_group,
+    commit_group_config,
+    commit_leader_config,
+    deploy_group_config,
+    push_config_git,
+)
+from .operations.version_control_jobs import VersionControlJobManager
+from .tools.config_manifest import register as register_config_manifest_tools
 from .tools.copy_resource_config import register as register_copy_resource_config
+from .tools.edge_provisioning import register as register_edge_provisioning
 from .tools.get_config_objects import register as register_get_config_objects
 from .tools.group_sync import register as register_group_sync_tools
 from .tools.leader_overview import register as register_leader_overview
@@ -77,6 +111,7 @@ from .tools.system_settings import register as register_system_settings_tools
 from .tools.users import register as register_user_tools
 from .tools.validate_config_objects import register as register_validate_config_objects
 from .tools.validate_resource_sync import register as register_validate_resource_sync
+from .tools.version_control import register as register_version_control_tools
 
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
 logging.basicConfig(
@@ -92,8 +127,23 @@ PRODUCTS: tuple[ProductsCore, ...] = (
 
 app = FastMCP(
     name="snc-cribl-mcp",
-    instructions=("Expose tools that query a customer-managed Cribl deployment for metadata."),
+    instructions=(
+        "Operates one or more Cribl Stream and Edge leaders (on-prem or Cribl.Cloud). Each leader is a named section in "
+        "config.toml: pass that name as server, source_server, or target_server, or omit server to use the first configured "
+        "leader. An unknown name returns an error that lists the configured names. Read tools inspect configuration, runtime "
+        "health, and Git and deployment state. Mutating tools copy configuration between leaders, manage "
+        "Packs, local users, and Edge fleets, and commit, deploy, and push configuration. Tools that take dry_run default to "
+        "dry_run=true and return a plan with plan_sha256; they change nothing until called with dry_run=false and that exact "
+        "hash as expected_plan_sha256. Pack installs, upgrades, and removals, local-user sync, and whole-group or "
+        "system-settings replication have no dry run and apply immediately. Copied configuration stays uncommitted on the "
+        "target until it is committed and deployed."
+    ),
 )
+_STATE_DATABASE_PATH = state_database_path()
+version_control_jobs = VersionControlJobManager(database_path=_STATE_DATABASE_PATH, poll_interval=job_poll_interval_seconds)
+manifest_state = ManifestStateStore(_STATE_DATABASE_PATH)
+atexit.register(version_control_jobs.close)
+atexit.register(manifest_state.close)
 
 
 async def list_groups_impl(ctx: Context, server: str | None = None) -> dict[str, Any]:
@@ -138,7 +188,7 @@ __all__ = [
 
 
 def _register_capabilities() -> None:
-    """Import tool, resource, and prompt modules and register them with the app instance."""
+    """Import tool and resource modules and register them with the app instance."""
     register_list_groups(app, impl=list_groups_impl)
     deps = SimpleNamespace(
         resolve_config=CriblConfig.resolve,
@@ -180,15 +230,33 @@ def _register_capabilities() -> None:
         replicate_impl=replicate_system_settings,
         validate_impl=validate_system_settings_sync,
     )
+    register_edge_provisioning(app, job_manager=version_control_jobs)
+    register_config_manifest_tools(
+        app,
+        job_manager=version_control_jobs,
+        state_store=manifest_state,
+    )
+    register_version_control_tools(
+        app,
+        status_impl=collect_group_git_status,
+        diff_impl=collect_group_git_diff,
+        leader_diff_impl=collect_leader_git_diff,
+        commit_impl=commit_group_config,
+        leader_commit_impl=commit_leader_config,
+        deploy_impl=deploy_group_config,
+        commit_deploy_impl=commit_and_deploy_group,
+        commit_deploy_all_impl=commit_and_deploy_all,
+        push_impl=push_config_git,
+        job_manager=version_control_jobs,
+    )
     resources.register(app, deps=deps)
-    prompts.register(app)
 
 
 # Register all capabilities with the app instance (after function is defined)
 _register_capabilities()
 
 
-def handle_interrupt(signum: int, frame: object) -> None:  # noqa: ARG001
+def handle_interrupt(signum: int, frame: object) -> None:  # ruff: ignore[unused-function-parameter]
     """Handle keyboard interrupt gracefully."""
     logger.info("Received interrupt signal, shutting down...")
     sys.exit(0)

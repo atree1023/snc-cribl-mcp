@@ -21,10 +21,17 @@ from cribl_control_plane import CriblControlPlane
 from cribl_control_plane.models.productscore import ProductsCore
 from cribl_control_plane.models.security import Security
 
-from .common import get_auth_headers, get_group_url, serialize_model
+from .common import (
+    collect_paginated_sdk_response_items,
+    counted_sdk_response_items,
+    get_auth_headers,
+    get_group_url,
+    serialize_model,
+)
+from .pipeline_api import request_pipelines
 
 type CrudAction = Literal["append", "create", "delete", "deploy", "get", "list", "update"]
-type JsonValue = dict[str, "JsonValue"] | list["JsonValue"] | str | int | float | bool | None
+type JsonValue = dict[str, JsonValue] | list[JsonValue] | str | int | float | bool | None
 type ResourceKind = Literal[
     "breakers",
     "destinations",
@@ -96,15 +103,22 @@ RESOURCE_SPECS: dict[ResourceKind, ResourceSpec] = {
     ),
     "pipelines": ResourceSpec(
         kind="pipelines",
-        client_attr="pipelines",
+        client_attr=None,
         scope="group",
         supported_actions=frozenset({"create", "delete", "get", "list", "update"}),
+        transport="http",
+        endpoint_path="pipelines",
     ),
+    # Routes stay on direct HTTP: SDK 0.14 fixes the routing-table id inside its request models (so the
+    # generic id arguments no longer bind) and its route-group model has no ``disabled`` field, which a
+    # whole-table update would silently reset on the target.
     "routes": ResourceSpec(
         kind="routes",
-        client_attr="routes",
+        client_attr=None,
         scope="group",
         supported_actions=frozenset({"append", "get", "list", "update"}),
+        transport="http",
+        endpoint_path="routes",
     ),
     "breakers": ResourceSpec(
         kind="breakers",
@@ -182,13 +196,13 @@ def _strip_none_and_copy(value: JsonValue) -> JsonValue:
     """Deep-copy a structure while removing keys with ``None`` values."""
     if isinstance(value, dict):
         result: dict[str, JsonValue] = {}
-        typed_value = cast("dict[str, JsonValue]", value)
+        typed_value = value
         for key, val in typed_value.items():
             if val is not None:
                 result[key] = _strip_none_and_copy(val)
         return result
     if isinstance(value, list):
-        typed_value = cast("list[JsonValue]", value)
+        typed_value = value
         return [_strip_none_and_copy(item) for item in typed_value]
     return deepcopy(value)
 
@@ -209,11 +223,6 @@ def _build_create_kwargs(kind: ResourceKind, item: dict[str, Any]) -> dict[str, 
         return {"request": clean_item}
     if kind == "destinations":
         return {"request": clean_item}
-    if kind == "pipelines":
-        return {
-            "id": str(clean_item["id"]),
-            "conf": cast("dict[str, Any]", clean_item["conf"]),
-        }
     msg = f"Create is not supported for resource kind '{kind}'."
     raise ValueError(msg)
 
@@ -230,35 +239,32 @@ def _build_update_kwargs(kind: ResourceKind, item_id: str, item: dict[str, Any])
         return {"id": item_id, "input_": clean_item}
     if kind == "destinations":
         return {"id": item_id, "output": clean_item}
-    if kind == "pipelines":
-        return {
-            "id_param": item_id,
-            "id": str(clean_item.get("id", item_id)),
-            "conf": cast("dict[str, Any]", clean_item["conf"]),
-        }
-    if kind == "routes":
-        return {
-            "id_param": item_id,
-            "id": str(clean_item.get("id", item_id)),
-            "routes": cast("list[dict[str, Any]]", clean_item.get("routes", [])),
-            "comments": cast("list[dict[str, Any]]", clean_item.get("comments", [])),
-            "groups": cast("dict[str, Any]", clean_item.get("groups", {})),
-        }
     msg = f"Update is not supported for resource kind '{kind}'."
     raise ValueError(msg)
 
 
-def _build_append_kwargs(item_id: str, item: dict[str, Any]) -> dict[str, Any]:
-    """Build SDK append kwargs for route collections."""
-    clean_item = cast("dict[str, Any]", _strip_none_and_copy(item))
-    return {
-        "id": item_id,
-        "request_body": cast("list[dict[str, Any]]", clean_item.get("routes", [])),
+def _routes_table_payload(clean_item: dict[str, Any]) -> dict[str, Any]:
+    """Return the comparable shape of a routing table.
+
+    Cribl omits ``comments`` and ``groups`` when they are empty, so both default to empty values here to
+    keep an absent key equal to an empty one. Any other top-level key is preserved for comparison.
+    """
+    payload: dict[str, Any] = {
+        "id": str(clean_item["id"]),
+        "routes": cast("list[dict[str, Any]]", clean_item.get("routes", [])),
+        "comments": cast("list[dict[str, Any]]", clean_item.get("comments", [])),
+        "groups": cast("dict[str, Any]", clean_item.get("groups", {})),
     }
+    payload.update({key: value for key, value in clean_item.items() if key not in payload})
+    return payload
 
 
-def canonicalize_resource_item(kind: ResourceKind, item: dict[str, Any]) -> dict[str, Any]:  # noqa: PLR0911
+def canonicalize_resource_item(kind: ResourceKind, item: dict[str, Any]) -> dict[str, Any]:  # ruff: ignore[too-many-return-statements]
     """Project a resource into a stable, comparable config payload."""
+    if kind == "pipelines":
+        # The raw pipeline write path preserves explicit nulls inside function config.
+        # Review and drift digests must include the same state that will be written.
+        return {"id": str(item["id"]), "conf": deepcopy(item["conf"])}
     clean_item = cast("dict[str, Any]", _strip_none_and_copy(item))
     if kind in {"breakers", "variables"}:
         return clean_item
@@ -266,17 +272,13 @@ def canonicalize_resource_item(kind: ResourceKind, item: dict[str, Any]) -> dict
         volatile_lookup_keys = {"_content", "_content_type", "pendingTask", "rows"}
         return {key: value for key, value in clean_item.items() if key not in volatile_lookup_keys}
     if kind == "routes":
-        compare_payload = _build_update_kwargs(kind, str(clean_item["id"]), clean_item)
-        compare_payload.pop("id_param", None)
-        return compare_payload
+        return _routes_table_payload(clean_item)
     if kind == "groups":
         return _build_create_kwargs(kind, clean_item)
     if kind == "sources":
         return cast("dict[str, Any]", _build_create_kwargs(kind, clean_item)["request"])
     if kind == "destinations":
         return cast("dict[str, Any]", _build_create_kwargs(kind, clean_item)["request"])
-    if kind == "pipelines":
-        return _build_create_kwargs(kind, clean_item)
     msg = f"Unsupported resource kind '{kind}'."
     raise ValueError(msg)
 
@@ -314,9 +316,9 @@ def _base_call_kwargs(
     return kwargs
 
 
-def _serialize_items(response: object) -> list[dict[str, Any]]:
+def _serialize_items(response: object, *, context: str = "SDK response") -> list[dict[str, Any]]:
     """Serialize a counted SDK response into plain dictionaries."""
-    raw_items = cast("list[object] | None", getattr(response, "items", None)) or []
+    raw_items = counted_sdk_response_items(response, context=context)
     return [serialize_model(item) for item in raw_items]
 
 
@@ -371,14 +373,14 @@ def _response_items(payload: object) -> list[dict[str, Any]]:
     return []
 
 
-async def _direct_request_json(  # noqa: PLR0913
+async def _direct_request_json(
     client: CriblControlPlane,
     *,
     method: str,
     url: str,
     security: Security,
     timeout_ms: int,
-    json_body: dict[str, Any] | None = None,
+    json_body: dict[str, Any] | list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Perform a direct JSON request through the SDK-owned HTTP client."""
     response = await _http_client(client).request(
@@ -420,7 +422,7 @@ async def _hydrate_lookup_content(
     return hydrated
 
 
-async def _direct_list_resource(  # noqa: PLR0913
+async def _direct_list_resource(
     client: CriblControlPlane,
     kind: ResourceKind,
     *,
@@ -431,6 +433,14 @@ async def _direct_list_resource(  # noqa: PLR0913
 ) -> list[dict[str, Any]]:
     """List a direct-HTTP resource in a group scope."""
     spec = _require_http_spec(kind)
+    if kind == "pipelines":
+        response = await request_pipelines(
+            client,
+            collection_url=_direct_collection_url(client, spec, group_id),
+            timeout_ms=timeout_ms,
+            security=security,
+        )
+        return _serialize_items(response)
     payload = await _direct_request_json(
         client,
         method="GET",
@@ -457,7 +467,7 @@ async def _direct_list_resource(  # noqa: PLR0913
     return items
 
 
-async def _direct_get_resource(  # noqa: PLR0913
+async def _direct_get_resource(
     client: CriblControlPlane,
     kind: ResourceKind,
     *,
@@ -469,14 +479,24 @@ async def _direct_get_resource(  # noqa: PLR0913
 ) -> dict[str, Any]:
     """Fetch one direct-HTTP resource item."""
     spec = _require_http_spec(kind)
-    payload = await _direct_request_json(
-        client,
-        method="GET",
-        url=_direct_item_url(client, spec, group_id, item_id),
-        security=security,
-        timeout_ms=timeout_ms,
-    )
-    items = _response_items(payload)
+    if kind == "pipelines":
+        response = await request_pipelines(
+            client,
+            collection_url=_direct_collection_url(client, spec, group_id),
+            item_id=item_id,
+            timeout_ms=timeout_ms,
+            security=security,
+        )
+        items = _serialize_items(response)
+    else:
+        payload = await _direct_request_json(
+            client,
+            method="GET",
+            url=_direct_item_url(client, spec, group_id, item_id),
+            security=security,
+            timeout_ms=timeout_ms,
+        )
+        items = _response_items(payload)
     if not items:
         msg = f"Resource '{kind}' with id '{item_id}' returned no items."
         raise RuntimeError(msg)
@@ -534,7 +554,7 @@ def _lookup_write_payload(item: dict[str, Any], uploaded_filename: str) -> dict[
     return payload
 
 
-async def _direct_write_resource(  # noqa: PLR0913
+async def _direct_write_resource(
     client: CriblControlPlane,
     kind: ResourceKind,
     *,
@@ -547,6 +567,17 @@ async def _direct_write_resource(  # noqa: PLR0913
 ) -> list[dict[str, Any]]:
     """Create or update one direct-HTTP resource."""
     spec = _require_http_spec(kind)
+    if kind == "pipelines":
+        response = await request_pipelines(
+            client,
+            collection_url=_direct_collection_url(client, spec, group_id),
+            method="POST" if action == "create" else "PATCH",
+            item_id=None if action == "create" else item_id or str(item["id"]),
+            item=canonicalize_resource_item("pipelines", item),
+            timeout_ms=timeout_ms,
+            security=security,
+        )
+        return _serialize_items(response)
     if kind == "lookups":
         uploaded_filename = await _upload_lookup_content(
             client,
@@ -578,7 +609,7 @@ async def _direct_write_resource(  # noqa: PLR0913
     return _response_items(payload)
 
 
-async def list_resource(  # noqa: PLR0913
+async def list_resource(
     client: CriblControlPlane,
     kind: ResourceKind,
     *,
@@ -603,10 +634,14 @@ async def list_resource(  # noqa: PLR0913
     component = _component(client, kind)
     method = getattr(component, _METHOD_NAME_BY_ACTION["list"])
     response = await method(**_base_call_kwargs(client, spec, timeout_ms=timeout_ms, product=product, group_id=group_id))
-    return _serialize_items(response)
+    raw_items, _reported_count = await collect_paginated_sdk_response_items(
+        response,
+        context=f"{kind} list response",
+    )
+    return [serialize_model(item) for item in raw_items]
 
 
-async def get_resource(  # noqa: PLR0913
+async def get_resource(
     client: CriblControlPlane,
     kind: ResourceKind,
     *,
@@ -636,14 +671,14 @@ async def get_resource(  # noqa: PLR0913
         id=item_id,
         **_base_call_kwargs(client, spec, timeout_ms=timeout_ms, product=product, group_id=group_id),
     )
-    items = _serialize_items(response)
+    items = _serialize_items(response, context=f"{kind} get response")
     if not items:
         msg = f"Resource '{kind}' with id '{item_id}' returned no items."
         raise RuntimeError(msg)
     return items[0]
 
 
-async def create_resource(  # noqa: PLR0913
+async def create_resource(
     client: CriblControlPlane,
     kind: ResourceKind,
     *,
@@ -675,10 +710,10 @@ async def create_resource(  # noqa: PLR0913
         **_base_call_kwargs(client, spec, timeout_ms=timeout_ms, product=product, group_id=group_id),
         **_build_create_kwargs(kind, item),
     )
-    return _serialize_items(response)
+    return _serialize_items(response, context=f"{kind} create response")
 
 
-async def update_resource(  # noqa: PLR0913
+async def update_resource(
     client: CriblControlPlane,
     kind: ResourceKind,
     *,
@@ -712,10 +747,10 @@ async def update_resource(  # noqa: PLR0913
         **_base_call_kwargs(client, spec, timeout_ms=timeout_ms, product=product, group_id=group_id),
         **_build_update_kwargs(kind, item_id, item),
     )
-    return _serialize_items(response)
+    return _serialize_items(response, context=f"{kind} update response")
 
 
-async def append_resource(  # noqa: PLR0913
+async def append_resource(
     client: CriblControlPlane,
     kind: ResourceKind,
     *,
@@ -723,23 +758,28 @@ async def append_resource(  # noqa: PLR0913
     item: dict[str, Any],
     timeout_ms: int,
     group_id: str,
+    security: Security | None = None,
 ) -> list[dict[str, Any]]:
-    """Append route definitions to an existing route set."""
+    """Append the item's route definitions to the end of an existing routing table."""
     spec = get_resource_spec(kind)
     if not spec.supports("append"):
         msg = f"Append is not supported for resource kind '{kind}'."
         raise ValueError(msg)
 
-    component = _component(client, kind)
-    method = getattr(component, _METHOD_NAME_BY_ACTION["append"])
-    response = await method(
-        **_base_call_kwargs(client, spec, timeout_ms=timeout_ms, group_id=group_id),
-        **_build_append_kwargs(item_id, item),
+    http_spec = _require_http_spec(kind)
+    clean_item = cast("dict[str, Any]", _strip_none_and_copy(item))
+    payload = await _direct_request_json(
+        client,
+        method="POST",
+        url=f"{_direct_item_url(client, http_spec, group_id, item_id)}/append",
+        security=_require_security(kind, security),
+        timeout_ms=timeout_ms,
+        json_body=cast("list[dict[str, Any]]", clean_item.get("routes", [])),
     )
-    return _serialize_items(response)
+    return _response_items(payload)
 
 
-async def delete_resource(  # noqa: PLR0913
+async def delete_resource(
     client: CriblControlPlane,
     kind: ResourceKind,
     *,
@@ -773,7 +813,7 @@ async def delete_resource(  # noqa: PLR0913
     return _serialize_items(response)
 
 
-async def deploy_group(  # noqa: PLR0913
+async def deploy_group(
     client: CriblControlPlane,
     *,
     product: ProductsCore,

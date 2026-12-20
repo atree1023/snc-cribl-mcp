@@ -1,7 +1,7 @@
 """Unit tests for semantic config validation tool wiring."""
 
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -42,7 +42,7 @@ def mock_ctx() -> Context:
     """Return a Context-like AsyncMock for tool logging."""
     ctx = MagicMock(spec=Context)
     ctx.info = AsyncMock()
-    return ctx
+    return cast("Context", ctx)
 
 
 @pytest.mark.asyncio
@@ -64,7 +64,7 @@ async def test_validate_config_objects_tool_returns_semantic_results(mock_ctx: C
     )
 
     app = _FakeApp()
-    register_validate_config_objects(app, impl=impl)  # type: ignore[arg-type]
+    register_validate_config_objects(app, impl=impl)  # ty: ignore[invalid-argument-type]
 
     result = await app.tools["validate_config_objects"](
         mock_ctx,
@@ -95,6 +95,11 @@ async def test_validate_config_objects_tool_returns_semantic_results(mock_ctx: C
         group_id="default",
         target_group_id=None,
         item_id=None,
+        item_pattern=None,
+        item_regex=None,
+        exclude_item_pattern=None,
+        exclude_item_regex=None,
+        case_sensitive=False,
         include_payloads=True,
     )
 
@@ -105,7 +110,7 @@ async def test_validate_config_objects_tool_rejects_missing_group(mock_ctx: Cont
     impl = AsyncMock(return_value={})
 
     app = _FakeApp()
-    register_validate_config_objects(app, impl=impl)  # type: ignore[arg-type]
+    register_validate_config_objects(app, impl=impl)  # ty: ignore[invalid-argument-type]
 
     with pytest.raises(ValueError, match="source_group is required"):
         await app.tools["validate_config_objects"](
@@ -122,7 +127,7 @@ async def test_validate_config_objects_tool_rejects_group_selectors_for_groups(m
     impl = AsyncMock(return_value={})
 
     app = _FakeApp()
-    register_validate_config_objects(app, impl=impl)  # type: ignore[arg-type]
+    register_validate_config_objects(app, impl=impl)  # ty: ignore[invalid-argument-type]
 
     with pytest.raises(ValueError, match="only apply to sources, destinations, pipelines, and routes"):
         await app.tools["validate_config_objects"](
@@ -140,7 +145,7 @@ async def test_validate_config_objects_tool_forwards_product_scoped_groups(mock_
     impl = AsyncMock(return_value={"items": [{"item_id": "default", "status": "in_sync"}]})
 
     app = _FakeApp()
-    register_validate_config_objects(app, impl=impl)  # type: ignore[arg-type]
+    register_validate_config_objects(app, impl=impl)  # ty: ignore[invalid-argument-type]
 
     result = await app.tools["validate_config_objects"](
         mock_ctx,
@@ -159,5 +164,48 @@ async def test_validate_config_objects_tool_forwards_product_scoped_groups(mock_
         group_id=None,
         target_group_id=None,
         item_id="default",
+        item_pattern=None,
+        item_regex=None,
+        exclude_item_pattern=None,
+        exclude_item_regex=None,
+        case_sensitive=False,
+        include_payloads=True,
+    )
+
+
+@pytest.mark.asyncio
+async def test_validate_config_objects_tool_forwards_item_filters(mock_ctx: Context) -> None:
+    """Semantic validation should forward item filters to sync validation."""
+    impl = AsyncMock(return_value={"items": []})
+
+    app = _FakeApp()
+    register_validate_config_objects(app, impl=impl)  # ty: ignore[invalid-argument-type]
+
+    result = await app.tools["validate_config_objects"](
+        mock_ctx,
+        resource_kind="sources",
+        source_server="dev-dvb",
+        target_server="dev-dva",
+        source_group="default",
+        item_pattern="sdpe-rest-* but not sdpe-rest-test-*",
+        item_regex=r"^sdpe-rest-",
+        exclude_item_pattern="*-tmp",
+        case_sensitive=True,
+    )
+
+    assert result["semantic_in_sync"] is True
+    impl.assert_awaited_once_with(
+        "sources",
+        "dev-dvb",
+        "dev-dva",
+        product=ProductsCore.STREAM,
+        group_id="default",
+        target_group_id=None,
+        item_id=None,
+        item_pattern="sdpe-rest-* but not sdpe-rest-test-*",
+        item_regex=r"^sdpe-rest-",
+        exclude_item_pattern="*-tmp",
+        exclude_item_regex=None,
+        case_sensitive=True,
         include_payloads=True,
     )

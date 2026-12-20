@@ -2,7 +2,7 @@
 
 This module handles two types of sources:
 1. Regular sources from `/api/v1/m/{group_id}/system/inputs` (via SDK)
-2. Collector sources from `/api/v1/m/{group_id}/lib/jobs` (via SDK 0.6.0+)
+2. Collector sources from `/api/v1/m/{group_id}/lib/jobs` (via SDK 0.11)
 
 Collector sources are saved jobs of type ``collection`` that pull data from
 external systems like S3, REST APIs, databases, and other upstreams.
@@ -40,6 +40,7 @@ async def collect_product_sources(
     product: ProductsCore,
     timeout_ms: int,
     ctx: Context,
+    group_id: str | None = None,
 ) -> ProductResult:
     """Fetch all configured sources for all groups of a product.
 
@@ -51,6 +52,7 @@ async def collect_product_sources(
         product: The product type (Stream or Edge).
         timeout_ms: Request timeout in milliseconds.
         ctx: FastMCP context for logging.
+        group_id: Optional exact group/fleet id (case-insensitive) to collect from; None collects every group.
 
     Returns:
         Standard result dictionary with grouped source items. Each group contains
@@ -63,6 +65,7 @@ async def collect_product_sources(
         timeout_ms=timeout_ms,
         ctx=ctx,
         resource_type="sources",
+        group_id=group_id,
     )
 
     # Collect regular sources via SDK
@@ -76,7 +79,7 @@ async def collect_product_sources(
             coll_ctx,
             collector_list_method=collector_list_method,
         )
-    except Exception as exc:  # noqa: BLE001 - graceful degradation on collector failure
+    except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - graceful degradation on collector failure
         await ctx.warning(f"Failed to fetch collector sources: {exc}; returning regular sources only.")
         return regular_result
 
@@ -105,6 +108,7 @@ async def _collect_collector_sources(
         timeout_ms=coll_ctx.timeout_ms,
         ctx=coll_ctx.ctx,
         resource_type="collector_sources",
+        group_id=coll_ctx.group_id,
     )
 
     result = await collect_items_via_sdk(collector_ctx, collector_list_method)
@@ -135,7 +139,7 @@ def _require_collectors_list_method(client: CriblControlPlane) -> CollectorListM
     if not callable(list_async):
         msg = (
             "Installed cribl-control-plane SDK does not expose client.collectors.list_async. "
-            "snc_cribl_mcp requires cribl-control-plane>=0.6.0."
+            "snc_cribl_mcp requires cribl-control-plane>=0.11.0."
         )
         raise UnsupportedCollectorsSdkError(msg)
     return cast("CollectorListMethod", list_async)

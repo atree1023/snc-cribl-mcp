@@ -4,8 +4,6 @@ These tests supplement the base tests in test_token_manager_base.py, focusing on
 JWT parsing, edge cases around expiration, and the _request_token method.
 """
 
-# pyright: reportPrivateUsage=false
-
 import base64
 import json
 from datetime import UTC, datetime, timedelta
@@ -81,7 +79,7 @@ class TestTokenManagerCaching:
     async def test_cached_token_returned_when_not_expired(self) -> None:
         """Cached token should be returned without network call when still valid."""
         manager = TokenManager(_config_with_credentials())
-        manager._cached_token = "preexisting-token"  # type: ignore[reportPrivateUsage]
+        manager._cached_token = "preexisting-token"
         # Set expiration to 1 hour from now
         manager._token_expires_at = datetime.now(UTC) + timedelta(hours=1)
 
@@ -93,7 +91,7 @@ class TestTokenManagerCaching:
     async def test_cached_token_near_expiration_still_used(self) -> None:
         """Token near expiration (> 3 seconds) should still be used."""
         manager = TokenManager(_config_with_credentials())
-        manager._cached_token = "preexisting-token"  # type: ignore[reportPrivateUsage]
+        manager._cached_token = "preexisting-token"
         # Set expiration to 5 seconds from now (> 3 second buffer)
         manager._token_expires_at = datetime.now(UTC) + timedelta(seconds=5)
 
@@ -105,9 +103,9 @@ class TestTokenManagerCaching:
     async def test_expired_cached_token_without_refresh_credentials_raises(self) -> None:
         """Expired token without credentials should raise instead of returning stale auth."""
         manager = TokenManager(_config_with_credentials())
-        manager._cached_token = "preexisting-token"  # type: ignore[reportPrivateUsage]
-        manager._config.username = None  # type: ignore[reportPrivateUsage]
-        manager._config.password = None  # type: ignore[reportPrivateUsage]
+        manager._cached_token = "preexisting-token"
+        manager._config.username = None
+        manager._config.password = None
         # Set expiration to past
         manager._token_expires_at = datetime.now(UTC) - timedelta(hours=1)
 

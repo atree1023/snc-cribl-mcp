@@ -1,13 +1,12 @@
 """Unit tests for MCP resources."""
 
-# pyright: reportPrivateUsage=false
-
+import json
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from fastmcp import Context, FastMCP
+from fastmcp import Client, FastMCP
 
 from snc_cribl_mcp import resources
 from snc_cribl_mcp.operations.packs import collect_packs
@@ -65,10 +64,9 @@ async def test_register_resources(mock_deps: SimpleNamespace) -> None:
     assert "cribl://variables" in registered_resources
     assert "cribl://packs" in registered_resources
 
-    resource = await app.get_resource("cribl://groups")
-    assert resource is not None
-    async with Context(app):
-        result = await resource.fn()  # type: ignore[reportUnknownMemberType]
+    async with Client(app) as mcp_client:
+        contents = await mcp_client.read_resource("cribl://groups")
+    result = json.loads(contents[0].text)
     assert isinstance(result, dict)
 
     data = cast("dict[str, Any]", result)
@@ -89,10 +87,9 @@ async def test_get_sources_resource(mock_deps: SimpleNamespace) -> None:
     app = FastMCP("test")
     resources.register(app, deps=mock_deps)
 
-    resource = await app.get_resource("cribl://sources")
-    assert resource is not None
-    async with Context(app):
-        result = await resource.fn()  # type: ignore[reportUnknownMemberType]
+    async with Client(app) as mcp_client:
+        contents = await mcp_client.read_resource("cribl://sources")
+    result = json.loads(contents[0].text)
     assert isinstance(result, dict)
 
     data = cast("dict[str, Any]", result)
@@ -106,10 +103,9 @@ async def test_get_destinations_resource(mock_deps: SimpleNamespace) -> None:
     app = FastMCP("test")
     resources.register(app, deps=mock_deps)
 
-    resource = await app.get_resource("cribl://destinations")
-    assert resource is not None
-    async with Context(app):
-        result = await resource.fn()  # type: ignore[reportUnknownMemberType]
+    async with Client(app) as mcp_client:
+        contents = await mcp_client.read_resource("cribl://destinations")
+    result = json.loads(contents[0].text)
     assert isinstance(result, dict)
 
     data = cast("dict[str, Any]", result)
@@ -123,10 +119,9 @@ async def test_get_pipelines_resource(mock_deps: SimpleNamespace) -> None:
     app = FastMCP("test")
     resources.register(app, deps=mock_deps)
 
-    resource = await app.get_resource("cribl://pipelines")
-    assert resource is not None
-    async with Context(app):
-        result = await resource.fn()  # type: ignore[reportUnknownMemberType]
+    async with Client(app) as mcp_client:
+        contents = await mcp_client.read_resource("cribl://pipelines")
+    result = json.loads(contents[0].text)
     assert isinstance(result, dict)
 
     data = cast("dict[str, Any]", result)
@@ -140,15 +135,16 @@ async def test_get_routes_resource(mock_deps: SimpleNamespace) -> None:
     app = FastMCP("test")
     resources.register(app, deps=mock_deps)
 
-    resource = await app.get_resource("cribl://routes")
-    assert resource is not None
-    async with Context(app):
-        result = await resource.fn()  # type: ignore[reportUnknownMemberType]
+    async with Client(app) as mcp_client:
+        contents = await mcp_client.read_resource("cribl://routes")
+    result = json.loads(contents[0].text)
     assert isinstance(result, dict)
 
     data = cast("dict[str, Any]", result)
     assert "routes" in data
     mock_deps.collect_product_routes.assert_called_once()
+    call_args = mock_deps.collect_product_routes.call_args
+    assert call_args.kwargs["security"] == "token"
 
 
 @pytest.mark.asyncio
@@ -157,10 +153,9 @@ async def test_get_breakers_resource(mock_deps: SimpleNamespace) -> None:
     app = FastMCP("test")
     resources.register(app, deps=mock_deps)
 
-    resource = await app.get_resource("cribl://breakers")
-    assert resource is not None
-    async with Context(app):
-        result = await resource.fn()  # type: ignore[reportUnknownMemberType]
+    async with Client(app) as mcp_client:
+        contents = await mcp_client.read_resource("cribl://breakers")
+    result = json.loads(contents[0].text)
     assert isinstance(result, dict)
 
     data = cast("dict[str, Any]", result)
@@ -176,10 +171,9 @@ async def test_get_lookups_resource(mock_deps: SimpleNamespace) -> None:
     app = FastMCP("test")
     resources.register(app, deps=mock_deps)
 
-    resource = await app.get_resource("cribl://lookups")
-    assert resource is not None
-    async with Context(app):
-        result = await resource.fn()  # type: ignore[reportUnknownMemberType]
+    async with Client(app) as mcp_client:
+        contents = await mcp_client.read_resource("cribl://lookups")
+    result = json.loads(contents[0].text)
     assert isinstance(result, dict)
 
     data = cast("dict[str, Any]", result)
@@ -195,10 +189,9 @@ async def test_get_variables_resource(mock_deps: SimpleNamespace) -> None:
     app = FastMCP("test")
     resources.register(app, deps=mock_deps)
 
-    resource = await app.get_resource("cribl://variables")
-    assert resource is not None
-    async with Context(app):
-        result = await resource.fn()  # type: ignore[reportUnknownMemberType]
+    async with Client(app) as mcp_client:
+        contents = await mcp_client.read_resource("cribl://variables")
+    result = json.loads(contents[0].text)
     assert isinstance(result, dict)
 
     data = cast("dict[str, Any]", result)
@@ -214,10 +207,9 @@ async def test_get_packs_resource(mock_deps: SimpleNamespace) -> None:
     app = FastMCP("test")
     resources.register(app, deps=mock_deps)
 
-    resource = await app.get_resource("cribl://packs")
-    assert resource is not None
-    async with Context(app):
-        result = await resource.fn()  # type: ignore[reportUnknownMemberType]
+    async with Client(app) as mcp_client:
+        contents = await mcp_client.read_resource("cribl://packs")
+    result = json.loads(contents[0].text)
     assert isinstance(result, dict)
 
     data = cast("dict[str, Any]", result)
@@ -241,10 +233,9 @@ async def test_get_packs_resource_uses_top_level_collect_signature(mock_deps: Si
     app = FastMCP("test")
     resources.register(app, deps=mock_deps)
 
-    resource = await app.get_resource("cribl://packs")
-    assert resource is not None
-    async with Context(app):
-        result = await resource.fn()  # type: ignore[reportUnknownMemberType]
+    async with Client(app) as mcp_client:
+        contents = await mcp_client.read_resource("cribl://packs")
+    result = json.loads(contents[0].text)
     data = cast("dict[str, Any]", result)
 
     client.packs.list_async.assert_awaited_once_with(with_=None, timeout_ms=1000)
@@ -259,10 +250,9 @@ async def test_packs_resource_handles_collector_error(mock_deps: SimpleNamespace
     app = FastMCP("test")
     resources.register(app, deps=mock_deps)
 
-    resource = await app.get_resource("cribl://packs")
-    assert resource is not None
-    async with Context(app):
-        result = await resource.fn()  # type: ignore[reportUnknownMemberType]
+    async with Client(app) as mcp_client:
+        contents = await mcp_client.read_resource("cribl://packs")
+    result = json.loads(contents[0].text)
     data = cast("dict[str, Any]", result)
 
     assert data["packs"]["status"] == "error"
@@ -278,10 +268,9 @@ async def test_groups_resource_handles_collector_error(mock_deps: SimpleNamespac
     app = FastMCP("test")
     resources.register(app, deps=mock_deps)
 
-    resource = await app.get_resource("cribl://groups")
-    assert resource is not None
-    async with Context(app):
-        result = await resource.fn()  # type: ignore[reportUnknownMemberType]
+    async with Client(app) as mcp_client:
+        contents = await mcp_client.read_resource("cribl://groups")
+    result = json.loads(contents[0].text)
     data = cast("dict[str, Any]", result)
 
     product_result = data["groups"]["stream"]

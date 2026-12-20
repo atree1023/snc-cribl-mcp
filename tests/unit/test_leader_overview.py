@@ -1,18 +1,21 @@
 """Unit tests for leader overview operation and MCP tool wrapper."""
 
+import json
 from collections.abc import Awaitable, Callable, Sequence
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
-from cribl_control_plane.errors import CriblControlPlaneError
+from cribl_control_plane.errors import CriblControlPlaneError, ResponseValidationError
 from cribl_control_plane.models.productscore import ProductsCore
 from cribl_control_plane.models.security import Security
 from fastmcp import Context
+from pydantic import TypeAdapter, ValidationError
 
 from snc_cribl_mcp.config import CriblConfig
+from snc_cribl_mcp.operations import leader_overview as leader_overview_module
 from snc_cribl_mcp.operations.leader_overview import collect_leader_overview
 from snc_cribl_mcp.tools.leader_overview import register as register_leader_overview
 
@@ -87,7 +90,7 @@ def mock_ctx() -> Context:
     ctx.info = AsyncMock()
     ctx.warning = AsyncMock()
     ctx.error = AsyncMock()
-    return ctx
+    return cast("Context", ctx)
 
 
 async def _system_info_handler(request: httpx.Request) -> httpx.Response:
@@ -130,7 +133,7 @@ def _build_overview_client(config: CriblConfig, async_client: httpx.AsyncClient)
 
     client.groups.list_async = AsyncMock(side_effect=groups_list_async)
 
-    async def summary_async(product: object, timeout_ms: int) -> _Model:
+    async def summary_async(product: object, timeout_ms: int) -> _Page:
         product_value = getattr(product, "value", product)
         summary = (
             {
@@ -143,7 +146,7 @@ def _build_overview_client(config: CriblConfig, async_client: httpx.AsyncClient)
                 "workers": {"count": 3, "disconnectedCount": 0, "alive": 3},
             }
         )
-        return _Model({"count": 1, "items": [summary]})
+        return _Page([_Model(summary)], count=1)
 
     client.nodes.summaries.get_async = AsyncMock(side_effect=summary_async)
 
@@ -227,6 +230,138 @@ async def test_collect_leader_overview_success(config: CriblConfig, mock_ctx: Co
 
 
 @pytest.mark.asyncio
+async def test_group_runtime_status_retries_transient_network_errors(
+    mock_ctx: Context,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Per-group status reads should recover with bounded exponential backoff."""
+    client = MagicMock()
+    client.sdk_configuration.server_url = "https://cribl.example/api/v1"
+    overview_ctx = leader_overview_module.ProductOverviewContext(
+        client=client,
+        product=ProductsCore.EDGE,
+        timeout_ms=10_000,
+        ctx=mock_ctx,
+    )
+    request = httpx.Request("GET", "https://cribl.example/api/v1/m/fleet/sources/status")
+    status_method = AsyncMock(side_effect=[httpx.ReadTimeout("", request=request), _Page([])])
+    sleep = AsyncMock()
+    monkeypatch.setattr(leader_overview_module, "sleep", sleep)
+
+    result = await leader_overview_module._collect_group_statuses(
+        overview_ctx,
+        group_id="fleet",
+        resource_type="sources",
+        list_method=status_method,
+    )
+
+    assert result["status"] == "ok"
+    assert status_method.await_count == 2
+    sleep.assert_awaited_once_with(0.2)
+    cast("AsyncMock", mock_ctx.warning).assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_group_runtime_status_exhaustion_is_structured_and_nonempty(
+    mock_ctx: Context,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Retry exhaustion should remain distinguishable from a permanent API error."""
+    client = MagicMock()
+    client.sdk_configuration.server_url = "https://cribl.example/api/v1"
+    overview_ctx = leader_overview_module.ProductOverviewContext(
+        client=client,
+        product=ProductsCore.EDGE,
+        timeout_ms=10_000,
+        ctx=mock_ctx,
+    )
+    request = httpx.Request("GET", "https://cribl.example/api/v1/m/fleet/sources/status")
+    status_method = AsyncMock(
+        side_effect=[httpx.ConnectError("", request=request) for _attempt in range(3)],
+    )
+    monkeypatch.setattr(leader_overview_module, "sleep", AsyncMock())
+
+    result = await leader_overview_module._collect_group_statuses(
+        overview_ctx,
+        group_id="fleet",
+        resource_type="sources",
+        list_method=status_method,
+    )
+
+    assert result == {
+        "status": "transient_error",
+        "message": "Transient network error while listing sources status for group 'fleet' after 3 attempts: ConnectError",
+        "error_type": "ConnectError",
+        "transient": True,
+        "retryable": True,
+        "attempts": 3,
+    }
+
+
+def test_active_group_count_accepts_sdk_snake_case_and_group_name_matches() -> None:
+    """Generated SDK field names and node group names should both identify active fleets."""
+    group = {"id": "fleet-linux", "name": "Linux", "worker_count": 8}
+
+    assert leader_overview_module._active_group_count(group, {"by_group": {}}) == 8
+    assert leader_overview_module._active_group_count(group, {"by_group": {"linux": 9}}) == 9
+
+
+@pytest.mark.asyncio
+async def test_node_inventory_recovers_raw_items_after_sdk_schema_validation_error(mock_ctx: Context) -> None:
+    """Valid node data should remain usable when an optional SDK field has schema drift."""
+    with pytest.raises(ValidationError) as caught:
+        TypeAdapter(bool).validate_python("unknown")
+    validation_cause = caught.value
+
+    body = json.dumps(
+        {
+            "count": 2,
+            "items": [
+                {
+                    "id": "edge-one",
+                    "groupId": "fleet-a",
+                    "status": "healthy",
+                    "info": {"cribl": {"version": "4.19.2"}},
+                },
+                {
+                    "id": "edge-two",
+                    "status": "healthy",
+                    "info": {"cribl": {"group": "fleet-b", "version": "4.19.2"}},
+                },
+            ],
+        }
+    )
+    raw_response = httpx.Response(
+        200,
+        request=httpx.Request("GET", "https://cribl.example/api/v1/products/edge/workers"),
+        text=body,
+    )
+    validation_error = ResponseValidationError(
+        "Node response failed generated model validation",
+        raw_response,
+        validation_cause,
+        body=body,
+    )
+    validation_error.__cause__ = validation_cause
+    client = MagicMock()
+    client.nodes.list_async = AsyncMock(side_effect=validation_error)
+
+    result = await leader_overview_module._collect_node_inventory(
+        client,
+        product=ProductsCore.EDGE,
+        timeout_ms=10_000,
+        ctx=mock_ctx,
+    )
+
+    assert result["status"] == "ok_with_warnings"
+    assert result["count"] == 2
+    assert result["reported_count"] == 2
+    assert result["by_group"] == {"fleet-a": 1, "fleet-b": 1}
+    assert result["versions"] == {"4.19.2": 2}
+    assert result["schema_validation"]["error_count"] == 1
+
+
+@pytest.mark.asyncio
 async def test_collect_leader_overview_marks_unavailable_product(config: CriblConfig, mock_ctx: Context) -> None:
     """If a product's groups endpoint is unavailable, the overview should keep that product visible."""
     async_client = httpx.AsyncClient(transport=httpx.MockTransport(_system_info_handler))
@@ -276,7 +411,7 @@ async def test_leader_overview_tool_registers_and_invokes_dependencies(config: C
     )
 
     app = _FakeApp()
-    register_leader_overview(app, deps=deps)  # type: ignore[arg-type]
+    register_leader_overview(app, deps=deps)  # ty: ignore[invalid-argument-type]
 
     result = await app.tools["get_leader_overview"](mock_ctx, server="prod")
 

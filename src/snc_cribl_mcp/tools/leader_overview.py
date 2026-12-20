@@ -1,11 +1,11 @@
 """MCP tool: get_leader_overview."""
 
-# pyright: reportUnusedFunction=false
-
 from types import SimpleNamespace
 from typing import Any
 
 from fastmcp import Context, FastMCP
+
+from .params import Server
 
 
 def register(app: FastMCP, *, deps: SimpleNamespace) -> None:
@@ -30,7 +30,7 @@ def register(app: FastMCP, *, deps: SimpleNamespace) -> None:
             "readOnlyHint": True,
         },
     )
-    async def get_leader_overview(ctx: Context, server: str | None = None) -> dict[str, Any]:
+    async def get_leader_overview(ctx: Context, server: Server = None) -> dict[str, Any]:
         config = deps.resolve_config(server)
         token_manager = deps.get_token_manager(config)
         security = await token_manager.get_security()

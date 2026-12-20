@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-# pyright: reportPrivateUsage=false
 import json
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
@@ -435,5 +434,5 @@ async def test_sync_user_to_target_preserves_write_when_validation_fails(monkeyp
 
 
 def test_type_placeholder() -> None:
-    """Keep pyright aware that SimpleNamespace stand-ins are intentionally dynamic."""
+    """Keep the type checker aware that SimpleNamespace stand-ins are intentionally dynamic."""
     assert cast("object", _resolved) is not None

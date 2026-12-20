@@ -3,7 +3,7 @@
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
@@ -67,7 +67,7 @@ def mock_ctx() -> Context:
     """Return a Context-like AsyncMock for tool logging."""
     ctx = MagicMock(spec=Context)
     ctx.info = AsyncMock()
-    return ctx
+    return cast("Context", ctx)
 
 
 @pytest.fixture
@@ -104,7 +104,14 @@ def deps() -> SimpleNamespace:
             request=httpx.Request("GET", "https://cribl.example.com/api/v1/m/worker-main/p/cribl-okta/system/lookups"),
         )
     )
-    client.sdk_configuration = MagicMock(server_url=config.base_url_str, async_client=async_client)
+
+    async def pipeline_request(method: str, url: str, **kwargs: object) -> httpx.Response:
+        assert method == "GET"
+        items = [{"id": "main"}] if url.endswith("/pipelines/main") else []
+        return httpx.Response(200, json={"count": len(items), "items": items}, request=httpx.Request(method, url))
+
+    async_client.request = AsyncMock(side_effect=pipeline_request)
+    client.sdk_configuration = MagicMock(server_url=config.base_url_str, async_client=async_client, security=security)
     group_model = MagicMock()
     group_model.model_dump.return_value = {"id": "worker-main", "name": "Main Workers"}
     client.groups.list_async = AsyncMock(return_value=MagicMock(items=[group_model]))
@@ -128,7 +135,7 @@ async def test_pack_tools_register_with_expected_annotations(deps: SimpleNamespa
     """All Pack tools should be registered with read-only hints matching behavior."""
     app = _FakeApp()
 
-    register_pack_tools(app, deps=deps)  # type: ignore[arg-type]
+    register_pack_tools(app, deps=deps)  # ty: ignore[invalid-argument-type]
 
     assert set(app.tools) == {
         "list_packs",
@@ -173,7 +180,7 @@ async def test_list_packs_tool_resolves_server_and_wraps_response(
 ) -> None:
     """list_packs should resolve per-request config and return standard metadata."""
     app = _FakeApp()
-    register_pack_tools(app, deps=deps)  # type: ignore[arg-type]
+    register_pack_tools(app, deps=deps)  # ty: ignore[invalid-argument-type]
 
     result = await app.tools["list_packs"](mock_ctx, server="prod", with_="inputs")
 
@@ -193,7 +200,7 @@ async def test_list_packs_tool_supports_distributed_group_scope(
 ) -> None:
     """list_packs should resolve product and group selectors into a group-scoped SDK server_url."""
     app = _FakeApp()
-    register_pack_tools(app, deps=deps)  # type: ignore[arg-type]
+    register_pack_tools(app, deps=deps)  # ty: ignore[invalid-argument-type]
 
     result = await app.tools["list_packs"](
         mock_ctx,
@@ -227,7 +234,7 @@ async def test_pack_mutation_tools_forward_arguments(
     pack_file = tmp_path / "uploaded.crbl"
     pack_file.write_bytes(b"pack")
     app = _FakeApp()
-    register_pack_tools(app, deps=deps)  # type: ignore[arg-type]
+    register_pack_tools(app, deps=deps)  # ty: ignore[invalid-argument-type]
 
     install_result = await app.tools["install_pack"](mock_ctx, request={"source": "git+repo"})
     upload_result = await app.tools["upload_pack"](mock_ctx, file_path=str(pack_file))
@@ -261,7 +268,7 @@ async def test_pack_mutation_tools_support_distributed_group_scope(
 ) -> None:
     """Mutating Pack tools should forward resolved group-scoped server URLs."""
     app = _FakeApp()
-    register_pack_tools(app, deps=deps)  # type: ignore[arg-type]
+    register_pack_tools(app, deps=deps)  # ty: ignore[invalid-argument-type]
 
     update_result = await app.tools["update_pack"](
         mock_ctx,
@@ -301,7 +308,7 @@ async def test_pack_mutation_tools_support_distributed_group_scope(
 async def test_get_pack_tool_returns_singular_section(deps: SimpleNamespace, mock_ctx: Context) -> None:
     """get_pack should wrap the new Pack content summary under a singular section."""
     app = _FakeApp()
-    register_pack_tools(app, deps=deps)  # type: ignore[arg-type]
+    register_pack_tools(app, deps=deps)  # ty: ignore[invalid-argument-type]
 
     result = await app.tools["get_pack"](mock_ctx, pack_id="cribl-okta")
 
@@ -314,7 +321,7 @@ async def test_get_pack_tool_returns_singular_section(deps: SimpleNamespace, moc
 async def test_get_pack_tool_forwards_detail_arguments(deps: SimpleNamespace, mock_ctx: Context) -> None:
     """get_pack should forward kind, object_id, and detail to the operation layer."""
     app = _FakeApp()
-    register_pack_tools(app, deps=deps)  # type: ignore[arg-type]
+    register_pack_tools(app, deps=deps)  # ty: ignore[invalid-argument-type]
 
     result = await app.tools["get_pack"](
         mock_ctx,
@@ -324,7 +331,8 @@ async def test_get_pack_tool_forwards_detail_arguments(deps: SimpleNamespace, mo
         detail="full",
     )
 
-    deps.client.packs.pipelines.get_async.assert_awaited_once_with(id="main", pack="cribl-okta", timeout_ms=10000)
+    request_args = deps.client.sdk_configuration.async_client.request.await_args
+    assert request_args.args == ("GET", "https://cribl.example.com/api/v1/p/cribl-okta/pipelines/main")
     assert result["pack"]["objects"]["items"][0]["payload"]["id"] == "main"
 
 
@@ -335,7 +343,7 @@ async def test_get_pack_tool_reports_validation_error_for_aggregate_cursor(
 ) -> None:
     """get_pack should surface operation validation errors in the standard tool envelope."""
     app = _FakeApp()
-    register_pack_tools(app, deps=deps)  # type: ignore[arg-type]
+    register_pack_tools(app, deps=deps)  # ty: ignore[invalid-argument-type]
 
     result = await app.tools["get_pack"](mock_ctx, pack_id="cribl-okta", cursor="1")
 
@@ -347,7 +355,7 @@ async def test_get_pack_tool_reports_validation_error_for_aggregate_cursor(
 async def test_pack_tool_rejects_product_without_group(deps: SimpleNamespace, mock_ctx: Context) -> None:
     """Pack tools should fail fast when product is supplied without distributed group scope."""
     app = _FakeApp()
-    register_pack_tools(app, deps=deps)  # type: ignore[arg-type]
+    register_pack_tools(app, deps=deps)  # ty: ignore[invalid-argument-type]
 
     result = await app.tools["list_packs"](mock_ctx, product="edge")
 

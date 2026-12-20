@@ -1,7 +1,5 @@
 """Create and replicate local Cribl users between leaders."""
 
-# pyright: reportPrivateUsage=false
-
 from __future__ import annotations
 
 import os
@@ -167,7 +165,7 @@ def _strip_sensitive_user_fields(user: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _build_user_payload(  # noqa: PLR0913
+def _build_user_payload(
     *,
     username: str,
     source_user: dict[str, Any] | None = None,
@@ -202,7 +200,7 @@ def _public_user_payload(user: dict[str, Any]) -> dict[str, Any]:
     return _strip_sensitive_user_fields(user)
 
 
-async def sync_user(  # noqa: PLR0913
+async def sync_user(
     *,
     target_server: str,
     username: str,
@@ -268,7 +266,7 @@ async def sync_user(  # noqa: PLR0913
         )
 
 
-async def _sync_user_to_target(  # noqa: PLR0913
+async def _sync_user_to_target(
     *,
     target: ResolvedControlPlane,
     target_server: str,
@@ -359,7 +357,7 @@ async def _sync_user_to_target(  # noqa: PLR0913
                 expected,
                 target_payload,
             )
-        except Exception as exc:  # noqa: BLE001 - preserve successful writes even when validation fails
+        except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - preserve successful writes even when validation fails
             result["validation_error"] = _serialize_copy_error(exc)
     return result
 

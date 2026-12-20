@@ -30,6 +30,7 @@ from snc_cribl_mcp.operations.common import (
     get_group_url,
     handle_product_unavailable,
     list_groups_minimal,
+    select_group_ids,
     serialize_model,
 )
 
@@ -221,6 +222,12 @@ class TestExtractGroupId:
         group = {"id": "", "groupId": "fallback"}
         assert extract_group_id(group) == "fallback"
 
+    @pytest.mark.parametrize("invalid_id", [True, 123, ["group"], {"id": "group"}])
+    def test_extract_rejects_non_string_ids(self, invalid_id: object) -> None:
+        """Malformed IDs must not become group scope URL components."""
+        assert extract_group_id({"id": invalid_id, "groupId": invalid_id}) is None
+        assert extract_group_id({"id": invalid_id, "groupId": "fallback"}) == "fallback"
+
 
 class TestGetGroupUrl:
     """Tests for get_group_url helper."""
@@ -316,7 +323,7 @@ class TestCollectionContext:
         )
 
         with pytest.raises(AttributeError):
-            coll_ctx.timeout_ms = 20000  # type: ignore[misc]
+            coll_ctx.timeout_ms = 20000  # ty: ignore[invalid-assignment]
 
 
 class TestHttpCollectionContext:
@@ -367,7 +374,7 @@ class TestHttpCollectionContext:
         )
 
         with pytest.raises(AttributeError):
-            http_ctx.endpoint_path = "new/path"  # type: ignore[misc]
+            http_ctx.endpoint_path = "new/path"  # ty: ignore[invalid-assignment]
 
 
 class TestListGroupsMinimal:
@@ -412,6 +419,23 @@ class TestListGroupsMinimal:
         )
 
         assert result == []
+
+    async def test_handles_current_sdk_result_wrapper(self) -> None:
+        """Reads group items from the current SDK's counted result wrapper."""
+        mock_client = MagicMock()
+        mock_item = MagicMock()
+        mock_item.model_dump.return_value = {"id": "wrapped"}
+        mock_response = MagicMock()
+        mock_response.result.items = [mock_item]
+        mock_client.groups.list_async = AsyncMock(return_value=mock_response)
+
+        result = await list_groups_minimal(
+            mock_client,
+            product=ProductsCore.STREAM,
+            timeout_ms=5000,
+        )
+
+        assert result == [{"id": "wrapped"}]
 
 
 class TestHandleProductUnavailable:
@@ -490,6 +514,32 @@ class TestCollectItemsViaSdk:
         assert result["total_count"] == 2
         assert len(result["groups"]) == 2
 
+    async def test_collects_items_from_current_sdk_result_wrappers(self) -> None:
+        """SDK 0.11 wrappers should expose both groups and per-group objects."""
+        coll_ctx, mock_client, _ = self._create_collection_context()
+        group = MagicMock()
+        group.model_dump.return_value = {"id": "group1"}
+        group_page = MagicMock(items=[group], count=1)
+        mock_client.groups.list_async = AsyncMock(return_value=MagicMock(result=group_page))
+
+        source = MagicMock()
+        source.model_dump.return_value = {"id": "src1", "type": "http"}
+        source_page = MagicMock(items=[source], count=1)
+        mock_list_method = AsyncMock(return_value=MagicMock(result=source_page))
+
+        result = await collect_items_via_sdk(coll_ctx, mock_list_method)
+
+        assert result["status"] == "ok"
+        assert result["total_count"] == 1
+        assert result["groups"] == [
+            {
+                "group_id": "group1",
+                "count": 1,
+                "items": [{"id": "src1", "type": "http"}],
+                "reported_count": 1,
+            }
+        ]
+
     async def test_handles_404_from_groups_endpoint(self) -> None:
         """Returns unavailable when groups endpoint returns 404."""
         coll_ctx, mock_client, mock_ctx = self._create_collection_context()
@@ -523,13 +573,13 @@ class TestCollectItemsViaSdk:
             await collect_items_via_sdk(coll_ctx, mock_list_method)
 
     async def test_raises_runtime_error_on_network_error(self) -> None:
-        """Raises RuntimeError on network errors."""
+        """Raises an informative RuntimeError when the SDK error message is empty."""
         coll_ctx, mock_client, _ = self._create_collection_context()
 
-        mock_client.groups.list_async = AsyncMock(side_effect=httpx.ConnectError("Connection refused"))
+        mock_client.groups.list_async = AsyncMock(side_effect=httpx.ConnectError(""))
 
         mock_list_method = AsyncMock()
-        with pytest.raises(RuntimeError, match="Network error"):
+        with pytest.raises(RuntimeError, match=r"Network error.*ConnectError"):
             await collect_items_via_sdk(coll_ctx, mock_list_method)
 
     async def test_returns_empty_when_no_valid_groups(self) -> None:
@@ -669,8 +719,8 @@ class TestCollectItemsViaSdk:
             }
         ]
 
-    async def test_counted_response_with_malformed_items_returns_empty_group(self) -> None:
-        """Malformed counted-response item containers should be treated as empty."""
+    async def test_counted_response_with_malformed_items_raises(self) -> None:
+        """Malformed counted responses must not masquerade as empty groups."""
 
         class MalformedCountedResponse:
             items = "not-a-list"
@@ -682,17 +732,8 @@ class TestCollectItemsViaSdk:
         mock_client.groups.list_async = AsyncMock(return_value=MagicMock(items=[mock_group]))
         mock_list_method = AsyncMock(return_value=MalformedCountedResponse())
 
-        result = await collect_items_via_sdk(coll_ctx, mock_list_method)
-
-        assert result["status"] == "ok"
-        assert result["groups"] == [
-            {
-                "group_id": "group1",
-                "count": 0,
-                "items": [],
-                "reported_count": 1,
-            }
-        ]
+        with pytest.raises(RuntimeError, match="unsupported shape"):
+            await collect_items_via_sdk(coll_ctx, mock_list_method)
 
 
 class TestCollectItemsViaHttp:
@@ -1019,3 +1060,87 @@ class TestCollectItemsViaHttp:
         assert result["status"] == "validation_error"
         # When cause is not ValidationError, errors list should be empty
         assert result["errors"] == []
+
+
+class TestGroupScope:
+    """A group scope must restrict which groups are read, not just which rows are returned."""
+
+    @staticmethod
+    def _groups_response(*group_ids: str) -> MagicMock:
+        groups = []
+        for group_id in group_ids:
+            group = MagicMock()
+            group.model_dump.return_value = {"id": group_id}
+            groups.append(group)
+        return MagicMock(items=groups, count=len(groups), spec=["items", "count"])
+
+    @staticmethod
+    def _context(group_id: str | None, *, resource_type: str = "sources") -> tuple[CollectionContext, MagicMock]:
+        mock_client = MagicMock()
+        mock_client.sdk_configuration = MagicMock(
+            server_url="https://cribl.example.com",
+            async_client=MagicMock(spec=httpx.AsyncClient),
+        )
+        mock_ctx = MagicMock(spec=Context)
+        mock_ctx.warning = AsyncMock()
+        coll_ctx = CollectionContext(
+            client=mock_client,
+            product=ProductsCore.EDGE,
+            timeout_ms=10000,
+            ctx=mock_ctx,
+            resource_type=resource_type,
+            group_id=group_id,
+        )
+        return coll_ctx, mock_client
+
+    def test_select_group_ids_defaults_to_every_valid_group(self) -> None:
+        """Without a scope, every group with a usable id is kept in inventory order."""
+        groups: list[dict[str, Any]] = [{"id": "linux"}, {"name": "no id"}, {"groupId": "windows"}]
+        assert select_group_ids(groups, None) == ["linux", "windows"]
+
+    def test_select_group_ids_matches_exact_id_case_insensitively(self) -> None:
+        """A scope keeps only the exact id, preserving Cribl's spelling for the request URL."""
+        groups: list[dict[str, Any]] = [{"id": "linux"}, {"id": "Linux-Prod"}, {"id": "windows"}]
+        assert select_group_ids(groups, "LINUX-prod") == ["Linux-Prod"]
+        # Exact id only: a prefix or substring must not widen the scope.
+        assert select_group_ids(groups, "lin") == []
+
+    async def test_sdk_collection_reads_only_the_scoped_group(self) -> None:
+        """One scoped SDK query must issue exactly one per-group request, for that group."""
+        coll_ctx, mock_client = self._context("Windows")
+        mock_client.groups.list_async = AsyncMock(return_value=self._groups_response("linux", "windows", "macos"))
+        item = MagicMock()
+        item.model_dump.return_value = {"id": "in_winlog"}
+        list_method = AsyncMock(return_value=MagicMock(items=[item], count=1, spec=["items", "count"]))
+
+        result = await collect_items_via_sdk(coll_ctx, list_method)
+
+        assert [call.kwargs["server_url"] for call in list_method.await_args_list] == ["https://cribl.example.com/m/windows"]
+        assert [group["group_id"] for group in result["groups"]] == ["windows"]
+        assert result["total_count"] == 1
+
+    async def test_http_collection_reads_only_the_scoped_group(self) -> None:
+        """One scoped HTTP query must issue exactly one per-group request, for that group."""
+        coll_ctx, mock_client = self._context("windows", resource_type="variables")
+        mock_client.groups.list_async = AsyncMock(return_value=self._groups_response("linux", "windows", "macos"))
+        response = MagicMock(status_code=200)
+        response.json.return_value = {"items": [{"id": "var1"}], "count": 1}
+        http_get = AsyncMock(return_value=response)
+        mock_client.sdk_configuration.async_client.get = http_get
+        http_ctx = HttpCollectionContext(coll_ctx=coll_ctx, security=Security(bearer_auth="token"), endpoint_path="lib/vars")
+
+        result = await collect_items_via_http(http_ctx)
+
+        assert [call.args[0] for call in http_get.await_args_list] == ["https://cribl.example.com/m/windows/lib/vars"]
+        assert [group["group_id"] for group in result["groups"]] == ["windows"]
+
+    async def test_scope_matching_no_group_reads_nothing(self) -> None:
+        """An unknown scope returns an empty ok result without touching any group."""
+        coll_ctx, mock_client = self._context("absent")
+        mock_client.groups.list_async = AsyncMock(return_value=self._groups_response("linux", "windows"))
+        list_method = AsyncMock()
+
+        result = await collect_items_via_sdk(coll_ctx, list_method)
+
+        list_method.assert_not_awaited()
+        assert result == {"status": "ok", "total_count": 0, "groups": []}
