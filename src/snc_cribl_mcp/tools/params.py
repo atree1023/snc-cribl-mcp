@@ -397,10 +397,11 @@ type PackInstallRequest = Annotated[
     dict[str, Any],
     Field(
         description=(
-            "Install body. Give id (creates an empty Pack) and/or source (a .crbl URL, git+<repo-url>, or the source "
-            "returned by upload_pack). Optional: version, spec (semver range), force (replace a Pack with the same "
-            "id), allowCustomFunctions, displayName, author, description, minLogStreamVersion, tags. Other keys are "
-            "rejected."
+            "Install body. Give id (creates an empty Pack) and/or source (a public https:// or git+https:// URL, "
+            "an operator-allowlisted host URL, or the uploaded source identifier returned by upload_pack). "
+            "Optional: version, spec (semver range), force (replace a Pack with the same id), "
+            "allowCustomFunctions (defaults to false; true requires allow_custom_pack_functions = true in "
+            "config.toml), displayName, author, description, minLogStreamVersion, tags. Other keys are rejected."
         ),
     ),
 ]
@@ -414,11 +415,21 @@ type PackFilePath = Annotated[
 ]
 type PackSource = Annotated[
     str,
-    Field(description="Upgrade source: the source value returned by upload_pack, a .crbl URL, or git+<repo-url>."),
+    Field(
+        description=(
+            "Upgrade source: the uploaded source identifier returned by upload_pack, or an https:// / git+https:// "
+            "URL pointing to a public host (or an operator-allowlisted host in config.toml)."
+        ),
+    ),
 ]
 type AllowCustomFunctions = Annotated[
     bool | None,
-    Field(description="false rejects Packs that contain custom JavaScript functions; omit or true allows them."),
+    Field(
+        description=(
+            "false or omitted rejects Packs that contain custom JavaScript functions; true is rejected unless "
+            "allow_custom_pack_functions = true is configured in config.toml."
+        ),
+    ),
 ]
 type PackMinor = Annotated[
     bool | None,

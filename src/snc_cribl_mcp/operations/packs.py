@@ -1,10 +1,14 @@
 """Helpers for managing top-level and distributed worker-group or Edge-fleet Cribl Packs."""
 
 import asyncio
+import ipaddress
+import re
+import socket
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, cast
+from urllib.parse import urlsplit
 
 import httpx
 from cribl_control_plane import CriblControlPlane
@@ -65,6 +69,10 @@ type PackSerializer = Callable[[object], dict[str, Any] | Awaitable[dict[str, An
 
 _DEFAULT_OBJECT_LIMIT = 50
 _MAX_OBJECT_LIMIT = 250
+_DEFAULT_HTTPS_PORT = 443
+_ASCII_CONTROL_LIMIT = 32
+_ALLOWED_PACK_SOURCE_SCHEMES = frozenset({"https", "git+https"})
+_UPLOADED_PACK_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
 
 _INSTALL_REQUEST_FIELDS = frozenset(
     {
@@ -137,6 +145,14 @@ _SETTINGS_CATEGORY_NAMES: dict[str, str] = {
     "settings.git": "git",
     "settings.system": "system",
 }
+
+
+@dataclass(frozen=True, slots=True)
+class PackSecurityPolicy:
+    """Server-side policy controlling Pack source hosts and custom JavaScript functions."""
+
+    allow_custom_functions: bool = False
+    allowed_source_hosts: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -782,15 +798,228 @@ def _metadata_failure_response(
     return response
 
 
-def _validate_install_pack_request(request: Mapping[str, Any]) -> Mapping[str, Any]:
-    """Reject unknown Pack install request fields before invoking the SDK."""
+def _is_disallowed_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Return True when an IP address is non-public or targets a restricted range."""
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            return _is_disallowed_ip(ip.ipv4_mapped)
+        if ip.sixtofour is not None and _is_disallowed_ip(ip.sixtofour):
+            return True
+        if ip.teredo is not None and any(_is_disallowed_ip(addr) for addr in ip.teredo):
+            return True
+    return (
+        not ip.is_global
+        or ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_unspecified
+        or ip.is_reserved
+    )
+
+
+def _host_matches_allowlist(hostname: str, allowed_hosts: tuple[str, ...]) -> bool:
+    """Return True when a normalized hostname matches an allowlisted host or *.domain pattern."""
+    for entry in allowed_hosts:
+        if entry.startswith("*."):
+            suffix = entry[2:]
+            if suffix and hostname.endswith(f".{suffix}") and len(hostname) > len(suffix) + 1:
+                return True
+        elif hostname == entry:
+            return True
+    return False
+
+
+def _ip_matches_allowlist(
+    ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    allowed_hosts: tuple[str, ...],
+) -> bool:
+    """Return True when an IP address matches an allowlisted IP or CIDR range."""
+    for entry in allowed_hosts:
+        try:
+            network = ipaddress.ip_network(entry, strict=False)
+        except ValueError:
+            continue
+        if ip.version == network.version and ip in network:
+            return True
+    return False
+
+
+def _parse_ip_literal(hostname: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """Parse an IPv4 or IPv6 literal, returning None for DNS hostnames."""
+    try:
+        return ipaddress.ip_address(hostname)
+    except ValueError:
+        return None
+
+
+def _resolve_host_ips(hostname: str, port: int) -> list[ipaddress.IPv4Address | ipaddress.IPv6Address]:
+    """Resolve a Pack source hostname to IP addresses or raise ValueError."""
+    try:
+        addrinfo = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        msg = f"Could not resolve Pack source host '{hostname}': {exc}"
+        raise ValueError(msg) from exc
+
+    ips: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
+    seen: set[ipaddress.IPv4Address | ipaddress.IPv6Address] = set()
+    for entry in addrinfo:
+        raw_ip = str(entry[4][0]).split("%", 1)[0]
+        try:
+            parsed_ip = ipaddress.ip_address(raw_ip)
+        except ValueError:
+            continue
+        if parsed_ip not in seen:
+            seen.add(parsed_ip)
+            ips.append(parsed_ip)
+
+    if not ips:
+        msg = f"Pack source host '{hostname}' did not resolve to any IP address."
+        raise ValueError(msg)
+    return ips
+
+
+def _validate_pack_source_url(source: str, *, policy: PackSecurityPolicy) -> str:
+    """Validate a remote https:// or git+https:// Pack source URL."""
+    parsed = urlsplit(source)
+    scheme = parsed.scheme.lower()
+    if scheme not in _ALLOWED_PACK_SOURCE_SCHEMES:
+        msg = (
+            f"Unsupported Pack source URL scheme '{parsed.scheme}'. "
+            "Only 'https://' and 'git+https://' URLs or uploaded Pack identifiers are allowed."
+        )
+        raise ValueError(msg)
+
+    if not parsed.netloc or not parsed.hostname:
+        msg = f"Invalid Pack source URL '{source}': hostname is required."
+        raise ValueError(msg)
+
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        msg = "Pack source URL must not include embedded credentials."
+        raise ValueError(msg)
+
+    port = parsed.port or _DEFAULT_HTTPS_PORT
+    normalized_host = parsed.hostname.rstrip(".").lower()
+    if not normalized_host:
+        msg = f"Invalid Pack source URL '{source}': hostname is required."
+        raise ValueError(msg)
+
+    if _host_matches_allowlist(normalized_host, policy.allowed_source_hosts):
+        return source
+
+    if normalized_host == "localhost" or normalized_host.endswith(".localhost"):
+        msg = f"Pack source host '{normalized_host}' is not allowed."
+        raise ValueError(msg)
+
+    ip_literal = _parse_ip_literal(normalized_host)
+    resolved_ips = [ip_literal] if ip_literal is not None else _resolve_host_ips(normalized_host, port)
+    for ip in resolved_ips:
+        if _is_disallowed_ip(ip) and not _ip_matches_allowlist(ip, policy.allowed_source_hosts):
+            msg = f"Pack source host '{normalized_host}' resolves to a disallowed non-public IP address ({ip})."
+            raise ValueError(msg)
+    return source
+
+
+def validate_pack_source(source: object, *, policy: PackSecurityPolicy | None = None) -> str:
+    """Validate a Pack source as a safe uploaded Pack identifier or public https/git+https URL."""
+    effective_policy = policy or PackSecurityPolicy()
+    if not isinstance(source, str):
+        msg = "Pack source must be a string."
+        raise TypeError(msg)
+    if not source.strip():
+        msg = "Pack source must not be blank."
+        raise ValueError(msg)
+    if source != source.strip() or any(ord(ch) < _ASCII_CONTROL_LIMIT or ch.isspace() for ch in source):
+        msg = "Pack source must not contain whitespace or control characters."
+        raise ValueError(msg)
+
+    if "://" in source or ":" in source or source.lower().startswith("git+"):
+        return _validate_pack_source_url(source, policy=effective_policy)
+
+    if "/" in source or "\\" in source or ".." in source or not _UPLOADED_PACK_ID_PATTERN.fullmatch(source):
+        msg = f"Invalid Pack source '{source}'. Expected an uploaded Pack identifier or an 'https://' / 'git+https://' URL."
+        raise ValueError(msg)
+    return source
+
+
+def _resolve_allow_custom_functions(value: object, *, policy: PackSecurityPolicy) -> bool:
+    """Validate and default the allow_custom_functions flag against server policy."""
+    if value is None:
+        return False
+    if not isinstance(value, bool):
+        msg = "allow_custom_functions must be a boolean."
+        raise TypeError(msg)
+    if value and not policy.allow_custom_functions:
+        msg = (
+            "Custom JavaScript functions in Packs are disabled by default. "
+            "Set allow_custom_pack_functions = true in config.toml to opt in."
+        )
+        raise ValueError(msg)
+    return value
+
+
+def _validate_install_pack_request(
+    request: Mapping[str, Any],
+    *,
+    policy: PackSecurityPolicy | None = None,
+) -> dict[str, Any]:
+    """Validate Pack install request fields, source URL/ID, and custom-function policy."""
+    effective_policy = policy or PackSecurityPolicy()
     unknown_fields = sorted(field for field in request if field not in _INSTALL_REQUEST_FIELDS)
     if unknown_fields:
         allowed = ", ".join(sorted(_INSTALL_REQUEST_FIELDS))
         unknown = ", ".join(unknown_fields)
         msg = f"Unsupported Pack install request field(s): {unknown}. Allowed fields: {allowed}."
         raise ValueError(msg)
-    return request
+
+    validated = dict(request)
+    if "source" in validated and validated["source"] is not None:
+        validated["source"] = validate_pack_source(validated["source"], policy=effective_policy)
+
+    has_camel = "allowCustomFunctions" in validated
+    has_snake = "allow_custom_functions" in validated
+    camel_value = validated.pop("allowCustomFunctions", None)
+    snake_value = validated.get("allow_custom_functions")
+
+    if has_camel and camel_value is not None and not isinstance(camel_value, bool):
+        msg = "allowCustomFunctions must be a boolean."
+        raise TypeError(msg)
+    if has_snake and snake_value is not None and not isinstance(snake_value, bool):
+        msg = "allow_custom_functions must be a boolean."
+        raise TypeError(msg)
+    if has_camel and has_snake and camel_value is not None and snake_value is not None and camel_value != snake_value:
+        msg = "Conflicting values for allowCustomFunctions and allow_custom_functions."
+        raise ValueError(msg)
+
+    requested_allow = snake_value if snake_value is not None else camel_value
+    validated["allow_custom_functions"] = _resolve_allow_custom_functions(requested_allow, policy=effective_policy)
+    return validated
+
+
+def validate_pack_install_request(
+    request: Mapping[str, Any],
+    *,
+    policy: PackSecurityPolicy | None = None,
+) -> dict[str, Any]:
+    """Validate and normalize a Pack install request before invoking Cribl."""
+    return _validate_install_pack_request(request, policy=policy)
+
+
+def validate_pack_update_request(
+    *,
+    pack_id: str,
+    request: PackUpdateRequest,
+    policy: PackSecurityPolicy | None = None,
+) -> tuple[str, bool]:
+    """Validate a Pack upgrade target ID, source, and custom-function policy."""
+    effective_policy = policy or PackSecurityPolicy()
+    validate_path_segment(pack_id, field_name="pack_id")
+    validated_source = validate_pack_source(request.source, policy=effective_policy)
+    allow_custom_functions = _resolve_allow_custom_functions(
+        request.options.allow_custom_functions,
+        policy=effective_policy,
+    )
+    return validated_source, allow_custom_functions
 
 
 def _pack_update_kwargs(
@@ -799,16 +1028,21 @@ def _pack_update_kwargs(
     request: PackUpdateRequest,
     timeout_ms: int,
     server_url: str | None,
+    policy: PackSecurityPolicy | None = None,
 ) -> dict[str, Any]:
-    """Build Pack update SDK kwargs without forwarding unset optional fields."""
-    kwargs = {
+    """Build Pack update SDK kwargs after validating source and custom-function policy."""
+    validated_source, allow_custom_functions = validate_pack_update_request(
+        pack_id=pack_id,
+        request=request,
+        policy=policy,
+    )
+    kwargs: dict[str, Any] = {
         "id": pack_id,
-        "source": request.source,
+        "source": validated_source,
+        "allow_custom_functions": allow_custom_functions,
         **_pack_call_kwargs(timeout_ms=timeout_ms, server_url=server_url),
     }
     options = request.options
-    if options.allow_custom_functions is not None:
-        kwargs["allow_custom_functions"] = options.allow_custom_functions
     if options.minor is not None:
         kwargs["minor"] = options.minor
     if options.spec is not None:
@@ -1202,9 +1436,10 @@ async def install_pack(
     timeout_ms: int,
     request: Mapping[str, Any],
     server_url: str | None = None,
+    policy: PackSecurityPolicy | None = None,
 ) -> dict[str, Any]:
     """Install a Pack from an ID/source request body."""
-    validated_request = _validate_install_pack_request(request)
+    validated_request = _validate_install_pack_request(request, policy=policy)
     return await _run_pack_api_call(
         lambda: client.packs.install_async(
             request=cast("Any", validated_request),
@@ -1246,18 +1481,18 @@ async def update_pack(
     pack_id: str,
     request: PackUpdateRequest,
     server_url: str | None = None,
+    policy: PackSecurityPolicy | None = None,
 ) -> dict[str, Any]:
     """Upgrade an installed Pack from a source URL or uploaded source ID."""
-    validate_path_segment(pack_id, field_name="pack_id")
+    update_kwargs = _pack_update_kwargs(
+        pack_id=pack_id,
+        request=request,
+        timeout_ms=timeout_ms,
+        server_url=server_url,
+        policy=policy,
+    )
     return await _run_pack_api_call(
-        lambda: client.packs.update_async(
-            **_pack_update_kwargs(
-                pack_id=pack_id,
-                request=request,
-                timeout_ms=timeout_ms,
-                server_url=server_url,
-            ),
-        ),
+        lambda: client.packs.update_async(**update_kwargs),
         serializer=_serialize_counted_response,
         resource_type="packs",
         server_url=server_url,
@@ -1287,6 +1522,7 @@ async def delete_pack(
 __all__ = [
     "PackObjectDetail",
     "PackObjectKind",
+    "PackSecurityPolicy",
     "PackUpdateRequest",
     "PackUpgradeOptions",
     "ResolvedPackGroupScope",
@@ -1297,4 +1533,7 @@ __all__ = [
     "resolve_pack_group_scope",
     "update_pack",
     "upload_pack",
+    "validate_pack_install_request",
+    "validate_pack_source",
+    "validate_pack_update_request",
 ]
