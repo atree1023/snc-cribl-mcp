@@ -5,7 +5,7 @@ import hashlib
 import json
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
-from typing import Any, Literal, cast
+from typing import Any, Literal, Protocol, cast
 
 from cribl_control_plane.models.productscore import ProductsCore
 
@@ -49,6 +49,65 @@ type SnapshotItem = dict[str, Any]
 type ValidationDetailScope = Literal["all", "differences"]
 type WorkProgressCallback = Callable[[str, int], Awaitable[None]]
 type MapProgressCallback = Callable[[str, str, dict[str, Any] | None], Awaitable[None]]
+
+
+class _ProgressUpdater(Protocol):
+    """Protocol for locked manifest job progress updates."""
+
+    async def __call__(self, **changes: object) -> None:
+        """Apply incremental counter or field updates and publish a progress snapshot."""
+
+
+def _make_progress_updater(progress: dict[str, Any], job_context: JobContext) -> _ProgressUpdater:
+    """Create a locked async progress updater bound to a progress dict and job context."""
+    progress_lock = asyncio.Lock()
+
+    async def _update_progress(**changes: object) -> None:
+        async with progress_lock:
+            for key, value in changes.items():
+                if isinstance(value, int) and isinstance(progress.get(key), int):
+                    progress[key] = int(progress[key]) + value
+                else:
+                    progress[key] = value
+            job_context.update_progress(dict(progress))
+
+    return _update_progress
+
+
+def _build_manifest_execution_summary(
+    results: dict[str, dict[str, Any]],
+    *,
+    operation: str,
+    manifest_path: str,
+    executed_plan_sha256: str,
+    apply_receipt_sha256: object,
+    skipped_statuses: set[str] | frozenset[str],
+    ok_statuses: set[str] | frozenset[str],
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Assemble the bounded completion summary payload for a manifest execution job."""
+    skipped_targets = [target for target, detail in results.items() if detail.get("status") in skipped_statuses]
+    non_failed_statuses = ok_statuses | skipped_statuses
+    failed_targets = [target for target, detail in results.items() if detail.get("status") not in non_failed_statuses]
+    completed = len(results) - len(skipped_targets) - len(failed_targets)
+    return {
+        "status": "partial_failure" if failed_targets else "partial_skip" if skipped_targets else "completed",
+        "operation": operation,
+        "manifest_path": manifest_path,
+        "executed_plan_sha256": executed_plan_sha256,
+        "apply_receipt_sha256": apply_receipt_sha256,
+        **(extra or {}),
+        "summary": {
+            "target_count": len(results),
+            "completed": completed,
+            "skipped": len(skipped_targets),
+            "failed": len(failed_targets),
+        },
+        "skipped_targets": skipped_targets,
+        "failed_targets": failed_targets,
+        "detail_with": "get_config_deployment_job(job_id, target)",
+    }
+
 
 _CONTENT_ORDER = {
     "variables": 0,
@@ -904,17 +963,7 @@ async def execute_config_manifest_replication(  # ruff: ignore[complex-structure
         "revalidation_running": 0,
         "revalidation_failed": 0,
     }
-    progress_lock = asyncio.Lock()
-
-    async def _update_progress(**changes: int | str) -> None:
-        async with progress_lock:
-            for key, value in changes.items():
-                if isinstance(value, int) and isinstance(progress.get(key), int):
-                    progress[key] = int(progress[key]) + value
-                else:
-                    progress[key] = value
-            job_context.update_progress(dict(progress))
-
+    update_progress = _make_progress_updater(progress, job_context)
     job_context.update_progress(dict(progress))
     source_snapshot = await _source_snapshot(loaded)
     progress["source_running"] = 0
@@ -941,9 +990,9 @@ async def execute_config_manifest_replication(  # ruff: ignore[complex-structure
 
     async def _revalidation_progress(event: str, _target: str, result: dict[str, Any] | None) -> None:
         if event == "started":
-            await _update_progress(running=1, revalidation_running=1)
+            await update_progress(running=1, revalidation_running=1)
         else:
-            await _update_progress(
+            await update_progress(
                 running=-1,
                 revalidation_running=-1,
                 revalidated=1,
@@ -987,7 +1036,7 @@ async def execute_config_manifest_replication(  # ruff: ignore[complex-structure
     async def _apply(target: str) -> None:
         if target in completed_prior and target in resume_safe:
             detail = {**prior[target], "status": "resumed_completed", "resumed_from_prior_job": True}
-            await _update_progress(completed=item_count)
+            await update_progress(completed=item_count)
         elif target in drifted:
             previous_receipt = receipts.get(target, {})
             detail = {
@@ -1003,10 +1052,10 @@ async def execute_config_manifest_replication(  # ruff: ignore[complex-structure
                 "current_target_plan_sha256": drifted[target].get("target_plan_sha256"),
                 "blocked_reasons": drifted[target].get("blocked_reasons", [])[:_MAX_RESPONSE_DETAILS],
             }
-            await _update_progress(completed=item_count, skipped=item_count)
+            await update_progress(completed=item_count, skipped=item_count)
         else:
             async with semaphore:
-                await _update_progress(running=1, phase="applying")
+                await update_progress(running=1, phase="applying")
                 job_context.set_target_detail(target, {"server": target, "status": "running"})
 
                 async def _item_progress(action: str, count: int) -> None:
@@ -1015,7 +1064,7 @@ async def execute_config_manifest_replication(  # ruff: ignore[complex-structure
                         changes["failed"] = count
                     elif action == "skipped":
                         changes["skipped"] = count
-                    await _update_progress(**changes)
+                    await update_progress(**changes)
 
                 try:
                     detail = await _write_target(
@@ -1026,12 +1075,12 @@ async def execute_config_manifest_replication(  # ruff: ignore[complex-structure
                         receipt_target=receipts.get(target) if target in receipt_safe else None,
                     )
                 finally:
-                    await _update_progress(running=-1)
+                    await update_progress(running=-1)
         results[target] = detail
         job_context.set_target_detail(target, detail)
         target_skipped = detail.get("status") == "skipped_drift"
         target_failed = detail.get("status") not in {"applied", "noop", "resumed_completed", "skipped_drift"}
-        await _update_progress(
+        await update_progress(
             targets_completed=1,
             targets_failed=int(target_failed),
             targets_skipped=int(target_skipped),
@@ -1059,29 +1108,15 @@ async def execute_config_manifest_replication(  # ruff: ignore[complex-structure
         created_at=str(receipt_body["created_at"]),
         payload=receipt,
     )
-    skipped_targets = [target for target, detail in results.items() if detail.get("status") == "skipped_drift"]
-    failed_targets = [
-        target
-        for target, detail in results.items()
-        if detail.get("status") not in {"applied", "noop", "resumed_completed", "skipped_drift"}
-    ]
-    completed = len(results) - len(skipped_targets) - len(failed_targets)
-    return {
-        "status": "partial_failure" if failed_targets else "partial_skip" if skipped_targets else "completed",
-        "operation": "replicate_config_manifest",
-        "manifest_path": loaded.relative_path,
-        "executed_plan_sha256": expected_plan_sha256,
-        "apply_receipt_sha256": receipt_sha256,
-        "summary": {
-            "target_count": len(results),
-            "completed": completed,
-            "skipped": len(skipped_targets),
-            "failed": len(failed_targets),
-        },
-        "skipped_targets": skipped_targets,
-        "failed_targets": failed_targets,
-        "detail_with": "get_config_deployment_job(job_id, target)",
-    }
+    return _build_manifest_execution_summary(
+        results,
+        operation="replicate_config_manifest",
+        manifest_path=loaded.relative_path,
+        executed_plan_sha256=expected_plan_sha256,
+        apply_receipt_sha256=receipt_sha256,
+        skipped_statuses={"skipped_drift"},
+        ok_statuses={"applied", "noop", "resumed_completed"},
+    )
 
 
 def _validate_detail_page(*, offset: int, limit: int, detail_scope: ValidationDetailScope) -> None:
@@ -1519,25 +1554,16 @@ async def execute_manifest_commit_deploy(  # ruff: ignore[complex-structure, too
         "concurrency": effective_concurrency,
         "phase": "executing",
     }
-    progress_lock = asyncio.Lock()
+    update_progress = _make_progress_updater(progress, job_context)
     job_context.update_progress(dict(progress))
-
-    async def _update_progress(**changes: object) -> None:
-        async with progress_lock:
-            for key, value in changes.items():
-                if isinstance(value, int) and isinstance(progress.get(key), int):
-                    progress[key] = int(progress[key]) + value
-                else:
-                    progress[key] = value
-            job_context.update_progress(dict(progress))
 
     async def _execute(target: str) -> None:
         if prior.get(target, {}).get("status") == "completed":
             detail = {**prior[target], "status": "resumed_completed", "resumed_from_prior_job": True}
-            await _update_progress(completed=fleet_counts[target])
+            await update_progress(completed=fleet_counts[target])
         else:
             async with semaphore:
-                await _update_progress(running=1, current_server=target)
+                await update_progress(running=1, current_server=target)
                 job_context.set_target_detail(target, {"server": target, "status": "running"})
                 fleet_completed = 0
                 try:
@@ -1563,7 +1589,7 @@ async def execute_manifest_commit_deploy(  # ruff: ignore[complex-structure, too
                             detail = {"server": target, "status": "blocked", "blocked_reasons": blocked}
                         else:
                             detail = {"server": target, "status": "skipped_drift", "blocked_reasons": blocked}
-                        await _update_progress(completed=fleet_counts[target], skipped=fleet_counts[target])
+                        await update_progress(completed=fleet_counts[target], skipped=fleet_counts[target])
                     else:
 
                         async def _fleet_progress(fleet: dict[str, Any]) -> None:
@@ -1572,7 +1598,7 @@ async def execute_manifest_commit_deploy(  # ruff: ignore[complex-structure, too
                             skipped = fleet_status.startswith("skipped") or fleet_status == "not_started"
                             failed = fleet_status == "failed"
                             fleet_completed += 1
-                            await _update_progress(
+                            await update_progress(
                                 completed=1,
                                 skipped=int(skipped),
                                 failed=int(failed),
@@ -1608,14 +1634,14 @@ async def execute_manifest_commit_deploy(  # ruff: ignore[complex-structure, too
                 except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - preserve one leader failure without aborting peer leaders
                     detail = {"server": target, "status": "failed", "error": _error(exc)}
                     remaining = max(fleet_counts[target] - fleet_completed, 0)
-                    await _update_progress(completed=remaining, failed=remaining)
+                    await update_progress(completed=remaining, failed=remaining)
                 finally:
-                    await _update_progress(running=-1)
+                    await update_progress(running=-1)
         results[target] = detail
         job_context.set_target_detail(target, detail)
         skipped = detail.get("status") in {"blocked", "skipped_drift"}
         failed = detail.get("status") not in {"completed", "resumed_completed", "blocked", "skipped_drift"}
-        await _update_progress(
+        await update_progress(
             leaders_completed=1,
             leaders_skipped=int(skipped),
             leaders_failed=int(failed),
@@ -1659,7 +1685,7 @@ async def execute_manifest_commit_deploy(  # ruff: ignore[complex-structure, too
                     detail["error"] = by_target[target]["error"]
                 results[target] = detail
                 job_context.set_target_detail(target, detail)
-            await _update_progress(
+            await update_progress(
                 completed=sum(fleet_counts.values()),
                 skipped=sum(fleet_counts.values()),
                 leaders_completed=len(targets),
@@ -1679,17 +1705,6 @@ async def execute_manifest_commit_deploy(  # ruff: ignore[complex-structure, too
                 "detail_with": "get_config_deployment_job(job_id, target)",
             }
     await asyncio.gather(*(_execute(target) for target in targets))
-    skipped_targets = [
-        target
-        for target, detail in results.items()
-        if detail.get("status") in {"blocked", "skipped_drift", "not_started_abort"}
-    ]
-    failed_targets = [
-        target
-        for target, detail in results.items()
-        if detail.get("status") not in {"completed", "resumed_completed", "blocked", "skipped_drift", "not_started_abort"}
-    ]
-    completed = len(results) - len(skipped_targets) - len(failed_targets)
     pushes = [
         {
             "server": target,
@@ -1698,29 +1713,24 @@ async def execute_manifest_commit_deploy(  # ruff: ignore[complex-structure, too
         }
         for target, detail in sorted(results.items())
     ]
-    return {
-        "status": "partial_failure" if failed_targets else "partial_skip" if skipped_targets else "completed",
-        "operation": "commit_and_deploy_manifest",
-        "manifest_path": loaded.relative_path,
-        "executed_plan_sha256": expected_plan_sha256,
-        "apply_receipt_sha256": stored["receipt_sha256"],
-        "push_requested": push,
-        "push_results": pushes[:_MAX_RESPONSE_DETAILS],
-        "push_results_truncated": len(pushes) > _MAX_RESPONSE_DETAILS,
-        "push_summary": {
-            status: sum(item["status"] == status for item in pushes)
-            for status in ("pushed", "failed", "not_attempted", "not_requested", "noop")
+    return _build_manifest_execution_summary(
+        results,
+        operation="commit_and_deploy_manifest",
+        manifest_path=loaded.relative_path,
+        executed_plan_sha256=expected_plan_sha256,
+        apply_receipt_sha256=stored["receipt_sha256"],
+        skipped_statuses={"blocked", "skipped_drift", "not_started_abort"},
+        ok_statuses={"completed", "resumed_completed"},
+        extra={
+            "push_requested": push,
+            "push_results": pushes[:_MAX_RESPONSE_DETAILS],
+            "push_results_truncated": len(pushes) > _MAX_RESPONSE_DETAILS,
+            "push_summary": {
+                status: sum(item["status"] == status for item in pushes)
+                for status in ("pushed", "failed", "not_attempted", "not_requested", "noop")
+            },
         },
-        "summary": {
-            "target_count": len(results),
-            "completed": completed,
-            "skipped": len(skipped_targets),
-            "failed": len(failed_targets),
-        },
-        "skipped_targets": skipped_targets,
-        "failed_targets": failed_targets,
-        "detail_with": "get_config_deployment_job(job_id, target)",
-    }
+    )
 
 
 __all__ = [
