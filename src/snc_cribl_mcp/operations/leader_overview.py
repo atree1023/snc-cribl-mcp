@@ -35,6 +35,7 @@ from .groups import collect_product_groups
 from .validation_errors import format_validation_error_response, parse_validation_error
 
 STATUS_PAGE_LIMIT = 500
+PAGINATION_MAX_CONCURRENCY = 4
 STATUS_RETRY_ATTEMPTS = 3
 STATUS_RETRY_BASE_DELAY_SECONDS = 0.2
 TRANSIENT_STATUS_CODES = frozenset({408, 425, 429, 500, 502, 503, 504})
@@ -141,8 +142,103 @@ def _as_dict(value: object) -> dict[str, Any] | None:
     return None
 
 
-async def _collect_paginated_items(response: object | None) -> tuple[list[dict[str, Any]], int | None]:
-    """Serialize all pages through the shared strict SDK response normalizer."""
+async def _cancel_tasks(*tasks: asyncio.Task[Any]) -> None:
+    """Cancel unfinished tasks and await all of them without propagating sibling errors."""
+    for task in tasks:
+        if not task.done():
+            task.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+def _response_total_count(response: object) -> int | None:
+    """Return an explicit ``total_count`` from a direct or wrapped SDK response."""
+    return _as_int(getattr(unwrap_sdk_response(response), "total_count", None))
+
+
+async def _fetch_offset_pages(
+    offsets: list[int],
+    *,
+    fetch_page: Callable[[int], Awaitable[object | None]],
+    semaphore: asyncio.Semaphore,
+) -> list[object | None]:
+    """Fetch a batch of page offsets concurrently while bounding in-flight calls."""
+
+    async def _fetch_one(offset: int) -> object | None:
+        async with semaphore:
+            return await fetch_page(offset)
+
+    tasks = [asyncio.create_task(_fetch_one(offset)) for offset in offsets]
+    try:
+        return list(await asyncio.gather(*tasks))
+    except BaseException:
+        await _cancel_tasks(*tasks)
+        raise
+
+
+async def _collect_parallel_paginated_items(
+    response: object,
+    *,
+    total_count: int,
+    fetch_page: Callable[[int], Awaitable[object | None]],
+    page_limit: int,
+    max_concurrency: int,
+) -> tuple[list[dict[str, Any]], int]:
+    """Collect remaining pages using bounded parallel offset requests."""
+    first_page_raw = counted_sdk_response_items(response, context="leader overview SDK response page 1")
+    items = [_serialize_item(item) for item in first_page_raw]
+    first_page_len = len(items)
+    if first_page_len == 0 or first_page_len >= total_count:
+        return items, max(total_count, first_page_len)
+
+    step = first_page_len
+    full_page_threshold = min(step, page_limit)
+    semaphore = asyncio.Semaphore(max(max_concurrency, 1))
+    next_offset = step
+    target_total = total_count
+    page_index = 2
+
+    while next_offset < target_total:
+        offsets = list(range(next_offset, target_total, step))
+        pages = await _fetch_offset_pages(offsets, fetch_page=fetch_page, semaphore=semaphore)
+        next_offset = offsets[-1] + step
+        last_page_len = 0
+        for page in pages:
+            if page is None:
+                last_page_len = 0
+                continue
+            page_items = counted_sdk_response_items(page, context=f"leader overview SDK response page {page_index}")
+            items.extend(_serialize_item(item) for item in page_items)
+            last_page_len = len(page_items)
+            page_total = _response_total_count(page)
+            if page_total is not None and page_total > target_total:
+                target_total = page_total
+            page_index += 1
+        if last_page_len < full_page_threshold:
+            break
+
+    return items, max(target_total, len(items))
+
+
+async def _collect_paginated_items(
+    response: object | None,
+    *,
+    fetch_page: Callable[[int], Awaitable[object | None]] | None = None,
+    page_limit: int = STATUS_PAGE_LIMIT,
+    max_concurrency: int = PAGINATION_MAX_CONCURRENCY,
+) -> tuple[list[dict[str, Any]], int | None]:
+    """Serialize all pages using bounded parallel offsets when ``total_count`` is available."""
+    if fetch_page is not None and response is not None:
+        total_count = _response_total_count(response)
+        if total_count is not None:
+            return await _collect_parallel_paginated_items(
+                response,
+                total_count=total_count,
+                fetch_page=fetch_page,
+                page_limit=page_limit,
+                max_concurrency=max_concurrency,
+            )
+
     raw_items, reported_count = await collect_paginated_sdk_response_items(
         response,
         context="leader overview SDK response",
@@ -248,16 +344,25 @@ async def _collect_group_statuses(  # ruff: ignore[complex-structure, too-many-r
     list_method: StatusListMethod,
 ) -> dict[str, Any]:
     """Collect source or destination runtime statuses for one group/fleet."""
+    group_url = get_group_url(overview_ctx.client, group_id)
+
+    async def _fetch_page(offset: int) -> object | None:
+        return await list_method(
+            metrics=False,
+            offset=offset,
+            limit=STATUS_PAGE_LIMIT,
+            server_url=group_url,
+            timeout_ms=overview_ctx.timeout_ms,
+        )
+
     for attempt in range(1, STATUS_RETRY_ATTEMPTS + 1):
         try:
-            response = await list_method(
-                metrics=False,
-                offset=0,
-                limit=STATUS_PAGE_LIMIT,
-                server_url=get_group_url(overview_ctx.client, group_id),
-                timeout_ms=overview_ctx.timeout_ms,
+            response = await _fetch_page(0)
+            items, reported_count = await _collect_paginated_items(
+                response,
+                fetch_page=_fetch_page,
+                page_limit=STATUS_PAGE_LIMIT,
             )
-            items, reported_count = await _collect_paginated_items(response)
         except ResponseValidationError as exc:
             await overview_ctx.ctx.error(
                 f"SDK validation error for {resource_type} status in {overview_ctx.product.value} "
@@ -621,14 +726,22 @@ async def _collect_node_inventory(
     ctx: Context,
 ) -> dict[str, Any]:
     """Collect node inventory counts by group/fleet for one product."""
-    try:
-        response = await client.nodes.list_async(
+
+    async def _fetch_page(offset: int) -> object | None:
+        return await client.nodes.list_async(
             product=product,
             limit=STATUS_PAGE_LIMIT,
-            offset=0,
+            offset=offset,
             timeout_ms=timeout_ms,
         )
-        items, reported_count = await _collect_paginated_items(response)
+
+    try:
+        response = await _fetch_page(0)
+        items, reported_count = await _collect_paginated_items(
+            response,
+            fetch_page=_fetch_page,
+            page_limit=STATUS_PAGE_LIMIT,
+        )
     except ResponseValidationError as exc:
         await ctx.error(f"SDK validation error for {product.value} nodes: {exc}")
         validation = _status_validation_error(exc=exc, resource_type="nodes", product=product, group_id="(product)")
@@ -728,14 +841,30 @@ async def _collect_product_overview(
     ctx: Context,
 ) -> tuple[str, dict[str, Any]]:
     """Collect the Stream or Edge portion of the leader overview."""
-    groups_result = await collect_product_groups(client, product=product, timeout_ms=timeout_ms, ctx=ctx)
-    if groups_result.get("status") != "ok":
-        return product.value, groups_result
-
-    summary, node_inventory = await asyncio.gather(
+    groups_task = asyncio.create_task(
+        collect_product_groups(client, product=product, timeout_ms=timeout_ms, ctx=ctx),
+    )
+    summary_task = asyncio.create_task(
         _collect_product_summary(client, product=product, timeout_ms=timeout_ms, ctx=ctx),
+    )
+    node_inventory_task = asyncio.create_task(
         _collect_node_inventory(client, product=product, timeout_ms=timeout_ms, ctx=ctx),
     )
+    try:
+        groups_result = await groups_task
+    except BaseException:
+        await _cancel_tasks(summary_task, node_inventory_task)
+        raise
+
+    if groups_result.get("status") != "ok":
+        await _cancel_tasks(summary_task, node_inventory_task)
+        return product.value, groups_result
+
+    try:
+        summary, node_inventory = await asyncio.gather(summary_task, node_inventory_task)
+    except BaseException:
+        await _cancel_tasks(summary_task, node_inventory_task)
+        raise
     overview_ctx = ProductOverviewContext(client=client, product=product, timeout_ms=timeout_ms, ctx=ctx)
 
     group_items = cast("list[dict[str, Any]]", groups_result.get("items", []))
