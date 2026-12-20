@@ -11,9 +11,9 @@ classifiers = [
 ]
 dependencies = [
   "pydantic>=2.14.4",
-  "fastmcp>=4.2.7",
+  "fastmcp>=4.2.10",
   "python-dotenv>=1.2.4",
-  "cribl-control-plane>=0.14.0",
+  "cribl-control-plane>=0.15.0",
   "keyring>=25.7.0",
   "pyyaml>=6.0.4",
 ]
