@@ -68,12 +68,10 @@ async def collect_product_sources(
         group_id=group_id,
     )
 
-    # Collect regular sources via SDK
     regular_result = await collect_items_via_sdk(coll_ctx, client.sources.list_async)
 
     collector_list_method = _require_collectors_list_method(client)
 
-    # Collect collector sources via SDK, gracefully handling failures
     try:
         collector_result = await _collect_collector_sources(
             coll_ctx,
@@ -83,7 +81,6 @@ async def collect_product_sources(
         await ctx.warning(f"Failed to fetch collector sources: {exc}; returning regular sources only.")
         return regular_result
 
-    # Merge results
     return _merge_source_results(regular_result, collector_result)
 
 
@@ -159,23 +156,19 @@ def _merge_source_results(
         Merged result with both regular and collector sources per group.
 
     """
-    # Handle edge cases where one result failed
     if regular_result.get("status") != "ok":
         # Regular source failures must remain visible; collectors are only supplementary.
         return regular_result
 
     if collector_result.get("status") != "ok":
-        # If collectors failed, return regular sources only
         return regular_result
 
-    # Build a map of group_id -> items for collector sources
     collector_by_group: dict[str, list[dict[str, Any]]] = {}
     for group in collector_result.get("groups", []):
         group_id = group.get("group_id")
         if group_id:
             collector_by_group[group_id] = group.get("items", [])
 
-    # Merge collector sources into regular source groups
     merged_groups: list[dict[str, Any]] = []
     seen_group_ids: set[str] = set()
 
@@ -186,7 +179,6 @@ def _merge_source_results(
         regular_items = group.get("items", [])
         collector_items = collector_by_group.get(group_id, [])
 
-        # Combine items and update count
         combined_items = regular_items + collector_items
         merged_groups.append(
             build_group_entry(
@@ -196,7 +188,6 @@ def _merge_source_results(
             )
         )
 
-    # Add any groups that only have collector sources (shouldn't normally happen)
     for group_id, items in collector_by_group.items():
         if group_id not in seen_group_ids:
             merged_groups.append(build_group_entry(group_id, items, reported_count=len(items)))

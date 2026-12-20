@@ -16,10 +16,6 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-# =============================================================================
-# Generic Fallback Model for Unknown Collector Types
-# =============================================================================
-
 
 class GenericCollectorConf(BaseModel):
     """Generic collector configuration for unknown or unsupported collector types.
@@ -29,11 +25,6 @@ class GenericCollectorConf(BaseModel):
     """
 
     model_config = ConfigDict(extra="allow", populate_by_name=True)
-
-
-# =============================================================================
-# Common Helper Models
-# =============================================================================
 
 
 class PathExtractor(BaseModel):
@@ -259,11 +250,6 @@ class SchedulingConfig(BaseModel):
 
     state_tracking: StateTrackingConfig | None = Field(default=None, alias="stateTracking")
     """State tracking configuration."""
-
-
-# =============================================================================
-# Collector-Specific Configuration Models
-# =============================================================================
 
 
 class S3CollectorConf(BaseModel):
@@ -798,11 +784,6 @@ class HealthCheckCollectorConf(BaseModel):
     """HTTP retry configuration."""
 
 
-# =============================================================================
-# Union type for all collector configurations
-# =============================================================================
-
-# Type alias for all possible collector configurations
 CollectorConf = (
     S3CollectorConf
     | AzureBlobCollectorConf
@@ -813,10 +794,9 @@ CollectorConf = (
     | SplunkCollectorConf
     | ScriptCollectorConf
     | HealthCheckCollectorConf
-    | GenericCollectorConf  # Fallback for unknown collector types
+    | GenericCollectorConf
 )
 
-# Mapping from collector type ID to configuration class
 COLLECTOR_CONF_MAP: dict[str, type[BaseModel]] = {
     "s3": S3CollectorConf,
     "azure_blob": AzureBlobCollectorConf,
@@ -857,11 +837,6 @@ def parse_collector_conf(collector_type: str, conf_data: dict[str, Any]) -> Base
     """
     conf_class = get_collector_conf_class(collector_type)
     return conf_class.model_validate(conf_data)
-
-
-# =============================================================================
-# SavedJob (Collector) Model
-# =============================================================================
 
 
 class SavedJobCollection(BaseModel):
@@ -954,11 +929,6 @@ class SavedJobItem(BaseModel):
         if self.collector:
             return str(self.collector.get("type", "unknown"))
         return None
-
-
-# =============================================================================
-# Utility Functions
-# =============================================================================
 
 
 def serialize_saved_job(item: SavedJobItem) -> dict[str, Any]:

@@ -11,10 +11,6 @@ from typing import Annotated, Any
 import pydantic
 from pydantic import BaseModel, ConfigDict, Field
 
-# =============================================================================
-# Common Helper Models
-# =============================================================================
-
 
 class EvalField(BaseModel):
     """A key-value pair for eval operations."""
@@ -229,11 +225,6 @@ class V3User(BaseModel):
     auth_key: str | None = Field(default=None, alias="authKey")
     priv_protocol: str | None = Field(default="none", alias="privProtocol")
     priv_key: str | None = Field(default=None, alias="privKey")
-
-
-# =============================================================================
-# Function-Specific Configuration Models
-# =============================================================================
 
 
 class AggregateMetricsConf(BaseModel):
@@ -770,11 +761,6 @@ class XmlUnrollConf(BaseModel):
     pretty: bool | None = None
 
 
-# =============================================================================
-# Union type for all function configurations
-# =============================================================================
-
-# Type alias for all possible function configurations
 FunctionConf = (
     AggregateMetricsConf
     | AggregationConf
@@ -817,10 +803,9 @@ FunctionConf = (
     | TrimTimestampConf
     | UnrollConf
     | XmlUnrollConf
-    | dict[str, Any]  # Fallback for unknown function types
+    | dict[str, Any]
 )
 
-# Mapping from function ID to configuration class
 FUNCTION_CONF_MAP: dict[str, type[BaseModel]] = {
     "aggregate_metrics": AggregateMetricsConf,
     "aggregation": AggregationConf,
@@ -895,11 +880,6 @@ def parse_function_conf(function_id: str, conf_data: dict[str, Any]) -> BaseMode
     return conf_class.model_validate(conf_data)
 
 
-# =============================================================================
-# Pipeline Function Model
-# =============================================================================
-
-
 class PipelineFunctionConf(BaseModel):
     """A pipeline function with its configuration.
 
@@ -929,11 +909,6 @@ class PipelineFunctionConf(BaseModel):
 
     group_id: str | None = Field(default=None, alias="groupId")
     """Optional group ID for organizing functions."""
-
-
-# =============================================================================
-# Pipeline Configuration Model
-# =============================================================================
 
 
 class PipelineGroups(BaseModel):
@@ -980,11 +955,6 @@ class PipelineItem(BaseModel):
 
     conf: PipelineConf
     """Pipeline configuration including functions."""
-
-
-# =============================================================================
-# Utility Functions
-# =============================================================================
 
 
 def serialize_pipeline_item(item: PipelineItem) -> dict[str, Any]:

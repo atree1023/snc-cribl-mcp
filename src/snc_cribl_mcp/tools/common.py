@@ -138,7 +138,6 @@ async def generic_list_tool(
     await ctx.info(tool_config.log_message)
 
     resolved_deps = resolve_tool_deps(deps, server)
-    # Inject context into deps for the collector
     deps_with_ctx = SimpleNamespace(**vars(resolved_deps), ctx=ctx)
 
     results = await collect_for_products(
