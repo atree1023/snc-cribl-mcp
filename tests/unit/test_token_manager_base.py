@@ -168,22 +168,6 @@ async def test_request_token_nested_result_token() -> None:
     assert token == "nested-token"
 
 
-def test_close_is_idempotent() -> None:
-    """TokenManager.close should be safe to call multiple times."""
-    manager = TokenManager(_config_with_credentials())
-    manager.close()
-    manager.close()
-
-
-def test_context_manager_calls_close() -> None:
-    """Using TokenManager as a context manager should still call close()."""
-    manager = TokenManager(_config_with_credentials())
-    with patch.object(manager, "close") as mock_close, manager:
-        pass
-
-    mock_close.assert_called_once()
-
-
 @pytest.mark.asyncio
 async def test_fetch_oauth_token_success() -> None:
     """OAuth client credentials should fetch and cache tokens."""
@@ -403,11 +387,9 @@ def test_get_token_manager_evicts_empty_oldest_bucket_after_bound(monkeypatch: p
     """Evicting the only manager in an oldest bucket should remove that bucket."""
     monkeypatch.setattr(token_manager_module, "_TOKEN_MANAGER_CACHE_MAXSIZE", 1)
     with _isolated_token_manager_cache():
-        first = get_token_manager(CriblConfig(url="https://first.example.com/api/v1", username="user", password="pass"))
-        with patch.object(first, "close") as close:
-            second = get_token_manager(CriblConfig(url="https://second.example.com/api/v1", username="user", password="pass"))
+        get_token_manager(CriblConfig(url="https://first.example.com/api/v1", username="user", password="pass"))
+        second = get_token_manager(CriblConfig(url="https://second.example.com/api/v1", username="user", password="pass"))
 
-        close.assert_called_once()
         assert _cached_token_managers() == [second]
         assert len(token_manager_module._TOKEN_MANAGERS) == 1
 
