@@ -47,7 +47,6 @@ from .version_control import (
 )
 from .version_control_jobs import JobContext
 
-type ManifestOperation = Literal["commit_and_deploy_manifest", "replicate_config_manifest"]
 type SnapshotItem = dict[str, Any]
 type ValidationDetailScope = Literal["all", "differences"]
 type WorkProgressCallback = Callable[[str, int], Awaitable[None]]

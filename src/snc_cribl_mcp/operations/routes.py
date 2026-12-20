@@ -1,7 +1,5 @@
 """Helpers for listing configured routes across products and groups."""
 
-import logging
-
 from cribl_control_plane import CriblControlPlane
 from cribl_control_plane.models.productscore import ProductsCore
 from cribl_control_plane.models.security import Security
@@ -13,8 +11,6 @@ from .common import (
     ProductResult,
     collect_items_via_http,
 )
-
-logger = logging.getLogger("snc_cribl_mcp.operations.routes")
 
 
 async def collect_product_routes(

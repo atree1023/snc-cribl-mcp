@@ -8,7 +8,6 @@ Collector sources are saved jobs of type ``collection`` that pull data from
 external systems like S3, REST APIs, databases, and other upstreams.
 """
 
-import logging
 from collections.abc import Awaitable, Callable
 from typing import Any, cast
 
@@ -23,8 +22,6 @@ from .common import (
     build_success_result,
     collect_items_via_sdk,
 )
-
-logger = logging.getLogger("snc_cribl_mcp.operations.sources")
 
 type CollectorListMethod = Callable[..., Awaitable[Any]]
 

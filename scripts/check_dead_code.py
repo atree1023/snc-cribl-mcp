@@ -42,8 +42,6 @@ TEST_HOOK_ALLOWLIST: dict[str, str] = {
 LEGACY_DEAD_CODE_BASELINE: frozenset[str] = frozenset(
     {
         "snc_cribl_mcp.config._load_configs",
-        "snc_cribl_mcp.operations.common.HasItemsCount",
-        "snc_cribl_mcp.operations.config_manifest.ManifestOperation",
     },
 )
 

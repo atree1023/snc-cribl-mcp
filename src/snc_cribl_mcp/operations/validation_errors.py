@@ -9,7 +9,6 @@ validation errors and present them to users in a clear, actionable format.
 """
 
 import json
-import logging
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -34,8 +33,6 @@ _SENSITIVE_FIELD_SUFFIXES = (
     "token",
 )
 _SENSITIVE_FIELD_NAMES = {"auth", "authorization", "key"}
-
-logger = logging.getLogger("snc_cribl_mcp.operations.validation_errors")
 
 
 class SDKValidationError(Exception):
@@ -88,7 +85,6 @@ class ValidationErrorDetails:
         field_path: The path to the field that caused the error.
         error_type: The Pydantic error type (e.g., "missing", "string_type").
         error_message: The human-readable error message.
-        input_value: The actual input value that caused the error.
         raw_location: The original location tuple from Pydantic.
 
     """
@@ -98,7 +94,6 @@ class ValidationErrorDetails:
     field_path: str
     error_type: str
     error_message: str
-    input_value: Any
     raw_location: tuple[str | int, ...]
 
 
@@ -364,7 +359,6 @@ def parse_validation_error(validation_error: ValidationError) -> list[Validation
         loc = tuple(error.get("loc", ()))
         msg = error.get("msg", "Unknown error")
         error_type = error.get("type", "unknown")
-        input_value = error.get("input", None)
 
         parsed = _parse_error_location(loc)
 
@@ -381,7 +375,6 @@ def parse_validation_error(validation_error: ValidationError) -> list[Validation
                 field_path=field_path_str,
                 error_type=error_type,
                 error_message=msg,
-                input_value=input_value,
                 raw_location=loc,
             )
         )
