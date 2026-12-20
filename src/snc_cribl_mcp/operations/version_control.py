@@ -14,7 +14,7 @@ import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol, cast
-from urllib.parse import quote, urlsplit, urlunsplit
+from urllib.parse import urlsplit, urlunsplit
 
 from cribl_control_plane.errors import CriblControlPlaneError
 from cribl_control_plane.models.productscore import ProductsCore
@@ -26,6 +26,8 @@ from .common import (
     collect_paginated_sdk_response_items,
     counted_sdk_response_count,
     counted_sdk_response_items,
+    encode_path_segment,
+    validate_path_segment,
 )
 from .git_diff import bounded_diff
 
@@ -239,7 +241,7 @@ def _selected_products(scope: ProductScope) -> tuple[ProductsCore, ...]:
 
 def _group_server_url(base_url: str, group_id: str) -> str:
     """Return the Cribl group/fleet-scoped API base URL."""
-    return f"{base_url.rstrip('/')}/m/{quote(group_id, safe='')}"
+    return f"{base_url.rstrip('/')}/m/{encode_path_segment(group_id, field_name='group_id')}"
 
 
 async def _list_targets(
@@ -318,7 +320,7 @@ async def _get_target(
     selected = _resolve_target_from_list(targets, selector)
     response = await resolved.client.groups.get_async(
         product=product,
-        id=selected.group_id,
+        id=validate_path_segment(selected.group_id, field_name="group_id"),
         fields=_GROUP_GIT_FIELDS,
         timeout_ms=resolved.config.timeout_ms,
     )
@@ -925,7 +927,7 @@ async def _deploy_version(
     """Deploy one immutable commit version to a group/fleet."""
     response = await resolved.client.groups.deploy_async(
         product=target.product,
-        id=target.group_id,
+        id=validate_path_segment(target.group_id, field_name="group_id"),
         version=version,
         timeout_ms=resolved.config.timeout_ms,
     )

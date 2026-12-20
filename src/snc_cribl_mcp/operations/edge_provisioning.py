@@ -5,14 +5,13 @@ from __future__ import annotations
 import re
 from copy import deepcopy
 from typing import Any, cast
-from urllib.parse import quote
 
 import httpx
 from cribl_control_plane.models.productscore import ProductsCore
 
 from ..client.cribl_client import ResolvedControlPlane, connect_to_server
 from ..models.edge_fleet import EdgeFleet, ordered_fleets
-from .common import HTTP_NOT_FOUND
+from .common import HTTP_NOT_FOUND, encode_path_segment
 from .resource_actions import _direct_request_json, create_resource
 from .version_control import (
     _GROUP_GIT_FIELDS,
@@ -68,7 +67,10 @@ async def read_mapping(resolved: ResolvedControlPlane, ruleset_id: str) -> dict[
         payload = await _direct_request_json(
             resolved.client,
             method="GET",
-            url=f"{resolved.config.base_url_str.rstrip('/')}{_MAPPING_PATH}/{quote(ruleset_id, safe='')}",
+            url=(
+                f"{resolved.config.base_url_str.rstrip('/')}{_MAPPING_PATH}"
+                f"/{encode_path_segment(ruleset_id, field_name='ruleset_id')}"
+            ),
             security=await resolved.get_security(),
             timeout_ms=resolved.config.timeout_ms,
         )
@@ -283,7 +285,7 @@ async def write_leader_item(resolved: ResolvedControlPlane, kind: str, item: dic
             method="POST" if target is None else "PATCH",
             url=(
                 f"{resolved.config.base_url_str.rstrip('/')}{_MAPPING_PATH}"
-                + (f"/{quote(str(item['id']), safe='')}" if target is not None else "")
+                + (f"/{encode_path_segment(str(item['id']), field_name='ruleset_id')}" if target is not None else "")
             ),
             json_body=desired,
             security=await resolved.get_security(),
