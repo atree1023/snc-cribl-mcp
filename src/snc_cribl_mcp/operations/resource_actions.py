@@ -31,7 +31,7 @@ from .common import (
 )
 from .pipeline_api import request_pipelines
 
-type CrudAction = Literal["append", "create", "delete", "deploy", "get", "list", "update"]
+type CrudAction = Literal["append", "create", "get", "list", "update"]
 type JsonValue = dict[str, JsonValue] | list[JsonValue] | str | int | float | bool | None
 type ResourceKind = Literal[
     "breakers",
@@ -50,8 +50,6 @@ _DUMMY_CLIENT = CriblControlPlane(server_url="https://example.invalid")
 _METHOD_NAME_BY_ACTION: dict[CrudAction, str] = {
     "append": "append_async",
     "create": "create_async",
-    "delete": "delete_async",
-    "deploy": "deploy_async",
     "get": "get_async",
     "list": "list_async",
     "update": "update_async",
@@ -88,25 +86,25 @@ RESOURCE_SPECS: dict[ResourceKind, ResourceSpec] = {
         kind="groups",
         client_attr="groups",
         scope="product",
-        supported_actions=frozenset({"create", "delete", "deploy", "get", "list", "update"}),
+        supported_actions=frozenset({"create", "get", "list", "update"}),
     ),
     "sources": ResourceSpec(
         kind="sources",
         client_attr="sources",
         scope="group",
-        supported_actions=frozenset({"create", "delete", "get", "list", "update"}),
+        supported_actions=frozenset({"create", "get", "list", "update"}),
     ),
     "destinations": ResourceSpec(
         kind="destinations",
         client_attr="destinations",
         scope="group",
-        supported_actions=frozenset({"create", "delete", "get", "list", "update"}),
+        supported_actions=frozenset({"create", "get", "list", "update"}),
     ),
     "pipelines": ResourceSpec(
         kind="pipelines",
         client_attr=None,
         scope="group",
-        supported_actions=frozenset({"create", "delete", "get", "list", "update"}),
+        supported_actions=frozenset({"create", "get", "list", "update"}),
         transport="http",
         endpoint_path="pipelines",
     ),
@@ -125,7 +123,7 @@ RESOURCE_SPECS: dict[ResourceKind, ResourceSpec] = {
         kind="breakers",
         client_attr=None,
         scope="group",
-        supported_actions=frozenset({"create", "delete", "get", "list", "update"}),
+        supported_actions=frozenset({"create", "get", "list", "update"}),
         transport="http",
         endpoint_path="lib/breakers",
     ),
@@ -133,7 +131,7 @@ RESOURCE_SPECS: dict[ResourceKind, ResourceSpec] = {
         kind="lookups",
         client_attr=None,
         scope="group",
-        supported_actions=frozenset({"create", "delete", "get", "list", "update"}),
+        supported_actions=frozenset({"create", "get", "list", "update"}),
         transport="http",
         endpoint_path="system/lookups",
     ),
@@ -141,7 +139,7 @@ RESOURCE_SPECS: dict[ResourceKind, ResourceSpec] = {
         kind="variables",
         client_attr=None,
         scope="group",
-        supported_actions=frozenset({"create", "delete", "get", "list", "update"}),
+        supported_actions=frozenset({"create", "get", "list", "update"}),
         transport="http",
         endpoint_path="lib/vars",
     ),
@@ -165,25 +163,6 @@ def _allowed_method_params(kind: ResourceKind, action: CrudAction) -> frozenset[
     method = getattr(component, method_name)
     params = set(inspect.signature(method).parameters)
     return frozenset(params - _METHOD_INFRASTRUCTURE_PARAMS)
-
-
-def build_sdk_capability_matrix() -> dict[ResourceKind, dict[str, bool | str]]:
-    """Describe the currently installed SDK capability surface."""
-    matrix: dict[ResourceKind, dict[str, bool | str]] = {}
-    for kind, spec in RESOURCE_SPECS.items():
-        component = getattr(_DUMMY_CLIENT, spec.client_attr) if spec.client_attr is not None else None
-        matrix[kind] = {
-            "scope": spec.scope,
-            "transport": spec.transport,
-            "list": spec.supports("list") if component is None else hasattr(component, "list_async"),
-            "get": spec.supports("get") if component is None else hasattr(component, "get_async"),
-            "create": spec.supports("create") if component is None else hasattr(component, "create_async"),
-            "update": spec.supports("update") if component is None else hasattr(component, "update_async"),
-            "append": spec.supports("append") if component is None else hasattr(component, "append_async"),
-            "delete": spec.supports("delete") if component is None else hasattr(component, "delete_async"),
-            "deploy": spec.supports("deploy") if component is None else hasattr(component, "deploy_async"),
-        }
-    return matrix
 
 
 def _camel_to_snake(name: str) -> str:
@@ -780,62 +759,6 @@ async def append_resource(
     return _response_items(payload)
 
 
-async def delete_resource(
-    client: CriblControlPlane,
-    kind: ResourceKind,
-    *,
-    item_id: str,
-    timeout_ms: int,
-    product: ProductsCore | None = None,
-    group_id: str | None = None,
-    security: Security | None = None,
-) -> list[dict[str, Any]]:
-    """Delete a resource by id."""
-    spec = get_resource_spec(kind)
-    if not spec.supports("delete"):
-        msg = f"Delete is not supported for resource kind '{kind}'."
-        raise ValueError(msg)
-    if spec.transport == "http":
-        payload = await _direct_request_json(
-            client,
-            method="DELETE",
-            url=_direct_item_url(client, spec, group_id, item_id),
-            security=_require_security(kind, security),
-            timeout_ms=timeout_ms,
-        )
-        return _response_items(payload)
-
-    component = _component(client, kind)
-    method = getattr(component, _METHOD_NAME_BY_ACTION["delete"])
-    response = await method(
-        id=item_id,
-        **_base_call_kwargs(client, spec, timeout_ms=timeout_ms, product=product, group_id=group_id),
-    )
-    return _serialize_items(response)
-
-
-async def deploy_group(
-    client: CriblControlPlane,
-    *,
-    product: ProductsCore,
-    group_id: str,
-    version: str,
-    timeout_ms: int,
-    lookups: list[dict[str, Any]] | None = None,
-) -> list[dict[str, Any]]:
-    """Deploy a group version using the SDK's group deploy operation."""
-    spec = get_resource_spec("groups")
-    component = _component(client, "groups")
-    method = getattr(component, _METHOD_NAME_BY_ACTION["deploy"])
-    response = await method(
-        id=group_id,
-        version=version,
-        lookups=lookups,
-        **_base_call_kwargs(client, spec, timeout_ms=timeout_ms, product=product),
-    )
-    return _serialize_items(response)
-
-
 __all__ = [
     "RESOURCE_SPECS",
     "CrudAction",
@@ -843,11 +766,8 @@ __all__ = [
     "ResourceScope",
     "ResourceSpec",
     "append_resource",
-    "build_sdk_capability_matrix",
     "canonicalize_resource_item",
     "create_resource",
-    "delete_resource",
-    "deploy_group",
     "get_resource",
     "get_resource_spec",
     "list_resource",

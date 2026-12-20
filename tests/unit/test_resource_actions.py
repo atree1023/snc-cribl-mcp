@@ -15,11 +15,8 @@ from cribl_control_plane.models.security import Security
 import snc_cribl_mcp.operations.resource_actions as resource_actions_module
 from snc_cribl_mcp.operations.resource_actions import (
     append_resource,
-    build_sdk_capability_matrix,
     canonicalize_resource_item,
     create_resource,
-    delete_resource,
-    deploy_group,
     get_resource,
     list_resource,
     update_resource,
@@ -140,31 +137,6 @@ async def test_append_resource_routes_posts_route_list() -> None:
     assert json.loads(requests[0].content) == [{"id": "r1", "name": "route 1", "filter": "true"}]
 
 
-@pytest.mark.asyncio
-async def test_deploy_group_passes_version_and_lookups() -> None:
-    """Group deploy should forward versioned deployment arguments unchanged."""
-    client = MagicMock()
-    client.groups.deploy_async = AsyncMock(return_value=_make_response({"id": "default"}))
-
-    lookups = [{"filename": "sample.csv"}]
-    await deploy_group(
-        client,
-        product=ProductsCore.STREAM,
-        group_id="default",
-        version="12345",
-        timeout_ms=2500,
-        lookups=lookups,
-    )
-
-    client.groups.deploy_async.assert_awaited_once()
-    assert client.groups.deploy_async.await_args is not None
-    kwargs = client.groups.deploy_async.await_args.kwargs
-    assert kwargs["product"] == ProductsCore.STREAM
-    assert kwargs["id"] == "default"
-    assert kwargs["version"] == "12345"
-    assert kwargs["lookups"] == lookups
-
-
 def test_canonicalize_resource_item_routes_keeps_table_shape() -> None:
     """Route canonicalization should keep the routing-table shape reviewed plans were digested with."""
     item: dict[str, Any] = {
@@ -200,22 +172,6 @@ def test_canonicalize_resource_item_routes_defaults_and_preserves_fields() -> No
     canonical = canonicalize_resource_item("routes", rich)
     assert canonical == rich
     assert canonical["groups"]["grp"]["disabled"] is True
-
-
-def test_build_sdk_capability_matrix_reflects_route_and_group_special_cases() -> None:
-    """The capability matrix should expose append/deploy support where the SDK provides it."""
-    matrix = build_sdk_capability_matrix()
-
-    assert matrix["groups"]["deploy"] is True
-    assert matrix["groups"]["create"] is True
-    assert matrix["routes"]["transport"] == "http"
-    assert matrix["routes"]["append"] is True
-    assert matrix["routes"]["get"] is True
-    assert matrix["routes"]["update"] is True
-    assert matrix["routes"]["create"] is False
-    assert matrix["routes"]["delete"] is False
-    assert matrix["variables"]["transport"] == "http"
-    assert matrix["variables"]["create"] is True
 
 
 @pytest.mark.asyncio
@@ -353,42 +309,6 @@ async def test_append_resource_rejects_non_route_resources() -> None:
 
 
 @pytest.mark.asyncio
-async def test_delete_resource_rejects_routes() -> None:
-    """Routes cannot be deleted through the generic resource helper."""
-    with pytest.raises(ValueError, match="Delete is not supported"):
-        await delete_resource(
-            MagicMock(),
-            "routes",
-            item_id="default",
-            timeout_ms=1000,
-            group_id="default",
-        )
-
-
-@pytest.mark.asyncio
-async def test_delete_resource_groups_calls_sdk_delete() -> None:
-    """Delete should forward product-scoped group deletion arguments."""
-    client = MagicMock()
-    client.groups.delete_async = AsyncMock(return_value=_make_response({"id": "default"}))
-
-    items = await delete_resource(
-        client,
-        "groups",
-        item_id="default",
-        timeout_ms=1800,
-        product=ProductsCore.STREAM,
-    )
-
-    assert items == [{"id": "default"}]
-    client.groups.delete_async.assert_awaited_once()
-    assert client.groups.delete_async.await_args is not None
-    kwargs = client.groups.delete_async.await_args.kwargs
-    assert kwargs["id"] == "default"
-    assert kwargs["product"] == ProductsCore.STREAM
-    assert kwargs["timeout_ms"] == 1800
-
-
-@pytest.mark.asyncio
 async def test_update_resource_sources_and_destinations() -> None:
     """Update helpers should build SDK-specific payload names for each kind."""
     client = MagicMock()
@@ -519,11 +439,6 @@ async def test_direct_http_resource_crud_for_variables() -> None:
             assert request.headers["content-type"] == "application/json"
             assert _request_json(request) == {"id": "var1", "value": "two"}
             return httpx.Response(200, json={"items": [{"id": "var1", "value": "two"}], "count": 1})
-        if request.method == "DELETE":
-            assert url == "https://cribl.example.com/api/v1/m/default/lib/vars/var1"
-            assert request.headers["content-type"] == "application/json"
-            assert request.content == b""
-            return httpx.Response(200, json={"items": [{"id": "var1"}], "count": 1})
         return httpx.Response(405)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as http_client:
@@ -560,11 +475,8 @@ async def test_direct_http_resource_crud_for_variables() -> None:
             group_id="default",
             security=security,
         ) == [{"id": "var1", "value": "two"}]
-        assert await delete_resource(
-            client, "variables", item_id="var1", timeout_ms=1000, group_id="default", security=security
-        ) == [{"id": "var1"}]
 
-    assert [request.method for request in requests] == ["GET", "GET", "POST", "PATCH", "DELETE"]
+    assert [request.method for request in requests] == ["GET", "GET", "POST", "PATCH"]
     assert str(requests[0].url) == "https://cribl.example.com/api/v1/m/default/lib/vars"
     assert str(requests[1].url) == "https://cribl.example.com/api/v1/m/default/lib/vars/var1"
     assert requests[0].headers["authorization"] == "Bearer token"
@@ -961,18 +873,8 @@ async def test_sdk_backed_actions_bind_to_installed_sdk_signatures(kind: resourc
     item_id = str(item["id"])
     scope: Any = {"product": ProductsCore.STREAM} if spec.scope == "product" else {"group_id": "default"}
 
-    assert spec.supported_actions >= {"create", "delete", "get", "list", "update"}
+    assert spec.supported_actions >= {"create", "get", "list", "update"}
     assert await list_resource(client, kind, timeout_ms=1000, **scope) == [{"id": "item"}]
     assert await get_resource(client, kind, item_id=item_id, timeout_ms=1000, **scope) == {"id": "item"}
     assert await create_resource(client, kind, item=item, timeout_ms=1000, **scope) == [{"id": "item"}]
     assert await update_resource(client, kind, item_id=item_id, item=item, timeout_ms=1000, **scope) == [{"id": "item"}]
-    assert await delete_resource(client, kind, item_id=item_id, timeout_ms=1000, **scope) == [{"id": "item"}]
-    if spec.supports("deploy"):
-        deployed = await deploy_group(
-            client,
-            product=ProductsCore.STREAM,
-            group_id=item_id,
-            version="abc1234",
-            timeout_ms=1000,
-        )
-        assert deployed == [{"id": "item"}]
