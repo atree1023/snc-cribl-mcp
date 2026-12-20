@@ -282,8 +282,10 @@ type PasswordEnv = Annotated[
     str | None,
     Field(
         description=(
-            "Name of an environment variable on the MCP server host that holds the password. When set, the automatic "
-            "fallback variable names are not tried."
+            "Name of an allowlisted environment variable on the MCP server host that holds the password "
+            "(must match SNC_CRIBL_MCP_*_PASSWORD, CRIBL_USER_*_PASSWORD, or one of the user's supported "
+            "candidate names such as <USERNAME>_PASSWORD). When set, the automatic fallback variable names "
+            "are not tried."
         ),
     ),
 ]

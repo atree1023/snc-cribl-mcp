@@ -59,6 +59,30 @@ def _password_env_candidates(username: str, *, target_server: str | None = None)
     return tuple(dict.fromkeys(candidates))
 
 
+_ALLOWED_PASSWORD_ENV_PATTERN = re.compile(r"(?:SNC_CRIBL_MCP|CRIBL_USER)_[A-Z0-9]+(?:_[A-Z0-9]+)*_PASSWORD")
+
+
+def _validate_password_env(
+    password_env: str,
+    *,
+    username: str,
+    target_server: str | None = None,
+) -> str:
+    """Validate an explicit password_env name against the allowlist."""
+    normalized = password_env.strip()
+    candidates = _password_env_candidates(username, target_server=target_server)
+    if normalized and (normalized in candidates or _ALLOWED_PASSWORD_ENV_PATTERN.fullmatch(normalized) is not None):
+        return normalized
+
+    msg = (
+        "password_env must be an uppercase allowlisted password variable name matching "
+        "SNC_CRIBL_MCP_*_PASSWORD, CRIBL_USER_*_PASSWORD, or one of the user's supported "
+        "candidate names (<USERNAME>_PASSWORD, <USERNAME>_PASS, "
+        "CRIBL_<TARGET_SERVER>_<USERNAME>_PASSWORD)."
+    )
+    raise ValueError(msg)
+
+
 def resolve_user_password(
     username: str,
     *,
@@ -71,11 +95,16 @@ def resolve_user_password(
     if password:
         return password, "prompt", checked
 
-    if password_env:
-        checked.append(password_env)
-        resolved = os.getenv(password_env)
+    if password_env is not None:
+        normalized_env = _validate_password_env(
+            password_env,
+            username=username,
+            target_server=target_server,
+        )
+        checked.append(normalized_env)
+        resolved = os.getenv(normalized_env)
         if resolved:
-            return resolved, password_env, checked
+            return resolved, normalized_env, checked
         return None, None, checked
 
     for env_name in _password_env_candidates(username, target_server=target_server):
