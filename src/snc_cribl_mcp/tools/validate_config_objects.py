@@ -89,7 +89,7 @@ def register(app: FastMCP, *, impl: ValidateResourceSyncFunc) -> None:
             exclude_item_pattern=exclude_item_pattern,
             exclude_item_regex=exclude_item_regex,
             case_sensitive=case_sensitive,
-            include_payloads=True,
+            include_payloads="different",
         )
         return semantic_validation_from_sync_result(resource_kind, sync_result)
 

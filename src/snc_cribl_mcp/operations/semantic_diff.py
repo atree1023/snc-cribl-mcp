@@ -171,6 +171,16 @@ def compare_config_objects(
 
 def _semantic_item_from_sync_item(kind: ConfigObjectKind, item: dict[str, Any]) -> dict[str, Any]:
     item_id = str(item.get("item_id", ""))
+    if item.get("status") == "in_sync":
+        return {
+            "item_id": item_id,
+            "sync_status": "in_sync",
+            "semantic_status": "functionally_equivalent",
+            "functional_differences": [],
+            "identity_differences": [],
+            "volatile_differences": [],
+        }
+
     source = item.get("source")
     target = item.get("target")
     if isinstance(source, dict) and isinstance(target, dict):
@@ -185,11 +195,10 @@ def _semantic_item_from_sync_item(kind: ConfigObjectKind, item: dict[str, Any]) 
         }
 
     sync_status = str(item.get("status", "unknown"))
-    semantic_status = "functionally_equivalent" if sync_status == "in_sync" else sync_status
     result: dict[str, Any] = {
         "item_id": item_id,
         "sync_status": sync_status,
-        "semantic_status": semantic_status,
+        "semantic_status": sync_status,
         "functional_differences": [],
         "identity_differences": [],
         "volatile_differences": [],

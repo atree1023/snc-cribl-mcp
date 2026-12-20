@@ -287,6 +287,46 @@ def test_compare_items_ignores_runtime_status_but_not_config_drift() -> None:
     assert result["differing_paths"] == ["port"]
 
 
+def test_compare_items_include_payloads_modes() -> None:
+    """include_payloads='different' should attach payloads only to differing items."""
+    source = {"id": "in_tcp", "port": 10060}
+    target_same = {"id": "in_tcp", "port": 10060}
+    target_diff = {"id": "in_tcp", "port": 10061}
+
+    in_sync_diff_only = sync_module._compare_items(
+        "sources",
+        "in_tcp",
+        source,
+        target_same,
+        include_payloads="different",
+    )
+    assert in_sync_diff_only["status"] == "in_sync"
+    assert "source" not in in_sync_diff_only
+    assert "target" not in in_sync_diff_only
+
+    diff_only = sync_module._compare_items(
+        "sources",
+        "in_tcp",
+        source,
+        target_diff,
+        include_payloads="different",
+    )
+    assert diff_only["status"] == "different"
+    assert diff_only["source"] == source
+    assert diff_only["target"] == target_diff
+
+    in_sync_all = sync_module._compare_items(
+        "sources",
+        "in_tcp",
+        source,
+        target_same,
+        include_payloads=True,
+    )
+    assert in_sync_all["status"] == "in_sync"
+    assert in_sync_all["source"] == source
+    assert in_sync_all["target"] == target_same
+
+
 def test_semantic_change_summary_classifies_config_paths_and_ignores_key_order() -> None:
     """Copy review summaries should separate true field changes from key-order churn."""
     source = {
@@ -1023,6 +1063,67 @@ async def test_validate_resource_sync_single_item_can_include_payloads(
     assert result["items"][0]["status"] == "different"
     assert result["items"][0]["source"]["description"] == "Source Group"
     assert result["items"][0]["target"]["description"] == "Target Group"
+
+
+@pytest.mark.asyncio
+async def test_validate_resource_sync_diff_only_payloads_survive_large_in_sync_items(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """include_payloads='different' should omit in_sync payloads and preserve differing payloads past the limit."""
+
+    @asynccontextmanager
+    async def _pair(_source: str, _target: str) -> AsyncGenerator[tuple[SimpleNamespace, SimpleNamespace]]:
+        yield _resolved("source"), _resolved("target")
+
+    large_description = "x" * 2000
+    source_items = [
+        {"id": "same-1", "description": large_description, "lookupDeployments": [], "type": "stream"},
+        {"id": "same-2", "description": large_description, "lookupDeployments": [], "type": "stream"},
+        {"id": "changed-1", "description": "Source Group", "lookupDeployments": [], "type": "stream"},
+    ]
+    target_items = [
+        {"id": "same-1", "description": large_description, "lookupDeployments": [], "type": "stream"},
+        {"id": "same-2", "description": large_description, "lookupDeployments": [], "type": "stream"},
+        {"id": "changed-1", "description": "Target Group", "lookupDeployments": [], "type": "stream"},
+    ]
+
+    monkeypatch.setattr(sync_module, "connect_server_pair", _pair)
+    monkeypatch.setattr(sync_module, "list_resource", AsyncMock(side_effect=[source_items, target_items]))
+    monkeypatch.setattr(sync_module, "_MAX_VALIDATE_RESPONSE_BYTES", 3000)
+
+    diff_only_result = await sync_module.validate_resource_sync(
+        "groups",
+        "golden.oak",
+        "cribl.cloud",
+        product=ProductsCore.STREAM,
+        include_payloads="different",
+    )
+
+    items_by_id = {item["item_id"]: item for item in diff_only_result["items"]}
+    assert "warnings" not in diff_only_result
+    assert "source" not in items_by_id["same-1"]
+    assert "target" not in items_by_id["same-1"]
+    assert "source" not in items_by_id["same-2"]
+    assert "target" not in items_by_id["same-2"]
+    assert items_by_id["changed-1"]["source"]["description"] == "Source Group"
+    assert items_by_id["changed-1"]["target"]["description"] == "Target Group"
+
+    monkeypatch.setattr(sync_module, "list_resource", AsyncMock(side_effect=[source_items, target_items]))
+    monkeypatch.setattr(sync_module, "_MAX_VALIDATE_RESPONSE_BYTES", 100_000)
+
+    full_payload_result = await sync_module.validate_resource_sync(
+        "groups",
+        "golden.oak",
+        "cribl.cloud",
+        product=ProductsCore.STREAM,
+        include_payloads=True,
+    )
+
+    full_items_by_id = {item["item_id"]: item for item in full_payload_result["items"]}
+    assert full_items_by_id["same-1"]["source"]["description"] == large_description
+    assert full_items_by_id["same-1"]["target"]["description"] == large_description
+    assert full_items_by_id["changed-1"]["source"]["description"] == "Source Group"
+    assert full_items_by_id["changed-1"]["target"]["description"] == "Target Group"
 
 
 @pytest.mark.asyncio

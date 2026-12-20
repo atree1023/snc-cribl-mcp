@@ -100,7 +100,7 @@ async def test_validate_config_objects_tool_returns_semantic_results(mock_ctx: C
         exclude_item_pattern=None,
         exclude_item_regex=None,
         case_sensitive=False,
-        include_payloads=True,
+        include_payloads="different",
     )
 
 
@@ -169,7 +169,7 @@ async def test_validate_config_objects_tool_forwards_product_scoped_groups(mock_
         exclude_item_pattern=None,
         exclude_item_regex=None,
         case_sensitive=False,
-        include_payloads=True,
+        include_payloads="different",
     )
 
 
@@ -207,5 +207,5 @@ async def test_validate_config_objects_tool_forwards_item_filters(mock_ctx: Cont
         exclude_item_pattern="*-tmp",
         exclude_item_regex=None,
         case_sensitive=True,
-        include_payloads=True,
+        include_payloads="different",
     )
