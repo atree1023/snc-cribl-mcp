@@ -191,7 +191,7 @@ def test_load_configs_invalid_defaults(tmp_path: Path, monkeypatch: pytest.Monke
     monkeypatch.setattr(config_module, "CONFIG_PATH", config_path)
     config_module.clear_config_cache()
     with pytest.raises(TypeError, match="defaults"):
-        config_module._load_configs()
+        CriblConfig.resolve()
 
 
 def test_load_configs_no_servers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -207,7 +207,7 @@ def test_load_configs_no_servers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(config_module, "CONFIG_PATH", config_path)
     config_module.clear_config_cache()
     with pytest.raises(RuntimeError, match="No server configurations"):
-        config_module._load_configs()
+        CriblConfig.resolve()
 
 
 def test_load_configs_invalid_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -224,7 +224,7 @@ def test_load_configs_invalid_server(tmp_path: Path, monkeypatch: pytest.MonkeyP
     monkeypatch.setattr(config_module, "CONFIG_PATH", config_path)
     config_module.clear_config_cache()
     with pytest.raises(RuntimeError, match="Invalid Cribl configuration"):
-        config_module._load_configs()
+        CriblConfig.resolve()
 
 
 def test_resolve_case_insensitive(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

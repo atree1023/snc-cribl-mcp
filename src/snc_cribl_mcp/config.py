@@ -386,26 +386,10 @@ def _load_config(server_name: str) -> CriblConfig:
     return _build_config(server_name, defaults, servers[server_name])
 
 
-@lru_cache(maxsize=1)
-def _load_configs() -> dict[str, CriblConfig]:
-    """Load all server configurations from config.toml.
-
-    Returns:
-        Mapping of server name to CriblConfig.
-
-    Raises:
-        RuntimeError: If no servers are configured or configs are invalid.
-
-    """
-    _, servers = _load_config_sections()
-    return {server_name: _load_config(server_name) for server_name in servers}
-
-
 def clear_config_cache() -> None:
     """Clear cached config.toml parsing results."""
     _load_config.cache_clear()
     _load_config_sections.cache_clear()
-    _load_configs.cache_clear()
 
 
 def configured_server_names() -> tuple[str, ...]:

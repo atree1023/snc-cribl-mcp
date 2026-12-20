@@ -39,12 +39,12 @@ from fastmcp import Context, FastMCP
 from . import resources
 from .client.cribl_client import create_control_plane
 from .client.http_pool import aclose_http_clients
-from .client.token_manager import TokenManager, get_token_manager
+from .client.token_manager import get_token_manager
 from .config import CriblConfig, job_poll_interval_seconds, state_database_path
 from .operations.breakers import collect_product_breakers
 from .operations.destinations import collect_product_destinations
 from .operations.group_sync import replicate_group_config, validate_group_config_sync
-from .operations.groups import collect_product_groups, serialize_config_group
+from .operations.groups import collect_product_groups
 from .operations.leader_overview import collect_leader_overview
 from .operations.lookups import collect_product_lookups
 from .operations.manifest_state import ManifestStateStore
@@ -161,7 +161,6 @@ async def list_groups_impl(ctx: Context, server: str | None = None) -> dict[str,
 __all__ = [
     "PRODUCTS",
     "CriblConfig",
-    "TokenManager",
     "aclose_http_clients",
     "app",
     "collect_product_groups",
@@ -170,7 +169,6 @@ __all__ = [
     "handle_interrupt",
     "list_groups_impl",
     "main",
-    "serialize_config_group",
 ]
 
 
