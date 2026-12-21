@@ -2668,3 +2668,38 @@ async def test_manifest_ancestor_preflight_reads_ancestors_concurrently_and_pres
         "root-b",
         "mid-b",
     ]
+
+
+@pytest.mark.parametrize("scope", ["leader", "group"])
+@pytest.mark.parametrize("other_name", ["/dev/null", "local/cribl/renamed.yml"])
+async def test_scoped_diff_excludes_unrelated_changes_before_paging_and_hashing(
+    monkeypatch: pytest.MonkeyPatch, scope: str, other_name: str
+) -> None:
+    """Keep both sides of a scoped rename, and keep the group-wide pending guard."""
+    harness = _Harness((ProductsCore.STREAM, _group_payload("default", product=ProductsCore.STREAM)))
+    _install_harness(monkeypatch, harness)
+    path = "local/cribl/inputs.yml"
+    harness.global_extra_paths = [path]
+    selected = {**_large_diff_file(path, lines=3), "newName": other_name}
+    unrelated = _large_diff_file("local/cribl/unrelated.yml", lines=7)
+    entries = [unrelated, selected]
+    harness.client.versions.commits.diff_async = AsyncMock(return_value=_Counted({"diffJson": entries}))
+
+    async def _read() -> dict[str, Any]:
+        if scope == "leader":
+            return await vc.collect_leader_git_diff("test", filename=path, diff_line_limit=1, line_offset=1)
+        return await vc.collect_group_git_diff(
+            "test", product=ProductsCore.STREAM, group="default", filename=path, diff_line_limit=1, line_offset=1
+        )
+
+    first = await _read()
+    assert first["summary"]["file_count"] == first["diff_page"]["returned_files"] == 1
+    assert first["summary"]["paths"] == [path if other_name == "/dev/null" else other_name]
+    assert first["diff_page"]["total_lines"] == 3
+    assert first["diff"]["items"][0]["diffJson"][0]["oldName"] == path
+    assert first["diff_sha256"] == canonical_json_digest([selected])
+    entries.pop(0)
+    second = await _read()
+    assert first["diff_sha256"] == second["diff_sha256"]
+    if scope == "group":
+        assert first["pending_diff_sha256"] != second["pending_diff_sha256"]

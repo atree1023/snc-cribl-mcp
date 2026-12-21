@@ -5,6 +5,7 @@ from typing import Any
 
 from fastmcp import Context, FastMCP
 
+from ..config import resolve_server_name
 from ..operations.version_control import (
     validate_group_commit_files,
     validate_group_diff_filename,
@@ -444,17 +445,19 @@ def register(  # ruff: ignore[complex-structure]
         if dry_run:
             return await commit_deploy_all_impl(server, **kwargs, dry_run=True)
 
+        leader = resolve_server_name(server)
+
         async def _runner(context: JobContext) -> dict[str, Any]:
-            reporter = FleetJobProgress(context, server or "default")
+            reporter = FleetJobProgress(context, leader)
             try:
-                return await commit_deploy_all_impl(server, **kwargs, dry_run=False, event_callback=reporter.event)
+                return await commit_deploy_all_impl(leader, **kwargs, dry_run=False, event_callback=reporter.event)
             except Exception as exc:
                 reporter.fail(exc)
                 raise
 
         return await job_manager.submit_aggregate(
             operation="commit_and_deploy_all",
-            servers=(server or "default",),
+            servers=(leader,),
             expected_plan_sha256=expected_plan_sha256,
             runner=_runner,
             initial_progress={

@@ -1,10 +1,13 @@
 """Helpers for listing configured destinations across products and groups."""
 
+from functools import partial
+
 from cribl_control_plane import CriblControlPlane
 from cribl_control_plane.models.productscore import ProductsCore
 from fastmcp import Context
 
 from .common import CollectionContext, ProductResult, collect_items_via_sdk
+from .lossless_api import collect_connectors
 
 
 async def collect_product_destinations(
@@ -36,7 +39,7 @@ async def collect_product_destinations(
         resource_type="destinations",
         group_id=group_id,
     )
-    return await collect_items_via_sdk(coll_ctx, client.destinations.list_async)
+    return await collect_items_via_sdk(coll_ctx, partial(collect_connectors, client, kind="destinations"))
 
 
 __all__ = ["collect_product_destinations"]

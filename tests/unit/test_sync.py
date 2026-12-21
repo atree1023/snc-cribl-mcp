@@ -1580,6 +1580,11 @@ async def test_copy_resource_config_batch_lookups_overlaps_upload_and_write(
     monkeypatch.setattr(sync_module, "connect_server_pair", _pair)
     monkeypatch.setattr(sync_module, "list_resource", _list_resource)
     monkeypatch.setattr(sync_module, "_maybe_get_item", maybe_get_item)
+
+    async def _hydrate(_client: object, *, item: dict[str, Any], **_kwargs: object) -> dict[str, Any]:
+        return item
+
+    monkeypatch.setattr(sync_module, "_hydrate_lookup_content", _hydrate)
     monkeypatch.setattr(resource_actions_module, "_upload_lookup_content", _upload_lookup_content)
     monkeypatch.setattr(resource_actions_module, "_direct_request_json", _direct_request_json)
     monkeypatch.setattr(
@@ -1597,7 +1602,7 @@ async def test_copy_resource_config_batch_lookups_overlaps_upload_and_write(
     )
 
     maybe_get_item.assert_not_awaited()
-    assert ("source", True) in list_calls
+    assert ("source", False) in list_calls
     assert ("target", False) in list_calls
     assert 1 < uploads_tracker.peak <= sync_module._DEFAULT_COPY_CONCURRENCY
     assert 1 < writes_tracker.peak <= sync_module._DEFAULT_COPY_CONCURRENCY

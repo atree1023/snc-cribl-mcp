@@ -5,6 +5,7 @@ import json
 from asyncio import sleep
 from collections import Counter
 from collections.abc import Awaitable, Callable
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, cast
@@ -156,26 +157,6 @@ def _response_total_count(response: object) -> int | None:
     return _as_int(getattr(unwrap_sdk_response(response), "total_count", None))
 
 
-async def _fetch_offset_pages(
-    offsets: list[int],
-    *,
-    fetch_page: Callable[[int], Awaitable[object | None]],
-    semaphore: asyncio.Semaphore,
-) -> list[object | None]:
-    """Fetch a batch of page offsets concurrently while bounding in-flight calls."""
-
-    async def _fetch_one(offset: int) -> object | None:
-        async with semaphore:
-            return await fetch_page(offset)
-
-    tasks = [asyncio.create_task(_fetch_one(offset)) for offset in offsets]
-    try:
-        return list(await asyncio.gather(*tasks))
-    except BaseException:
-        await _cancel_tasks(*tasks)
-        raise
-
-
 async def _collect_parallel_paginated_items(
     response: object,
     *,
@@ -199,8 +180,8 @@ async def _collect_parallel_paginated_items(
     page_index = 2
 
     while next_offset < target_total:
-        offsets = list(range(next_offset, target_total, step))
-        pages = await _fetch_offset_pages(offsets, fetch_page=fetch_page, semaphore=semaphore)
+        offsets = range(next_offset, target_total, step)
+        pages = await gather_bounded((fetch_page(offset) for offset in offsets), semaphore=semaphore)
         next_offset = offsets[-1] + step
         last_page_len = 0
         for page in pages:
@@ -226,6 +207,7 @@ async def _collect_paginated_items(
     fetch_page: Callable[[int], Awaitable[object | None]] | None = None,
     page_limit: int = STATUS_PAGE_LIMIT,
     max_concurrency: int = PAGINATION_MAX_CONCURRENCY,
+    sequential_semaphore: asyncio.Semaphore | None = None,
 ) -> tuple[list[dict[str, Any]], int | None]:
     """Serialize all pages using bounded parallel offsets when ``total_count`` is available."""
     if fetch_page is not None and response is not None:
@@ -239,9 +221,11 @@ async def _collect_paginated_items(
                 max_concurrency=max_concurrency,
             )
 
+    # Without total_count the SDK's sequential next() calls bypass fetch_page.
     raw_items, reported_count = await collect_paginated_sdk_response_items(
         response,
         context="leader overview SDK response",
+        page_semaphore=sequential_semaphore,
     )
     return [_serialize_item(item) for item in raw_items], reported_count
 
@@ -322,18 +306,22 @@ async def _collect_group_statuses(  # ruff: ignore[complex-structure, too-many-r
     group_id: str,
     resource_type: str,
     list_method: StatusListMethod,
+    status_semaphore: asyncio.Semaphore | None = None,
 ) -> dict[str, Any]:
     """Collect source or destination runtime statuses for one group/fleet."""
     group_url = get_group_url(overview_ctx.client, group_id)
 
     async def _fetch_page(offset: int) -> object | None:
-        return await list_method(
-            metrics=False,
-            offset=offset,
-            limit=STATUS_PAGE_LIMIT,
-            server_url=group_url,
-            timeout_ms=overview_ctx.timeout_ms,
-        )
+        # Limit actual requests across both products, including parallel pages.
+        # Release the permit before scheduling further pages or retry backoff.
+        async with status_semaphore or nullcontext():
+            return await list_method(
+                metrics=False,
+                offset=offset,
+                limit=STATUS_PAGE_LIMIT,
+                server_url=group_url,
+                timeout_ms=overview_ctx.timeout_ms,
+            )
 
     for attempt in range(1, STATUS_RETRY_ATTEMPTS + 1):
         try:
@@ -342,6 +330,7 @@ async def _collect_group_statuses(  # ruff: ignore[complex-structure, too-many-r
                 response,
                 fetch_page=_fetch_page,
                 page_limit=STATUS_PAGE_LIMIT,
+                sequential_semaphore=status_semaphore,
             )
         except ResponseValidationError as exc:
             return await report_response_validation_error(
@@ -785,15 +774,16 @@ async def _build_active_group_report(
                 group_id=group_id,
                 resource_type="sources",
                 list_method=overview_ctx.client.sources.statuses.list_async,
+                status_semaphore=status_semaphore,
             ),
             _collect_group_statuses(
                 overview_ctx,
                 group_id=group_id,
                 resource_type="destinations",
                 list_method=overview_ctx.client.destinations.statuses.list_async,
+                status_semaphore=status_semaphore,
             ),
         ],
-        semaphore=status_semaphore,
     )
 
     report: dict[str, Any] = {

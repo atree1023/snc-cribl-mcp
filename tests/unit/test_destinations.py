@@ -15,6 +15,8 @@ from fastmcp import Context
 from snc_cribl_mcp.operations.common import serialize_model
 from snc_cribl_mcp.operations.destinations import collect_product_destinations
 
+pytestmark = pytest.mark.usefixtures("connector_lists")
+
 
 @pytest.fixture
 def mock_ctx() -> Context:

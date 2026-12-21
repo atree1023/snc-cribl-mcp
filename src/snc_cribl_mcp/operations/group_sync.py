@@ -1,14 +1,14 @@
 """Workflow helpers for replicating whole worker groups and Edge fleets."""
 
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal, cast
 
 from cribl_control_plane.models.productscore import ProductsCore
 
 from ..client.cribl_client import connect_to_server
 from .resource_actions import ResourceKind
-from .sync import _resolve_group_selector, copy_resource_config, validate_resource_sync
+from .sync import ResolvedGroupSelector, _resolve_group_selector, copy_resource_config, validate_resource_sync
 
 type GroupContentKind = Literal[
     "breakers",
@@ -46,24 +46,10 @@ def _coerce_content_kinds(kinds: Iterable[str] | None) -> tuple[GroupContentKind
     return tuple(dict.fromkeys(coerced))
 
 
-async def _resolve_group_id(server: str, selector: str, product: ProductsCore) -> str:
-    """Resolve a group selector on one configured leader."""
+async def _resolve_group(server: str, selector: str, product: ProductsCore) -> ResolvedGroupSelector:
+    """Resolve a group selector once and retain its match metadata."""
     async with connect_to_server(server) as resolved_server:
-        resolved = await _resolve_group_selector(resolved_server, selector=selector, product=product)
-        return resolved.group_id
-
-
-async def _resolve_target_group_id(
-    target_server: str,
-    *,
-    target_group: str | None,
-    source_group_id: str,
-    product: ProductsCore,
-) -> str:
-    """Resolve the target group id used for group-level compatibility checks."""
-    if target_group is None:
-        return source_group_id
-    return await _resolve_group_id(target_server, target_group, product)
+        return await _resolve_group_selector(resolved_server, selector=selector, product=product)
 
 
 def _group_level_target_supported(source_group_id: str, target_group_id: str) -> bool:
@@ -80,10 +66,18 @@ class _GroupSyncContext:
     product: ProductsCore
     source_group_selector: str
     target_group_selector: str
-    source_group_id: str
-    target_group_id: str
+    source: ResolvedGroupSelector
+    target: ResolvedGroupSelector | None
     include_group_settings: bool
     kinds: tuple[GroupContentKind, ...]
+
+    @property
+    def source_group_id(self) -> str:
+        return self.source.group_id
+
+    @property
+    def target_group_id(self) -> str:
+        return self.target.group_id if self.target else self.target_group_selector
 
 
 async def _prepare_group_sync(
@@ -97,17 +91,14 @@ async def _prepare_group_sync(
     include_group_settings: bool,
 ) -> _GroupSyncContext:
     """Resolve source/target group identifiers and validate requested content kinds."""
-    source_group_id = await _resolve_group_id(source_server, source_group, product)
-    effective_target_group = target_group or source_group_id
-    resolved_target_group_id = (
-        await _resolve_target_group_id(
-            target_server,
-            target_group=target_group,
-            source_group_id=source_group_id,
-            product=product,
-        )
-        if include_group_settings
-        else effective_target_group
+    source = await _resolve_group(source_server, source_group, product)
+    effective_target_group = target_group or source.group_id
+    # Replication can create a missing target, so avoid requiring its existence
+    # unless a separate selector needs checking for group-level compatibility.
+    target = (
+        await _resolve_group(target_server, target_group, product)
+        if target_group is not None and include_group_settings
+        else None
     )
     kinds = _coerce_content_kinds(content_kinds)
     return _GroupSyncContext(
@@ -116,8 +107,8 @@ async def _prepare_group_sync(
         product=product,
         source_group_selector=source_group,
         target_group_selector=effective_target_group,
-        source_group_id=source_group_id,
-        target_group_id=resolved_target_group_id,
+        source=source,
+        target=target,
         include_group_settings=include_group_settings,
         kinds=kinds,
     )
@@ -210,6 +201,21 @@ async def replicate_group_config(
     }
 
 
+def _validation_error(context: _GroupSyncContext, kind: GroupContentKind, exc: Exception) -> dict[str, Any]:
+    """Report failed sections without discarding the rest of the validation."""
+    return {
+        "resource_kind": kind,
+        "scope": "group",
+        "source_server": context.source_server,
+        "target_server": context.target_server,
+        "product": context.product.value,
+        "group_id": context.source_group_id,
+        "target_group_id": context.target_group_id,
+        "in_sync": False,
+        "error": {"type": type(exc).__name__, "message": str(exc)},
+    }
+
+
 async def validate_group_config_sync(
     source_server: str,
     target_server: str,
@@ -250,32 +256,27 @@ async def validate_group_config_sync(
             )
 
     content_results: dict[str, dict[str, Any]] = {}
-    for kind in context.kinds:
+    if context.kinds:
         try:
-            content_results[kind] = await validate_resource_sync(
-                cast("ResourceKind", kind),
-                source_server,
-                target_server,
-                product=product,
-                group_id=context.source_group_id,
-                target_group_id=context.target_group_selector,
-                include_payloads=include_payloads,
-            )
-        except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - report per-section validation failures
-            content_results[kind] = {
-                "resource_kind": kind,
-                "scope": "group",
-                "source_server": source_server,
-                "target_server": target_server,
-                "product": product.value,
-                "group_id": context.source_group_id,
-                "target_group_id": context.target_group_selector,
-                "in_sync": False,
-                "error": {
-                    "type": type(exc).__name__,
-                    "message": str(exc),
-                },
-            }
+            target = context.target or await _resolve_group(target_server, context.target_group_selector, product)
+        except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - one failed lookup affects every section
+            content_results = {kind: _validation_error(context, kind, exc) for kind in context.kinds}
+        else:
+            context = replace(context, target=target)
+            for kind in context.kinds:
+                try:
+                    content_results[kind] = await validate_resource_sync(
+                        cast("ResourceKind", kind),
+                        source_server,
+                        target_server,
+                        product=product,
+                        group_id=source_group,
+                        target_group_id=context.target_group_selector,
+                        include_payloads=include_payloads,
+                        _resolved_groups=(context.source, target),
+                    )
+                except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - preserve successful sections
+                    content_results[kind] = _validation_error(context, kind, exc)
 
     sections = list(([group_result] if group_result is not None else []) + list(content_results.values()))
     return {

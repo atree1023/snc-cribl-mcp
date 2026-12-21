@@ -559,19 +559,37 @@ def _diff_file_paths(file: dict[str, Any]) -> set[str]:
     return {name for name in names if name is not None and name != "/dev/null"}
 
 
+def _scoped_diff_payload(response: object, filename: str | None, *, require_full: bool = False) -> dict[str, Any]:
+    """Filter before hashing or paging, including either side of a rename."""
+    payload = _serialize_counted_response(response)
+    if filename is None:
+        return payload
+    if require_full:
+        # An empty repository diff has an explicit diffJson=[] result. A missing
+        # result cannot establish that a default-only mapping has no pending file.
+        items = payload["items"]
+        if (
+            not items
+            or payload["count"] != len(items)
+            or any(not isinstance(item.get("diffJson", item.get("diff_json")), list) for item in items)
+        ):
+            msg = "A complete Leader Git diff was unavailable for the requested file."
+            raise ValueError(msg)
+    # A Cribl filename query for an untracked path can include unrelated changes.
+    files = [file for file in _diff_files(payload) if filename in _diff_file_paths(file)]
+    return {"count": 1, "items": [{"diffJson": files}]}
+
+
 def _diff_summary(payload: dict[str, Any], *, files: set[str] | None = None) -> dict[str, Any]:
     """Summarize a potentially large Cribl diff without returning line bodies."""
     diff_files = _diff_files(payload)
     if files is not None:
-        diff_files = [
-            item
-            for item in diff_files
-            if _optional_text(item.get("newName") or item.get("new_name")) in files
-            or _optional_text(item.get("oldName") or item.get("old_name")) in files
-        ]
+        diff_files = [item for item in diff_files if _diff_file_paths(item) & files]
     paths: list[str] = []
     for item in diff_files:
         path = _optional_text(item.get("newName") or item.get("new_name") or item.get("oldName") or item.get("old_name"))
+        if path == "/dev/null":
+            path = _optional_text(item.get("oldName") or item.get("old_name"))
         if path is not None:
             paths.append(path)
     return {
@@ -602,7 +620,7 @@ async def _fetch_diff(
         server_url=_group_server_url(resolved.config.base_url_str, target.group_id),
         timeout_ms=resolved.config.timeout_ms,
     )
-    payload = _serialize_counted_response(response)
+    payload = _scoped_diff_payload(response, filename)
     files = _diff_files(payload)
     return {
         "payload": payload,
@@ -624,9 +642,18 @@ def _global_status_from_raw(raw_status: dict[str, Any]) -> dict[str, Any]:
     return summary
 
 
-async def _global_status(resolved: ResolvedControlPlane) -> dict[str, Any]:
+async def _global_status(resolved: ResolvedControlPlane, *, filename: str | None = None) -> dict[str, Any]:
     """Return the Leader repository Git status summary."""
-    return _global_status_from_raw(await _global_status_raw(resolved))
+    raw = await _global_status_raw(resolved)
+    status = _global_status_from_raw(raw)
+    if filename is not None:
+        # The public changed_paths preview can omit this file, including groups.yml.
+        pending = filename in _status_changed_paths(raw)
+        if not pending and not isinstance(raw.get("files"), list):
+            msg = "Leader Git status was unavailable for the requested file."
+            raise ValueError(msg)
+        status["file_pending"] = pending
+    return status
 
 
 def _safe_remote(remote: str) -> str:
@@ -1176,13 +1203,17 @@ async def collect_leader_git_diff(
         msg = "diff_line_limit and line_offset must be zero or greater."
         raise ValueError(msg)
     async with connect_to_server(server) as resolved:
-        status = await _global_status(resolved)
+        status = await _global_status(resolved, filename=filename)
+        # A default-only ruleset can have no file on disk. Asking Cribl for that
+        # pathspec returns HTTP 500. Check a full diff when status has no such
+        # change, then apply the same exact-path filter as for pending files.
+        scoped = status.get("file_pending") or filename == _LEADER_METADATA_PATH
         response = await resolved.client.versions.commits.diff_async(
-            filename=filename,
+            filename=filename if scoped else None,
             diff_line_limit=0,
             timeout_ms=resolved.config.timeout_ms,
         )
-        payload = _serialize_counted_response(response)
+        payload = _scoped_diff_payload(response, filename, require_full=not scoped)
         files = _diff_files(payload)
         diff, page = bounded_diff(files, line_limit=diff_line_limit, line_offset=line_offset)
         return {
@@ -1191,7 +1222,7 @@ async def collect_leader_git_diff(
             "filename": filename,
             "git": status,
             "diff_sha256": canonical_json_digest(files),
-            "summary": _diff_summary(payload, files={filename}),
+            "summary": _diff_summary(payload),
             "diff": diff,
             "diff_page": page,
         }
@@ -1440,9 +1471,7 @@ async def _build_leader_commit_plan(
         )
         # For an untracked file Cribl also returns the diffs of unrelated tracked
         # files, so keep only the entries that actually touch the requested path.
-        selected_diff = [
-            file for file in _diff_files(_serialize_counted_response(diff_response)) if path in _diff_file_paths(file)
-        ]
+        selected_diff = _diff_files(_scoped_diff_payload(diff_response, path))
         if not selected_diff:
             blocked.append(f"No diff was returned for pending Leader file '{path}'; its content cannot be reviewed.")
         for file in selected_diff:

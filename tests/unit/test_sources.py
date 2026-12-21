@@ -22,6 +22,8 @@ from snc_cribl_mcp.operations.sources import (
     filter_collector_jobs,
 )
 
+pytestmark = pytest.mark.usefixtures("connector_lists")
+
 
 # Test helper models for validation error tests
 class _DummyOutputModel(BaseModel):

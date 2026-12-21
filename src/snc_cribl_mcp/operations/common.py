@@ -18,6 +18,7 @@ import inspect
 import logging
 import unicodedata
 from collections.abc import Awaitable, Callable, Iterable, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any, Literal, cast
 from urllib.parse import quote, unquote
@@ -279,8 +280,9 @@ async def collect_paginated_sdk_response_items(
     response: object | None,
     *,
     context: str = "SDK response",
+    page_semaphore: asyncio.Semaphore | None = None,
 ) -> tuple[list[object], int | None]:
-    """Collect every page from a direct or ``result``-wrapped SDK response."""
+    """Collect every page, optionally limiting each SDK next() request separately."""
     if response is None:
         counted_sdk_response_items(response, context=context)
 
@@ -299,11 +301,12 @@ async def collect_paginated_sdk_response_items(
         next_func = getattr(current, "next", None)
         if not callable(next_func):
             break
-        maybe_next = next_func()
-        if inspect.isawaitable(maybe_next):
-            current = await cast("Awaitable[object | None]", maybe_next)
-        else:
-            current = cast("object | None", maybe_next)
+        async with page_semaphore or nullcontext():
+            maybe_next = next_func()
+            if inspect.isawaitable(maybe_next):
+                current = await cast("Awaitable[object | None]", maybe_next)
+            else:
+                current = cast("object | None", maybe_next)
         page += 1
 
     if page > 1 and (reported_count is None or reported_count < len(items)):

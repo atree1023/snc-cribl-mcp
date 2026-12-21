@@ -15,6 +15,8 @@ from snc_cribl_mcp.operations.version_control_jobs import VersionControlJobManag
 from snc_cribl_mcp.server import app as mcp_app
 from snc_cribl_mcp.tools.version_control import register
 
+pytestmark = pytest.mark.usefixtures("job_servers")
+
 
 class _FakeApp:
     """Minimal FastMCP stand-in that captures registered version-control tools."""

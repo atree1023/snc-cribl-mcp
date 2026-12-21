@@ -4,6 +4,15 @@ All notable changes to snc-cribl-mcp will be documented in this file.
 
 ## In Progress
 
+### Cross-Leader validation, copies and deployment jobs — 2026-12-21
+
+- Preserved target deployment and provisioning state on group and fleet updates. Regular source and destination reads and writes now preserve settings omitted by the generated SDK, including OpenTelemetry and Cribl Lake options.
+- Compared lookup files by content and portable metadata throughout validation, planning, drift detection and post-write checks. Filtered selections download only the files they need, with bounded concurrency.
+- Counted all semantic differences even when the preview fills up. Validation now reports incomplete evaluation when the response budget removes required payloads.
+- Scoped Git summaries, digests and diff pages to the exact filename, including renames and deletions. Mapping-only plans can assess default rulesets before a file exists. Incomplete Git evidence and missing changes after a mapping write block manifest receipts.
+- Serialized jobs by configured Leader name across omitted and case-variant selectors. Worker loops close their HTTP clients on success and failure.
+- Reused group resolution within each whole-group validation and capped overview status requests across products and pages.
+
 ### Manifest operations — 2026-12-05
 
 - Added configurable deployment-job long polling: a 60-second default, configuration/environment overrides, per-call `wait_seconds`, and early completion without cancelling background work.

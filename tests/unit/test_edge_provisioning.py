@@ -69,8 +69,6 @@ class _EdgeHarness(_Harness):
         self.mapping_dirty = False
         self.events: list[str] = []
         self.client.groups.create_async = AsyncMock(side_effect=self._create)
-        self.client.destinations.get_async = AsyncMock(side_effect=self._get_destination)
-        self.client.destinations.create_async = AsyncMock(side_effect=self._create_destination)
         self.client.sdk_configuration.server_url = "https://cribl.test/api/v1"
         self.http = httpx.AsyncClient(transport=httpx.MockTransport(self._http))
         self.client.sdk_configuration.async_client = self.http
@@ -95,20 +93,24 @@ class _EdgeHarness(_Harness):
         self.global_dirty = True
         return _Counted(item)
 
-    async def _get_destination(self, *, id: str, server_url: str, **_: object) -> _Counted:  # ruff: ignore[builtin-parameter-shadowing]
-        key = f"{self._scope_group(server_url)}/{id}"
-        if key not in self.destinations:
-            response = httpx.Response(404, request=httpx.Request("GET", server_url))
-            response.raise_for_status()
-        return _Counted(self.destinations[key])
-
-    async def _create_destination(self, *, request: dict[str, Any], server_url: str, **_: object) -> _Counted:
-        group = self._scope_group(server_url)
-        self.events.append(f"destination:{group}/{request['id']}")
-        self.destinations[f"{group}/{request['id']}"] = request
-        return _Counted(request)
+    def _create_destination(self, group: str, payload: dict[str, Any]) -> None:
+        key = f"{group}/{payload['id']}"
+        self.events.append(f"destination:{key}")
+        self.destinations[key] = payload
 
     def _http(self, request: httpx.Request) -> httpx.Response:
+        if "/system/outputs" in request.url.path:
+            group = request.url.path.split("/m/")[1].split("/")[0]
+            if request.method == "POST":
+                payload = json.loads(request.content)
+                self._create_destination(group, payload)
+            else:
+                assert request.method == "GET"
+                key = f"{group}/{request.url.path.rsplit('/', maxsplit=1)[-1]}"
+                if key not in self.destinations:
+                    return httpx.Response(404, json={"message": "missing"})
+                payload = self.destinations[key]
+            return httpx.Response(200, json={"count": 1, "items": [payload]})
         assert request.url.path.startswith("/api/v1/fleet-mappings")
         ruleset_id = request.url.path.rsplit("/", maxsplit=1)[-1]
         if request.method in {"POST", "PATCH"}:
@@ -646,7 +648,7 @@ async def test_public_tools_registered_and_guarded() -> None:
     assert tools["create_edge_fleet"].annotations.read_only_hint is False
 
 
-@pytest.mark.parametrize("failure", ["parent_create", "mapping_write", "receipt_read"])
+@pytest.mark.parametrize("failure", ["parent_create", "mapping_write", "receipt_read", "untracked_mapping"])
 async def test_manifest_provisioning_failure_stops_dependencies(
     leaders: dict[str, _EdgeHarness], monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
@@ -676,6 +678,9 @@ async def test_manifest_provisioning_failure_stops_dependencies(
         original_snapshot = edge.leader_file_snapshot
 
         async def _snapshot(server: str | None, files: list[str]) -> dict[str, Any]:
+            if target.mapping_dirty and failure == "untracked_mapping":
+                # The API accepted the write but the expected file never appeared.
+                target.mapping_dirty = False
             if target.mapping_dirty:
                 msg = "receipt unavailable"
                 raise RuntimeError(msg)
@@ -1210,12 +1215,13 @@ async def test_receipt_owned_existing_parent_changes_are_retryable(
 
     monkeypatch.setattr(manifests, "load_config_manifest", _load)
 
-    async def _create_destination(**kwargs: Any) -> _Counted:  # ruff: ignore[any-type]
-        result = await target._create_destination(**kwargs)
-        target.states[ProductsCore.EDGE, "parent"]["git"]["localChanges"] = 1
-        return result
+    create = target._create_destination
 
-    target.client.destinations.create_async.side_effect = _create_destination
+    def _create_destination(group: str, payload: dict[str, Any]) -> None:
+        create(group, payload)
+        target.states[ProductsCore.EDGE, "parent"]["git"]["localChanges"] = 1
+
+    monkeypatch.setattr(target, "_create_destination", _create_destination)
     store = ManifestStateStore()
     plan = await manifests.plan_config_manifest_replication("edge.yaml", state_store=store)
     context = _JobContext()
@@ -1266,3 +1272,54 @@ def test_edge_fleet_accepts_aliases_and_field_names_and_forbids_extras() -> None
 
     with pytest.raises(ValidationError):
         EdgeFleet.model_validate({"id": "edge-prod", "unknownField": True})
+
+
+async def test_default_mapping_uses_full_diff_until_file_exists(leaders: dict[str, _EdgeHarness]) -> None:
+    """Do not query Cribl with an absent pathspec. Verify the new file after creation."""
+    target = leaders["target"]
+    target.global_extra_paths = ["local/cribl/unrelated.yml"]
+    before = await edge.leader_file_snapshot("target", [edge.MAPPING_FILE])
+    assert before[edge.MAPPING_FILE] == {"diff_sha256": canonical_json_digest([]), "file_count": 0}
+    assert target.client.versions.commits.diff_async.await_args.kwargs["filename"] is None
+    target.mapping_dirty = True
+    target.mappings["rollout"] = _mapping("parent")
+    after = await edge.leader_file_snapshot("target", [edge.MAPPING_FILE])
+    assert target.client.versions.commits.diff_async.await_args.kwargs["filename"] == edge.MAPPING_FILE
+    assert after[edge.MAPPING_FILE]["file_count"] == 1
+    assert before[edge.MAPPING_FILE] != after[edge.MAPPING_FILE]
+
+
+@pytest.mark.parametrize("failure", ["partial_status", "empty_result", "missing_diff", "wrong_count"])
+async def test_default_mapping_requires_positive_evidence_of_a_clean_file(
+    leaders: dict[str, _EdgeHarness], failure: str
+) -> None:
+    """Only a complete status and an actual full diff can establish absence."""
+    versions = leaders["target"].client.versions
+    if failure == "partial_status":
+        versions.statuses.get_async = AsyncMock(return_value=_Counted({"current": "main"}))
+    else:
+        response = {
+            "empty_result": _Counted(),
+            "missing_diff": _Counted({}),
+            "wrong_count": _Counted({"diffJson": []}, count=2),
+        }[failure]
+        versions.commits.diff_async = AsyncMock(return_value=response)
+    with pytest.raises(ValueError, match="unavailable"):
+        await edge.leader_file_snapshot("target", [edge.MAPPING_FILE])
+
+
+@pytest.mark.parametrize("failure", ["no_status", "unavailable", "incomplete", "missing"])
+async def test_mapping_snapshot_requires_complete_evidence(leaders: dict[str, _EdgeHarness], failure: str) -> None:
+    """A missing diff for a pending mapping must block a receipt, even beyond the path preview."""
+    target = leaders["target"]
+    target.global_extra_paths = [f"local/cribl/a-{i}.yml" for i in range(30)]
+    target.mapping_dirty = True
+    if failure == "no_status":
+        target.client.versions.statuses.get_async = AsyncMock(return_value=_Counted())
+    elif failure == "unavailable":
+        target.client.versions.commits.diff_async = AsyncMock(side_effect=RuntimeError("Git unavailable"))
+    else:
+        files = [{**target._diff_file("fleet-mappings"), "isTooBig": True}] if failure == "incomplete" else []
+        target.client.versions.commits.diff_async = AsyncMock(return_value=_Counted({"diffJson": files}))
+    with pytest.raises((ValueError, RuntimeError), match=r"unavailable|complete"):
+        await edge.leader_file_snapshot("target", [edge.MAPPING_FILE])

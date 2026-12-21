@@ -688,3 +688,49 @@ async def test_manifest_git_status_empty_scope_reports_only_leader(monkeypatch: 
     assert result["targets"][0]["server"] == "leader-b"
     assert result["targets"][0]["targets"] == []
     groups.assert_not_awaited()
+
+
+async def test_manifest_classifies_late_route_drift_and_compares_lookup_contents(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Validation and replication decisions agree on byte changes and functional changes after 100 IDs."""
+    loaded = _loaded_manifest(targets=["leader-a"])
+    source = _snapshot()
+    metadata = {"size": 4, "modified": 1}
+    source["items"] = [
+        {
+            **source["items"][0],
+            "item_id": "default",
+            "kind": "routes",
+            "item": {"id": "default", "routes": [{"id": f"a-{i}"} for i in range(125)] + [{"pipeline": "keep"}]},
+        },
+        *[
+            {**source["items"][0], "item_id": name, "kind": "lookups", "item": {"id": name, **metadata, "_content": b"k\n1\n"}}
+            for name in ("same.csv", "changed.csv")
+        ],
+    ]
+
+    @asynccontextmanager
+    async def _connect(server: str) -> AsyncGenerator[SimpleNamespace]:
+        yield SimpleNamespace(server_name=server)
+
+    async def _read(_server: object, snapshot: dict[str, Any]) -> dict[str, Any]:
+        if snapshot["kind"] == "routes":
+            return {"id": "default", "routes": [{"id": f"b-{i}"} for i in range(125)] + [{"pipeline": "drop"}]}
+        if snapshot["item_id"] == "same.csv":
+            return {**snapshot["item"], "modified": 2}
+        return {**snapshot["item"], "_content": b"k\n2\n"}
+
+    monkeypatch.setattr(operations, "load_config_manifest", lambda _path: loaded)
+    monkeypatch.setattr(operations, "_source_snapshot", AsyncMock(return_value=source))
+    monkeypatch.setattr(operations, "connect_to_server", _connect)
+    monkeypatch.setattr(operations, "_read_snapshot_item", _read)
+    monkeypatch.setattr(operations, "_target_git_snapshot", AsyncMock(return_value=({"groups": {}}, [])))
+    report = (await operations.validate_config_manifest("wave.yaml", detail_scope="all"))["targets"][0]
+    plan = await operations._target_replication_plan("leader-a", loaded=loaded, source_snapshot=source)
+    assert report["summary"]["identity_differences"] == 125
+    assert report["items"][0]["functional_difference_count"] == 1
+    for result in [report, plan]:
+        assert {item["item_id"]: item["action"] for item in result["items"]} == {
+            "default": "update",
+            "same.csv": "noop",
+            "changed.csv": "update",
+        }

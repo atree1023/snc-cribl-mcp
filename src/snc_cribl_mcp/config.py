@@ -396,6 +396,12 @@ def configured_server_names() -> tuple[str, ...]:
     return tuple(servers)
 
 
+def resolve_server_name(server: str | None = None) -> str:
+    """Use the same configured identity for client selection and mutation locks."""
+    _, servers = _load_config_sections()
+    return _match_server_name(server, servers) if server else next(iter(servers))
+
+
 def config_manifest_root() -> Path:
     """Return the only directory from which configuration manifests may be loaded."""
     configured = os.getenv("SNC_CRIBL_MANIFEST_ROOT")
@@ -530,14 +536,7 @@ class CriblConfig(BaseModel):
             RuntimeError: When no valid configuration is found.
 
         """
-        _, servers = _load_config_sections()
-
-        if server:
-            server_name = _match_server_name(server, servers)
-            return _load_config(server_name)
-
-        default_name = next(iter(servers))
-        return _load_config(default_name)
+        return _load_config(resolve_server_name(server))
 
 
 __all__ = [
@@ -546,5 +545,6 @@ __all__ = [
     "clear_config_cache",
     "config_manifest_root",
     "configured_server_names",
+    "resolve_server_name",
     "state_database_path",
 ]

@@ -17,6 +17,8 @@ from snc_cribl_mcp.tools.version_control import register
 from .test_version_control import _Counted, _group_payload, _Harness, _install_harness
 from .test_version_control_tools import _FakeApp, _wait_for_job
 
+pytestmark = pytest.mark.usefixtures("job_servers")
+
 
 def _registered_tools(manager: VersionControlJobManager) -> _FakeApp:
     """Register production operations behind a test MCP surface."""

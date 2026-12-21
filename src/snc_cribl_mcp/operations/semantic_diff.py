@@ -4,6 +4,7 @@ The comparison here intentionally separates functional drift from differences
 that identify a specific leader, datacenter, or runtime revision.
 """
 
+from collections.abc import Iterator
 from typing import Any, cast
 
 from ..models.json_types import JsonValue
@@ -97,52 +98,24 @@ def _classify_difference(path: str) -> tuple[str, str]:
     return category, reason
 
 
-def _difference(path: str) -> dict[str, str]:
-    category, reason = _classify_difference(path)
-    return {"category": category, "path": path or "$", "reason": reason}
-
-
-def _diff_values(source: JsonValue, target: JsonValue, *, prefix: str = "") -> list[dict[str, str]]:
+def _diff_paths(source: JsonValue, target: JsonValue, *, prefix: str = "") -> Iterator[str]:
+    """Walk the entire object even when the preview fills up."""
     if source == target:
-        return []
-
+        return
     if isinstance(source, dict) and isinstance(target, dict):
-        differences: list[dict[str, str]] = []
-        for key in sorted(set(source) | set(target)):
-            if len(differences) >= _MAX_DIFFERENCES:
-                break
-            child = _join_path(prefix, str(key))
+        for key in sorted(source.keys() | target.keys()):
+            child = _join_path(prefix, key)
             if key not in source or key not in target:
-                differences.append(_difference(child))
-                continue
-            differences.extend(_diff_values(source[key], target[key], prefix=child))
-        return differences[:_MAX_DIFFERENCES]
-
-    if isinstance(source, list) and isinstance(target, list):
-        differences: list[dict[str, str]] = []
-        shared_length = min(len(source), len(target))
-        for index in range(shared_length):
-            if len(differences) >= _MAX_DIFFERENCES:
-                break
-            differences.extend(
-                _diff_values(
-                    source[index],
-                    target[index],
-                    prefix=_indexed_path(prefix, index),
-                )
-            )
-        if len(source) != len(target) and len(differences) < _MAX_DIFFERENCES:
-            differences.append(_difference(_join_path(prefix, "length")))
-        return differences[:_MAX_DIFFERENCES]
-
-    return [_difference(prefix)]
-
-
-def _without_category(difference: dict[str, str]) -> dict[str, str]:
-    return {
-        "path": difference["path"],
-        "reason": difference["reason"],
-    }
+                yield child
+            else:
+                yield from _diff_paths(source[key], target[key], prefix=child)
+    elif isinstance(source, list) and isinstance(target, list):
+        for index, (left, right) in enumerate(zip(source, target, strict=False)):
+            yield from _diff_paths(left, right, prefix=_indexed_path(prefix, index))
+        if len(source) != len(target):
+            yield _join_path(prefix, "length")
+    else:
+        yield prefix or "$"
 
 
 def compare_config_objects(
@@ -150,19 +123,29 @@ def compare_config_objects(
     source: dict[str, Any],
     target: dict[str, Any],
 ) -> dict[str, Any]:
-    """Compare two config payloads and classify blocking and non-blocking drift."""
-    differences = _diff_values(source, target)
-    functional = [_without_category(diff) for diff in differences if diff["category"] == "functional"]
-    identity = [_without_category(diff) for diff in differences if diff["category"] == "identity"]
-    volatile = [_without_category(diff) for diff in differences if diff["category"] == "volatile"]
+    """Classify every change, prioritizing functional examples in the bounded preview."""
+    counts = {"functional": 0, "identity": 0, "volatile": 0}
+    examples: dict[str, list[dict[str, str]]] = {category: [] for category in counts}
+    for path in _diff_paths(source, target):
+        category, reason = _classify_difference(path)
+        counts[category] += 1
+        if counts[category] <= _MAX_DIFFERENCES:
+            examples[category].append({"path": path, "reason": reason})
 
+    remaining = _MAX_DIFFERENCES
+    for preview in examples.values():
+        del preview[remaining:]
+        remaining -= len(preview)
+    total = sum(counts.values())
     return {
         "kind": kind,
-        "status": "functional_difference" if functional else "functionally_equivalent",
-        "functional_differences": functional,
-        "identity_differences": identity,
-        "volatile_differences": volatile,
-        "difference_count": len(differences),
+        "status": "functional_difference" if counts["functional"] else "functionally_equivalent",
+        "functional_differences": examples["functional"],
+        "identity_differences": examples["identity"],
+        "volatile_differences": examples["volatile"],
+        "difference_count": total,
+        "difference_counts": counts,
+        "differences_truncated": total > _MAX_DIFFERENCES,
     }
 
 
@@ -186,6 +169,8 @@ def _semantic_item_from_sync_item(kind: ConfigObjectKind, item: dict[str, Any]) 
             "item_id": item_id,
             "sync_status": item.get("status"),
             "semantic_status": comparison["status"],
+            "difference_counts": comparison["difference_counts"],
+            "differences_truncated": comparison["differences_truncated"],
             "functional_differences": comparison["functional_differences"],
             "identity_differences": comparison["identity_differences"],
             "volatile_differences": comparison["volatile_differences"],
@@ -226,7 +211,7 @@ def _semantic_in_sync(sync_result: dict[str, Any], items: list[dict[str, Any]]) 
 def _semantic_warnings(sync_result: dict[str, Any]) -> list[str]:
     warnings: list[str] = [warning for warning in sync_result.get("warnings", []) if isinstance(warning, str)]
     omitted_count = _omitted_item_count(sync_result)
-    if _sync_response_was_truncated(sync_result) and sync_result.get("in_sync") is not True:
+    if omitted_count and sync_result.get("in_sync") is not True:
         warnings.append(
             f"Semantic validation was incomplete because {omitted_count} item result(s) were omitted from the sync response."
         )
@@ -244,6 +229,8 @@ def semantic_validation_from_sync_result(kind: ConfigObjectKind, sync_result: di
     missing_on_source = sum(item["semantic_status"] == "missing_on_source" for item in items)
     missing_on_target = sum(item["semantic_status"] == "missing_on_target" for item in items)
     not_evaluated = sum(item["semantic_status"] == "not_evaluated" for item in items)
+    if not_evaluated:
+        warnings.append(f"Semantic validation was incomplete because {not_evaluated} item(s) lacked comparison payloads.")
     classified_statuses = {
         "functionally_equivalent",
         "functional_difference",
@@ -251,9 +238,10 @@ def semantic_validation_from_sync_result(kind: ConfigObjectKind, sync_result: di
         "missing_on_target",
         "not_evaluated",
     }
+    unavailable = sum(item["semantic_status"] not in classified_statuses for item in items)
     result: dict[str, Any] = {
         **{key: value for key, value in sync_result.items() if key not in {"in_sync", "items", "counts", "warnings"}},
-        "semantic_evaluation_complete": not _sync_response_was_truncated(sync_result),
+        "semantic_evaluation_complete": not (not_evaluated or unavailable or _sync_response_was_truncated(sync_result)),
         "semantic_in_sync": _semantic_in_sync(sync_result, items),
         "semantic_counts": {
             "functionally_equivalent": sum(item["semantic_status"] == "functionally_equivalent" for item in items),
@@ -262,7 +250,7 @@ def semantic_validation_from_sync_result(kind: ConfigObjectKind, sync_result: di
             "missing_on_target": missing_on_target,
             "missing": missing_on_source + missing_on_target,
             "not_evaluated": not_evaluated,
-            "unavailable": sum(item["semantic_status"] not in classified_statuses for item in items),
+            "unavailable": unavailable,
         },
         "items": items,
     }

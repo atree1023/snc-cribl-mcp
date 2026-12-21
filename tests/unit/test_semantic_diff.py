@@ -180,22 +180,42 @@ def test_compare_config_objects_caps_large_dict_diffs() -> None:
 
     result = compare_config_objects("lookups", source, target)
 
-    assert result["difference_count"] == 100
+    assert result["difference_count"] == 101
+    assert result["differences_truncated"] is True
     assert len(result["functional_differences"]) == 100
 
 
 def test_compare_config_objects_caps_large_list_diffs() -> None:
-    """Large list diffs should also stop walking once the cap is reached."""
+    """Large list diffs should return a bounded preview and accurate totals."""
     source = {"values": list(range(101))}
     target = {"values": list(range(101, 202))}
 
     result = compare_config_objects("lookups", source, target)
 
-    assert result["difference_count"] == 100
+    assert result["difference_count"] == 101
+    assert result["differences_truncated"] is True
     assert result["functional_differences"][-1] == {
         "path": "values[99]",
         "reason": "functional configuration",
     }
+
+
+def test_late_functional_difference_survives_identity_and_volatile_preview_limits() -> None:
+    """A change beyond the example limit must still block semantic equivalence."""
+    source = {"routes": [{"id": f"a{i}", "modified": 1} for i in range(150)] + [{"pipeline": "a"}]}
+    target = {"routes": [{"id": f"b{i}", "modified": 2} for i in range(150)] + [{"pipeline": "b"}]}
+    comparison = compare_config_objects("routes", source, target)
+    assert comparison["status"] == "functional_difference"
+    assert comparison["difference_counts"] == {"functional": 1, "identity": 150, "volatile": 150}
+    assert comparison["functional_differences"][0]["path"] == "routes[150].pipeline"
+    assert len(comparison["identity_differences"]) == 99
+    assert comparison["volatile_differences"] == []
+    result = semantic_validation_from_sync_result(
+        "routes", {"in_sync": False, "items": [{"status": "different", "source": source, "target": target}]}
+    )
+    assert result["items"][0]["differences_truncated"] is True
+    assert result["semantic_in_sync"] is False
+    assert result["semantic_evaluation_complete"] is True
 
 
 def test_semantic_validation_from_sync_result_handles_items_without_payloads() -> None:
@@ -215,6 +235,7 @@ def test_semantic_validation_from_sync_result_handles_items_without_payloads() -
     )
 
     assert result["semantic_in_sync"] is False
+    assert result["semantic_evaluation_complete"] is False
     assert result["semantic_counts"] == {
         "functionally_equivalent": 1,
         "functional_difference": 0,

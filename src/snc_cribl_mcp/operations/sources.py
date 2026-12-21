@@ -1,7 +1,7 @@
 """Helpers for listing configured sources across products and groups.
 
 This module handles two types of sources:
-1. Regular sources from `/api/v1/m/{group_id}/system/inputs` (via SDK)
+1. Regular sources from `/api/v1/m/{group_id}/system/inputs` (via the SDK-owned HTTP client)
 2. Collector sources from `/api/v1/m/{group_id}/lib/jobs` (via the SDK collectors API)
 
 Collector sources are saved jobs of type ``collection`` that pull data from
@@ -11,6 +11,7 @@ external systems like S3, REST APIs, databases, and other upstreams.
 import asyncio
 import contextlib
 from collections.abc import Awaitable, Callable, Sequence
+from functools import partial
 from typing import Any, cast
 
 from cribl_control_plane import CriblControlPlane
@@ -25,6 +26,7 @@ from .common import (
     collect_items_via_sdk,
     discover_product_group_ids,
 )
+from .lossless_api import collect_connectors
 
 type CollectorListMethod = Callable[..., Awaitable[Any]]
 
@@ -79,7 +81,7 @@ async def collect_product_sources(
     regular_task = asyncio.create_task(
         collect_items_via_sdk(
             coll_ctx,
-            client.sources.list_async,
+            partial(collect_connectors, client, kind="sources"),
             group_ids=group_ids,
         )
     )

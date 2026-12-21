@@ -204,7 +204,7 @@ The server exposes forty-three MCP tools, and also mirrors the read-oriented dat
 
 #### `get_leader_overview`
 
-Returns a compact operational overview for a configured Cribl leader.
+Returns a compact operational overview for a configured Cribl leader. Source and destination status requests share a limit of eight in flight across Stream and Edge, including additional pages. Retry delays free the slot for other requests.
 
 - **Returns:** JSON containing leader health, Cribl version, Stream/Edge aggregate node counts, active worker groups and Edge fleets with node counts, and source/destination runtime health summaries for groups or fleets with nodes. Transient per-group network failures are retried with bounded backoff; exhaustion returns `transient_error`, retry metadata, and a non-empty exception type instead of a permanent `error` with a blank message.
 
@@ -308,6 +308,8 @@ Queries supported config objects through one bounded read tool: groups, sources,
 
 Semantically compares groups, sources, destinations, pipelines, routes, breakers, lookups, or variables between two configured leaders.
 
+- **Large comparisons** classify every difference in each available pair. `difference_counts` contains the full totals. The preview prioritizes functional changes and shows up to 100 examples per object. `differences_truncated` indicates more examples exist.
+- **Completeness** is reported separately in `semantic_evaluation_complete`. If a response limit removed comparison payloads, check `semantic_counts.not_evaluated` and retry with a smaller selection.
 - **Returns:** Functional validation results that classify differences as blocking functional drift, non-blocking environment identity differences, or volatile metadata differences. Hostnames, endpoint server lists, generated IDs, credential references, and timestamps are reported but do not count as functional drift.
 - **Subset matching:** Use `item_pattern`, `item_regex`, `exclude_item_pattern`, `exclude_item_regex`, and `case_sensitive` to validate selected config IDs without first listing every object.
 
@@ -315,6 +317,9 @@ Semantically compares groups, sources, destinations, pipelines, routes, breakers
 
 Copies groups, sources, destinations, pipelines, routes, breakers, lookups, or variables from one configured leader to another.
 
+- **Group and fleet updates** copy portable settings while preserving target deployment versions, worker counters, lookup deployment state and provisioning details.
+- **Regular sources and destinations** preserve configuration JSON, including explicit nulls and fields absent from the generated SDK. Writes omit response-only status, provenance, warnings and inheritance metadata.
+- **Lookup comparisons** use portable metadata and the SHA-256 digest of the file bytes. A timestamp change alone does not trigger a copy. The tool applies ID filters before downloading files and uses the same comparison for plan review, drift detection and post-copy validation. Returned payloads omit the file contents.
 - **Returns:** Dry-run plans describe would-create, would-update, would-append, skip, unsupported, and failed actions and include a content-addressed `plan_sha256`. Semantically identical targets are skipped without an API write; real updates include bounded added, changed, and removed config-path summaries so YAML key-order normalization cannot hide functional drift. Execution results report the matching `executed_plan_sha256` plus created, updated, appended, skipped, unsupported, and failed items. For group-scoped resources, both responses include the requested selectors and resolved group IDs.
 - **Safe execution:** The tool defaults to `dry_run=true`. Review the plan, then pass its exact `plan_sha256` as `expected_plan_sha256` with `dry_run=false`. Source or target config drift causes execution to stop before any write.
 - **Subset matching:** Use `item_pattern` for wildcard boolean selectors like `oodp-* but not oodp-source-*`, `item_regex` for regex selectors, and the explicit exclude filters to plan or copy only selected IDs.
@@ -345,7 +350,7 @@ Replicates a complete Stream worker group or Edge fleet between configured leade
 
 #### `validate_group_config`
 
-Validates a complete Stream worker group or Edge fleet between configured leaders.
+Validates a complete Stream worker group or Edge fleet between configured leaders. Each validation resolves the source and target selectors once and reuses them across content sections. A later validation or copy resolves them again.
 
 - **Returns:** JSON with group/fleet setting status and per-section sync status for variables, event breakers, lookups, destinations, pipelines, sources, and routes.
 
@@ -497,6 +502,7 @@ Reports Git and deployment state for one or all Stream worker groups and Edge fl
 
 Shows the configuration diff for one Stream worker group or Edge fleet/subfleet.
 
+- **File selection** matches either side of a rename. The diff, summary, pages and `diff_sha256` include only matching files. The separate `pending_diff_sha256` still covers every pending group change.
 - **Baselines:** `compare_to="deployed"` validates the complete pending deployment against the active `configVersion`; `compare_to="head"` shows only uncommitted changes.
 - **Returns:** A bounded diff plus hashes and summaries of the complete diff. `diff_line_limit` is enforced locally across all returned hunk lines, even if Cribl ignores its own limit. `diff_page` reports truncation, total/returned lines, and `next_line_offset`; pass that offset as `line_offset` to continue with the same baseline and filename. Check `diff_sha256` between pages to detect drift.
 - **Size limits:** Diff pages also cap serialized content at 256 KB and 100 files, and clip exceptionally long strings with `content_truncated=true`. `diff_line_limit=0` removes only the line cap. Use `filename` to narrow large file sets. `upstream_truncated=true` means Cribl did not return a complete diff.
@@ -506,9 +512,13 @@ Shows the configuration diff for one Stream worker group or Edge fleet/subfleet.
 Shows a Leader-scoped file diff, defaulting to `local/cribl/groups.yml`, which records deployed group/fleet versions.
 Use it when a plan is blocked by pre-existing Leader deployment metadata, or set `filename` to inspect another Leader file before committing it. It uses the same local line/byte limits and `line_offset` continuation as `get_group_git_diff`.
 
+The tool checks the full status for the requested file. For a default-only fleet mapping that has no pending file, it checks the full Leader diff and returns only exact path matches. Missing or incomplete evidence blocks a mapping receipt. After a mapping write, the manifest also requires a reviewable change to `local/cribl/fleet-mappings.yml`.
+
 #### `get_config_deployment_job`
 
 Waits for or inspects an asynchronous manifest replication, commit, deploy, or Git push execution.
+
+Jobs use the configured Leader name for scheduling and target detail. Omitting the server selects the first configured Leader. Alternate capitalization selects the same job queue. Independent Leaders can run concurrently.
 
 - **Check interval:** With `job_id`, waits up to `[defaults].job_poll_interval_seconds` (60 seconds by default), returning early when the job finishes or fails. `SNC_CRIBL_JOB_POLL_INTERVAL_SECONDS` overrides the setting; per-call `wait_seconds` overrides both (0-300 seconds). Use `wait_seconds=0` for an immediate snapshot. Cancellation or a wait timeout does not cancel the mutation. Set the MCP client's tool timeout above the chosen wait. There is no need for a separate ten-second polling loop.
 
@@ -595,7 +605,8 @@ snc-cribl-mcp/
 │   │   ├── sources.py        # Source collection helpers
 │   │   ├── destinations.py   # Destination collection helpers
 │   │   ├── pipelines.py      # Pipeline collection helpers
-│   │   ├── pipeline_api.py   # Lossless pipeline JSON transport
+│   │   ├── lossless_api.py   # Paginated JSON transport for pipelines and regular connectors
+│   │   ├── pipeline_api.py   # Group and Pack pipeline adapter
 │   │   ├── routes.py         # Route collection helpers
 │   │   ├── breakers.py       # Event breaker collection helpers
 │   │   ├── lookups.py        # Lookup collection helpers
@@ -614,7 +625,7 @@ snc-cribl-mcp/
 │   │   ├── system_settings.py # Global system setting sync helpers
 │   │   ├── packs.py          # Top-level Pack management helpers
 │   │   ├── config_objects.py # Consolidated config object response shaping
-│   │   ├── resource_actions.py  # Context-free CRUD helpers over the SDK
+│   │   ├── resource_actions.py  # Context-free SDK and HTTP resource operations
 │   │   ├── semantic_diff.py  # Functional vs environment identity comparison
 │   │   ├── sync.py           # Cross-leader copy and validation helpers
 │   │   └── validation_errors.py  # SDK validation error handling
@@ -664,9 +675,11 @@ ignores `uv.lock`, `uv sync` resolves compatible newer releases unless a local l
 already exists.
 Generated SDK minor versions need contract and live-tool validation before adoption.
 
-Pipeline reads and writes preserve raw JSON through the SDK-owned HTTP client because
-SDK 0.14–0.15 have incomplete function schemas that can silently discard configuration.
-This also covers Pack pipeline inspection and follows pagination to exhaustion.
+Group and Pack pipeline reads, pipeline writes and regular group source and destination
+operations use the SDK-owned HTTP client and preserve raw JSON. SDK 0.14–0.15 omit some
+pipeline function settings. SDK 0.15 also omits OpenTelemetry input and Cribl Lake output
+fields. Collection reads follow pagination to exhaustion. Saved collector jobs and Pack
+source and destination reads still use their SDK methods.
 
 ### Running Tests
 
