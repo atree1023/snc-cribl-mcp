@@ -69,8 +69,8 @@ The server handles authentication with bearer tokens, manages token refresh auto
   - Run reviewed mutations as non-blocking jobs so status and diff tools remain responsive during long deployments.
   - Persist jobs, progress, per-target failure detail, plans, and receipts in SQLite so interrupted manifest work can resume after restart.
   - Keep review and execution responses bounded with one capped changed-path preview, complete drift digests, and compact final results.
-- **Typed Pipeline Models**: 41 Pydantic models for pipeline function configurations (eval, mask, sampling, regex_extract, etc.) with full type safety.
-- **Typed Collector Models**: 9 Pydantic models for collector source configurations (S3, REST, database, Splunk, Azure Blob, GCS, filesystem, script, health check) with full type safety.
+- **Strict Schema Models**: Strict (`extra="forbid"`) Pydantic models for YAML configuration manifests and Edge fleet declarations (`config_manifest.py`, `edge_fleet.py`), paired with shared JSON typing and canonical digest helpers (`json_types.py`).
+- **Lossless JSON Transport**: Paginated raw-JSON transport (`lossless_api.py`, `pipeline_api.py`) for pipelines and regular group sources and destinations that preserves arbitrary fields and explicit `null` values omitted by generated SDK models.
 - **Graceful Error Handling**: SDK validation errors return structured, user-friendly responses with actionable guidance instead of crashing. Repeated errors with the same field and cause are collapsed into one counted entry.
 - **Robust Authentication**: Automatic token management and refresh for customer-managed deployments.
 - **FastMCP Integration**: Built with [FastMCP 4.x](https://gofastmcp.com) for easy integration with Claude and other AI assistants.
@@ -593,12 +593,14 @@ Add this server to your Claude desktop app configuration. Use an absolute path t
 ```text
 snc-cribl-mcp/
 ├── src/snc_cribl_mcp/     # Main package (src-layout)
-│   ├── client/           # Cribl client and token management
+│   ├── client/           # Cribl client, HTTP pooling, and token management
 │   │   ├── cribl_client.py   # Control plane client factory
+│   │   ├── http_pool.py      # Shared event-loop-scoped httpx.AsyncClient pool
 │   │   └── token_manager.py  # Bearer token lifecycle management
-│   ├── models/           # Pydantic models for Cribl data structures
+│   ├── models/           # Strict Pydantic models and JSON helpers
 │   │   ├── config_manifest.py  # Strict models and safe manifest loading
-│   │   └── edge_fleet.py     # Typed creation fields for Edge fleets and subfleets
+│   │   ├── edge_fleet.py     # Typed creation fields for Edge fleets and subfleets
+│   │   └── json_types.py     # Shared JsonValue type and canonical JSON digest helper
 │   ├── operations/       # Core business logic
 │   │   ├── common.py         # Shared utilities and generic collectors
 │   │   ├── groups.py         # Group collection and serialization
@@ -723,7 +725,7 @@ pytest callbacks, and existing workflow orchestration complexity.
 during `uv run pytest`. Using only the Python standard library `ast` and `tomllib` modules,
 it walks `src/snc_cribl_mcp/` starting from the `[project.scripts]` entry point in
 `pyproject.toml` (`snc_cribl_mcp.server:main`) without importing `tests/`. Any new orphaned
-module or unreachable top-level function, class, or type alias fails the test with its
+module or unreachable top-level function, class, type alias, or variable fails the test with its
 repo-relative path, line number, and fully qualified symbol name—even if a unit test imports
 it.
 
