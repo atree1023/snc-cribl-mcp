@@ -12,6 +12,7 @@ import pytest
 from cribl_control_plane.models.productscore import ProductsCore
 from cribl_control_plane.models.security import Security
 from fastmcp import Client, Context, FastMCP
+from pytest_httpx import HTTPXMock
 
 from snc_cribl_mcp.config import CriblConfig
 from snc_cribl_mcp.operations import packs as packs_ops
@@ -237,15 +238,19 @@ async def test_pack_mutation_tools_forward_arguments(
     deps: SimpleNamespace,
     mock_ctx: Context,
     tmp_path: Path,
+    httpx_mock: HTTPXMock,
 ) -> None:
-    """Mutating Pack tools should forward validated tool arguments to the SDK operations."""
+    """Mutating Pack tools should forward validated tool arguments and stage allowlisted https:// archives."""
     pack_file = tmp_path / "uploaded.crbl"
     pack_file.write_bytes(b"pack")
+    remote_url = "https://example.com/cribl-duo.crbl"
+    httpx_mock.add_response(url=remote_url, content=b"remote-pack-bytes")
     deps.config = CriblConfig(
         url="https://cribl.example.com/api/v1",
         username="user",
         password="pass",
         allow_custom_pack_functions=True,
+        allowed_pack_source_hosts=("example.com",),
     )
     deps.resolve_config.return_value = deps.config
     app = _FakeApp()
@@ -256,7 +261,7 @@ async def test_pack_mutation_tools_forward_arguments(
     update_result = await app.tools["update_pack"](
         mock_ctx,
         pack_id="cribl-duo",
-        source="https://example.com/cribl-duo.crbl",
+        source=remote_url,
         allow_custom_functions=True,
     )
     delete_result = await app.tools["delete_pack"](mock_ctx, pack_id="cribl-duo")
@@ -265,10 +270,10 @@ async def test_pack_mutation_tools_forward_arguments(
         request={"source": "uploaded.crbl", "allow_custom_functions": False},
         timeout_ms=10000,
     )
-    deps.client.packs.upload_async.assert_awaited_once()
+    assert deps.client.packs.upload_async.await_count == 2
     deps.client.packs.update_async.assert_awaited_once_with(
         id="cribl-duo",
-        source="https://example.com/cribl-duo.crbl",
+        source="uploaded.crbl",
         allow_custom_functions=True,
         timeout_ms=10000,
     )
@@ -283,13 +288,17 @@ async def test_pack_mutation_tools_forward_arguments(
 async def test_pack_mutation_tools_support_distributed_group_scope(
     deps: SimpleNamespace,
     mock_ctx: Context,
+    httpx_mock: HTTPXMock,
 ) -> None:
     """Mutating Pack tools should forward resolved group-scoped server URLs."""
+    remote_url = "https://example.com/cribl-duo.crbl"
+    httpx_mock.add_response(url=remote_url, content=b"remote-pack-bytes")
     deps.config = CriblConfig(
         url="https://cribl.example.com/api/v1",
         username="user",
         password="pass",
         allow_custom_pack_functions=True,
+        allowed_pack_source_hosts=("example.com",),
     )
     deps.resolve_config.return_value = deps.config
     app = _FakeApp()
@@ -298,7 +307,7 @@ async def test_pack_mutation_tools_support_distributed_group_scope(
     update_result = await app.tools["update_pack"](
         mock_ctx,
         pack_id="cribl-duo",
-        source="https://example.com/cribl-duo.crbl",
+        source=remote_url,
         product="stream",
         group="Main Workers",
         allow_custom_functions=True,
@@ -313,9 +322,15 @@ async def test_pack_mutation_tools_support_distributed_group_scope(
     assert deps.client.groups.list_async.await_count == 2
     for await_args in deps.client.groups.list_async.await_args_list:
         assert await_args.kwargs == {"product": ProductsCore.STREAM, "timeout_ms": 10000}
+    deps.client.packs.upload_async.assert_awaited_once_with(
+        filename="cribl-duo.crbl",
+        request_body=b"remote-pack-bytes",
+        timeout_ms=10000,
+        server_url="https://cribl.example.com/api/v1/m/worker-main",
+    )
     deps.client.packs.update_async.assert_awaited_once_with(
         id="cribl-duo",
-        source="https://example.com/cribl-duo.crbl",
+        source="uploaded.crbl",
         allow_custom_functions=True,
         timeout_ms=10000,
         server_url="https://cribl.example.com/api/v1/m/worker-main",
@@ -401,6 +416,8 @@ async def test_pack_tool_descriptions_document_enforced_source_and_custom_functi
         description = app.descriptions[name]
         assert "https://" in description
         assert "git+https://" in description
+        assert "allowed_pack_source_hosts" in description
+        assert "upload_pack" in description
         assert "allow_custom_pack_functions = true" in description
 
 
@@ -408,7 +425,7 @@ async def test_pack_tool_descriptions_document_enforced_source_and_custom_functi
 async def test_install_and_update_pack_reject_disallowed_sources_without_contacting_leader(
     deps: SimpleNamespace,
 ) -> None:
-    """Disallowed Pack sources and custom functions must return validation_error with zero leader requests."""
+    """Disallowed and unallowlisted remote Pack sources must return validation_error with zero leader requests."""
     app = FastMCP("test-packs")
     register_pack_tools(app, deps=deps)
 
@@ -439,6 +456,28 @@ async def test_install_and_update_pack_reject_disallowed_sources_without_contact
                 "request": {"source": "https://127.0.0.1:9999/inert-pack.crbl"},
             },
         )
+        unallowlisted_install_result = await client.call_tool(
+            "install_pack",
+            {
+                "server": "local",
+                "request": {"id": "demo-pack", "source": "https://rebind.example.test/redirect-to-internal.crbl"},
+            },
+        )
+        unallowlisted_update_result = await client.call_tool(
+            "update_pack",
+            {
+                "server": "local",
+                "pack_id": "demo-pack",
+                "source": "https://rebind.example.test/redirect-to-internal.crbl",
+            },
+        )
+        unallowlisted_git_result = await client.call_tool(
+            "install_pack",
+            {
+                "server": "local",
+                "request": {"source": "git+https://github.com/criblpacks/cribl-duo-rest-io"},
+            },
+        )
         custom_fn_result = await client.call_tool(
             "install_pack",
             {
@@ -450,8 +489,58 @@ async def test_install_and_update_pack_reject_disallowed_sources_without_contact
     assert cast("dict[str, Any]", install_result.data)["install"]["status"] == "validation_error"
     assert cast("dict[str, Any]", update_result.data)["update"]["status"] == "validation_error"
     assert cast("dict[str, Any]", loopback_result.data)["install"]["status"] == "validation_error"
+    assert cast("dict[str, Any]", unallowlisted_install_result.data)["install"]["status"] == "validation_error"
+    assert cast("dict[str, Any]", unallowlisted_update_result.data)["update"]["status"] == "validation_error"
+    assert cast("dict[str, Any]", unallowlisted_git_result.data)["install"]["status"] == "validation_error"
     assert cast("dict[str, Any]", custom_fn_result.data)["install"]["status"] == "validation_error"
     deps.token_manager.get_security.assert_not_awaited()
     deps.create_cp.assert_not_called()
+    deps.client.packs.upload_async.assert_not_awaited()
+    deps.client.packs.install_async.assert_not_awaited()
+    deps.client.packs.update_async.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_install_and_update_pack_block_redirects_from_allowlisted_hosts(
+    deps: SimpleNamespace,
+    httpx_mock: HTTPXMock,
+) -> None:
+    """Allowlisted https:// Pack sources that return HTTP 30x redirects must return validation_error."""
+    redirect_url = "https://artifacts.internal.local/redirect-to-internal.crbl"
+    httpx_mock.add_response(
+        url=redirect_url,
+        status_code=302,
+        headers={"Location": "http://169.254.169.254/latest/meta-data/"},
+    )
+    httpx_mock.add_response(
+        url=redirect_url,
+        status_code=302,
+        headers={"Location": "http://169.254.169.254/latest/meta-data/"},
+    )
+    deps.config = CriblConfig(
+        url="https://cribl.example.com/api/v1",
+        username="user",
+        password="pass",
+        allowed_pack_source_hosts=("artifacts.internal.local",),
+    )
+    deps.resolve_config.return_value = deps.config
+    app = FastMCP("test-packs-redirect")
+    register_pack_tools(app, deps=deps)
+
+    async with Client(app) as client:
+        install_result = await client.call_tool(
+            "install_pack",
+            {"server": "local", "request": {"id": "demo-pack", "source": redirect_url}},
+        )
+        update_result = await client.call_tool(
+            "update_pack",
+            {"server": "local", "pack_id": "demo-pack", "source": redirect_url},
+        )
+
+    assert cast("dict[str, Any]", install_result.data)["install"]["status"] == "validation_error"
+    assert "redirect" in cast("dict[str, Any]", install_result.data)["install"]["message"]
+    assert cast("dict[str, Any]", update_result.data)["update"]["status"] == "validation_error"
+    assert "redirect" in cast("dict[str, Any]", update_result.data)["update"]["message"]
+    deps.client.packs.upload_async.assert_not_awaited()
     deps.client.packs.install_async.assert_not_awaited()
     deps.client.packs.update_async.assert_not_awaited()

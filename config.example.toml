@@ -17,8 +17,9 @@ manifest_root = "manifests"
 # Pack install/upgrade security policy (can also be overridden per server).
 # Custom JavaScript functions in Packs are disabled by default.
 # allow_custom_pack_functions = false
-# Optional allowlist of internal hostnames, *.domain wildcards, IPs, or CIDRs
-# permitted for https:// and git+https:// Pack sources.
+# Remote https:// and git+https:// Pack source URLs are denied by default; use
+# upload_pack as the default safe path. Configure allowed_pack_source_hosts with
+# explicit hostnames, *.domain wildcards, IPs, or CIDRs to permit remote sources.
 # allowed_pack_source_hosts = ["artifacts.internal.example", "10.20.0.0/16"]
 
 

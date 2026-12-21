@@ -278,9 +278,11 @@ def register(app: FastMCP, *, deps: SimpleNamespace) -> None:  # ruff: ignore[co
         name="install_pack",
         description=(
             "Install a Cribl Pack. Pass the SDK Pack request body as JSON, such as an id for an empty Pack, "
-            "an https:// or git+https:// remote URL pointing to a public host (or an operator-allowlisted host "
-            "in config.toml), or an uploaded source identifier returned by upload_pack. Disallowed schemes, "
-            "embedded credentials, and non-public IP ranges are rejected. allowCustomFunctions defaults to false "
+            "an uploaded source identifier returned by upload_pack (the default safe path), or an https:// / "
+            "git+https:// remote URL whose host is explicitly allowlisted in allowed_pack_source_hosts in "
+            "config.toml. Remote URLs are rejected by default unless allowlisted; allowlisted https:// Pack "
+            "archives are fetched on the MCP server (without following redirects) and uploaded before install. "
+            "Disallowed schemes and embedded credentials are rejected. allowCustomFunctions defaults to false "
             "and true is rejected unless allow_custom_pack_functions = true is configured in config.toml. "
             f"{_PACK_SCOPE_DESCRIPTION}"
         ),
@@ -376,9 +378,11 @@ def register(app: FastMCP, *, deps: SimpleNamespace) -> None:  # ruff: ignore[co
     @app.tool(
         name="update_pack",
         description=(
-            "Upgrade an installed Cribl Pack from a validated https:// or git+https:// URL pointing to a public "
-            "host (or an operator-allowlisted host in config.toml), or an uploaded source identifier returned by "
-            "upload_pack. Disallowed schemes, embedded credentials, and non-public IP ranges are rejected. "
+            "Upgrade an installed Cribl Pack from an uploaded source identifier returned by upload_pack (the "
+            "default safe path), or an https:// / git+https:// remote URL whose host is explicitly allowlisted "
+            "in allowed_pack_source_hosts in config.toml. Remote URLs are rejected by default unless allowlisted; "
+            "allowlisted https:// Pack archives are fetched on the MCP server (without following redirects) and "
+            "uploaded before upgrade. Disallowed schemes and embedded credentials are rejected. "
             "allow_custom_functions defaults to false and true is rejected unless allow_custom_pack_functions = true "
             f"is configured in config.toml. {_PACK_SCOPE_DESCRIPTION}"
         ),
