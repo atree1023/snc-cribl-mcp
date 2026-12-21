@@ -146,28 +146,15 @@ def _parse_error_location(loc: tuple[str | int, ...]) -> ParsedErrorLocation:
     )
 
 
-def _extract_object_info(body: str | None, index: int) -> tuple[str | None, str | None]:
-    """Extract object ID and type from the response body.
-
-    Args:
-        body: The raw JSON response body.
-        index: The index of the object in the items array.
-
-    Returns:
-        Tuple of (object_id, object_type) or (None, None) if not found.
-
-    """
-    item = _extract_item(body, index)
-    if item is not None:
-        obj_id = item.get("id") or item.get("name") or item.get("_id")
-        obj_type = item.get("type")
-        return str(obj_id) if obj_id else None, str(obj_type) if obj_type else None
-
-    return None, None
+class _Unset:
+    """Sentinel type for omitted pre-parsed item arguments."""
 
 
-def _extract_item(body: str | None, index: int) -> dict[str, Any] | None:
-    """Extract an object entry from a counted response body."""
+_UNSET = _Unset()
+
+
+def _parse_response_items(body: str | None) -> list[object] | None:
+    """Parse a counted response body once and return its items list."""
     if not body:
         return None
 
@@ -178,16 +165,53 @@ def _extract_item(body: str | None, index: int) -> dict[str, Any] | None:
 
     if not isinstance(data, dict):
         return None
+
     payload = cast("dict[str, Any]", data)
-    items = cast("object", payload.get("items", []))
+    items = cast("object", payload.get("items"))
     if not isinstance(items, list):
         return None
-    typed_items = cast("list[object]", items)
-    if not 0 <= index < len(typed_items):
+
+    return cast("list[object]", items)
+
+
+def _get_item_at_index(items: list[object] | None, index: int) -> dict[str, Any] | None:
+    """Return the dictionary item at ``index`` if present and valid."""
+    if items is None or not 0 <= index < len(items):
         return None
 
-    item = typed_items[index]
+    item = items[index]
     return cast("dict[str, Any]", item) if isinstance(item, dict) else None
+
+
+def _extract_object_info(
+    body: str | None,
+    index: int,
+    *,
+    item: dict[str, Any] | _Unset | None = _UNSET,
+) -> tuple[str | None, str | None]:
+    """Extract object ID and type from the response body or a pre-parsed item.
+
+    Args:
+        body: The raw JSON response body.
+        index: The index of the object in the items array.
+        item: Optional pre-parsed item dictionary to avoid re-parsing ``body``.
+
+    Returns:
+        Tuple of (object_id, object_type) or (None, None) if not found.
+
+    """
+    resolved_item = _extract_item(body, index) if isinstance(item, _Unset) else item
+    if resolved_item is not None:
+        obj_id = resolved_item.get("id") or resolved_item.get("name") or resolved_item.get("_id")
+        obj_type = resolved_item.get("type")
+        return str(obj_id) if obj_id else None, str(obj_type) if obj_type else None
+
+    return None, None
+
+
+def _extract_item(body: str | None, index: int) -> dict[str, Any] | None:
+    """Extract an object entry from a counted response body."""
+    return _get_item_at_index(_parse_response_items(body), index)
 
 
 def _extract_field_value(
@@ -195,24 +219,27 @@ def _extract_field_value(
     index: int,
     type_field: str | None,
     field_path: list[str],
+    *,
+    item: dict[str, Any] | _Unset | None = _UNSET,
 ) -> JsonValue:
-    """Extract the actual field value from the response body.
+    """Extract the actual field value from the response body or a pre-parsed item.
 
     Args:
         body: The raw JSON response body.
         index: The index of the object in the items array.
         type_field: The type-specific field name (e.g., "tcpjson").
         field_path: The path to the field within the type-specific object.
+        item: Optional pre-parsed item dictionary to avoid re-parsing ``body``.
 
     Returns:
         The field value or None if not found.
 
     """
-    item = _extract_item(body, index)
-    if item is None:
+    resolved_item = _extract_item(body, index) if isinstance(item, _Unset) else item
+    if resolved_item is None:
         return None
     try:
-        current: JsonValue = item.get(type_field) if type_field and type_field in item else item
+        current: JsonValue = resolved_item.get(type_field) if type_field and type_field in resolved_item else resolved_item
 
         # Navigate the field path, stopping one level before the error field
         path_to_navigate = field_path[:-1] if field_path else []
@@ -226,7 +253,7 @@ def _extract_field_value(
                 current = None
             if current is None:
                 break
-    except json.JSONDecodeError, KeyError, TypeError, IndexError, ValueError:
+    except KeyError, TypeError, IndexError, ValueError:
         return None
     else:
         return current
@@ -406,6 +433,7 @@ def format_validation_error_response(
         A dictionary with the error response.
 
     """
+    parsed_items = _parse_response_items(body) if body and validation_errors else None
     occurrences: list[
         tuple[
             ValidationErrorDetails,
@@ -421,12 +449,17 @@ def format_validation_error_response(
 
         object_id: str | None = None
         object_type: str | None = None
-        if loc.object_index is not None:
-            object_id, object_type = _extract_object_info(body, loc.object_index)
-
         field_value: JsonValue = None
         if loc.object_index is not None:
-            field_value = _extract_field_value(body, loc.object_index, loc.object_type_field, loc.field_path)
+            item = _get_item_at_index(parsed_items, loc.object_index)
+            object_id, object_type = _extract_object_info(body, loc.object_index, item=item)
+            field_value = _extract_field_value(
+                body,
+                loc.object_index,
+                loc.object_type_field,
+                loc.field_path,
+                item=item,
+            )
 
         msg_ctx = ErrorMessageContext(
             resource_type=resource_type,
