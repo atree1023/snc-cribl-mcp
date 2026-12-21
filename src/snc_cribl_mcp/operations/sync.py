@@ -679,22 +679,6 @@ def _copy_plan_snapshot(kind: ResourceKind, item: dict[str, Any]) -> dict[str, A
     return _canonical_compare_payload(kind, item)
 
 
-async def _bounded_map[T, R](
-    values: Iterable[T],
-    *,
-    concurrency: int,
-    operation: Callable[[T], Awaitable[R]],
-) -> list[R]:
-    """Run an async operation over values with bounded concurrency, preserving input order."""
-    semaphore = asyncio.Semaphore(concurrency)
-
-    async def _one(value: T) -> R:
-        async with semaphore:
-            return await operation(value)
-
-    return list(await asyncio.gather(*(_one(value) for value in values)))
-
-
 async def _list_scope_items(
     resolved: ResolvedControlPlane,
     kind: ResourceKind,
@@ -1366,10 +1350,9 @@ async def copy_resource_config(  # ruff: ignore[complex-structure, too-many-bran
                 from_list=item_id is None,
             )
 
-        item_results = await _bounded_map(
-            inspections,
-            concurrency=_DEFAULT_COPY_CONCURRENCY,
-            operation=_execute_one,
+        item_results = await gather_bounded(
+            (_execute_one(inspection) for inspection in inspections),
+            max_concurrency=_DEFAULT_COPY_CONCURRENCY,
         )
 
         successful_results = [result for result in item_results if result.get("action") in {"appended", "created", "updated"}]

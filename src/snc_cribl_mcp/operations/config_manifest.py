@@ -12,7 +12,7 @@ from ..models.config_manifest import ConfigManifest, DriftPolicy, LoadedConfigMa
 from ..models.edge_fleet import ordered_fleets
 from ..models.json_types import canonical_json_digest
 from . import edge_provisioning as edge
-from .common import build_bounded_error_payload
+from .common import build_bounded_error_payload, gather_bounded
 from .manifest_state import ManifestStateStore
 from .resource_actions import (
     ResourceKind,
@@ -456,22 +456,19 @@ async def _bounded_map(
     operation: Callable[[str], Awaitable[dict[str, Any]]],
     progress_callback: MapProgressCallback | None = None,
 ) -> list[dict[str, Any]]:
-    semaphore = asyncio.Semaphore(concurrency)
-
     async def _one(value: str) -> dict[str, Any]:
-        async with semaphore:
-            if progress_callback is not None:
-                await progress_callback("started", value, None)
-            try:
-                result = await operation(value)
-            except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - aggregate operations preserve partial target results
-                body = {"server": value, "blocked_reasons": [str(exc)], "error": build_bounded_error_payload(exc)}
-                result = {**body, "target_plan_sha256": canonical_json_digest(body)}
-            if progress_callback is not None:
-                await progress_callback("completed", value, result)
-            return result
+        if progress_callback is not None:
+            await progress_callback("started", value, None)
+        try:
+            result = await operation(value)
+        except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - aggregate operations preserve partial target results
+            body = {"server": value, "blocked_reasons": [str(exc)], "error": build_bounded_error_payload(exc)}
+            result = {**body, "target_plan_sha256": canonical_json_digest(body)}
+        if progress_callback is not None:
+            await progress_callback("completed", value, result)
+        return result
 
-    return list(await asyncio.gather(*(_one(value) for value in values)))
+    return await gather_bounded((_one(value) for value in values), max_concurrency=concurrency)
 
 
 async def collect_manifest_git_status(
