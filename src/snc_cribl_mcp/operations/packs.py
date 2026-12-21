@@ -18,6 +18,7 @@ from cribl_control_plane.models.security import Security
 
 from .common import (
     HTTP_NOT_FOUND,
+    GroupMatchField,
     build_unavailable_result,
     coerce_cursor,
     coerce_limit,
@@ -31,7 +32,9 @@ from .common import (
     get_group_url,
     is_counted_sdk_response,
     list_groups_minimal,
+    normalize_group_text,
     optional_str,
+    select_group_match,
     serialize_model,
     unwrap_sdk_response,
     validate_path_segment,
@@ -40,7 +43,6 @@ from .config_objects import ConfigObjectKind, extract_config_object_refs
 from .pipeline_api import request_pipelines
 from .validation_errors import format_response_validation_error
 
-type GroupMatchField = Literal["description", "id", "name"]
 type PackObjectDetail = Literal["summary", "refs", "full"]
 type PackObjectKind = Literal[
     "destinations",
@@ -1022,59 +1024,6 @@ def _resolve_pack_file(file_path: str | Path) -> Path:
     return path
 
 
-def _normalize_group_text(value: object) -> str | None:
-    """Normalize group metadata values into comparable strings."""
-    if value is None:
-        return None
-    text = str(value).strip()
-    return text or None
-
-
-def _matching_groups(
-    groups: list[dict[str, Any]],
-    *,
-    selector: str,
-    field: GroupMatchField,
-    case_sensitive: bool,
-) -> list[dict[str, Any]]:
-    """Return all groups whose selected field matches the selector."""
-    expected = selector if case_sensitive else selector.casefold()
-    matches: list[dict[str, Any]] = []
-    for group in groups:
-        actual = _normalize_group_text(group.get(field))
-        if actual is None:
-            continue
-        candidate = actual if case_sensitive else actual.casefold()
-        if candidate == expected:
-            matches.append(group)
-    return matches
-
-
-def _select_group_match(
-    groups: list[dict[str, Any]],
-    *,
-    selector: str,
-    product: ProductsCore,
-) -> tuple[dict[str, Any], GroupMatchField] | None:
-    """Find the best matching distributed group by id, name, or description."""
-    # Prefer exact/case-sensitive matches before broader case-insensitive matches.
-    # Within each pass, stable identifiers intentionally win over display metadata.
-    for case_sensitive in (True, False):
-        for match_field in ("id", "name", "description"):
-            matches = _matching_groups(
-                groups,
-                selector=selector,
-                field=match_field,
-                case_sensitive=case_sensitive,
-            )
-            if len(matches) == 1:
-                return matches[0], match_field
-            if len(matches) > 1:
-                msg = f"Group selector '{selector}' matched multiple {product.value} groups by {match_field}."
-                raise ValueError(msg)
-    return None
-
-
 async def resolve_pack_group_scope(
     client: CriblControlPlane,
     *,
@@ -1089,7 +1038,7 @@ async def resolve_pack_group_scope(
         raise ValueError(msg)
 
     groups = await list_groups_minimal(client, product=product, timeout_ms=timeout_ms)
-    matched = _select_group_match(groups, selector=normalized_group, product=product)
+    matched = select_group_match(groups, selector=normalized_group, product=product)
     if matched is None:
         msg = f"Could not resolve group selector '{normalized_group}' for product '{product.value}'."
         raise ValueError(msg)
@@ -1105,8 +1054,8 @@ async def resolve_pack_group_scope(
         group_selector=normalized_group,
         group_id=group_id,
         matched_by=matched_by,
-        group_name=_normalize_group_text(matched_group.get("name")),
-        group_description=_normalize_group_text(matched_group.get("description")),
+        group_name=normalize_group_text(matched_group.get("name")),
+        group_description=normalize_group_text(matched_group.get("description")),
         server_url=get_group_url(client, group_id),
     )
 

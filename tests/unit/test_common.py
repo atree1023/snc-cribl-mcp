@@ -30,7 +30,10 @@ from snc_cribl_mcp.operations.common import (
     get_group_url,
     handle_product_unavailable,
     list_groups_minimal,
+    match_groups,
+    normalize_group_text,
     select_group_ids,
+    select_group_match,
     serialize_model,
 )
 
@@ -206,6 +209,87 @@ class TestExtractGroupId:
         """Malformed IDs must not become group scope URL components."""
         assert extract_group_id({"id": invalid_id, "groupId": invalid_id}) is None
         assert extract_group_id({"id": invalid_id, "groupId": "fallback"}) == "fallback"
+
+
+class TestGroupSelectorMatching:
+    """Tests for shared group selector normalization and two-pass matching."""
+
+    def test_normalize_group_text_strips_and_handles_empty(self) -> None:
+        """normalize_group_text strips whitespace and collapses blank/None to None."""
+        assert normalize_group_text(None) is None
+        assert normalize_group_text("") is None
+        assert normalize_group_text("   ") is None
+        assert normalize_group_text("  Default  ") == "Default"
+        assert normalize_group_text(42) == "42"
+
+    def test_match_groups_respects_case_sensitivity_and_skips_missing(self) -> None:
+        """match_groups filters by normalized field value with optional case folding."""
+        groups: list[dict[str, Any]] = [
+            {"id": "one", "name": None},
+            {"id": "two", "name": "   "},
+            {"id": "three", "name": "Default"},
+            {"id": "four", "name": "default"},
+        ]
+
+        assert match_groups(groups, selector="Default", field="name", case_sensitive=True) == [groups[2]]
+        assert match_groups(groups, selector="DEFAULT", field="name", case_sensitive=False) == [groups[2], groups[3]]
+
+    def test_select_group_match_prefers_case_sensitive_over_case_insensitive(self) -> None:
+        """Exact case-sensitive matches win before case-insensitive fallback."""
+        groups: list[dict[str, Any]] = [
+            {"id": "default", "name": "Lowercase"},
+            {"id": "Default", "name": "Mixed Case"},
+        ]
+
+        matched = select_group_match(groups, selector="Default", product=ProductsCore.STREAM)
+        assert matched == (groups[1], "id")
+
+    def test_select_group_match_prefers_id_then_name_then_description(self) -> None:
+        """Field precedence is id > name > description within each case-sensitivity pass."""
+        by_id = {"id": "prod", "name": "Other", "description": "Other"}
+        by_name = {"id": "g-name", "name": "prod", "description": "Other"}
+        by_desc = {"id": "g-desc", "name": "Other", "description": "prod"}
+
+        assert select_group_match([by_desc, by_name, by_id], selector="prod", product=ProductsCore.STREAM) == (by_id, "id")
+        assert select_group_match([by_desc, by_name], selector="prod", product=ProductsCore.STREAM) == (by_name, "name")
+        assert select_group_match([by_desc], selector="prod", product=ProductsCore.STREAM) == (by_desc, "description")
+
+        # Case-sensitive description beats case-insensitive id
+        exact_desc = {"id": "g-exact", "name": "Other", "description": "Prod"}
+        folded_id = {"id": "prod", "name": "Other", "description": "Other"}
+        assert select_group_match([folded_id, exact_desc], selector="Prod", product=ProductsCore.STREAM) == (
+            exact_desc,
+            "description",
+        )
+
+    def test_select_group_match_returns_none_on_miss(self) -> None:
+        """Returns None when no group matches in either pass."""
+        groups: list[dict[str, Any]] = [{"id": "default", "name": "Default", "description": "Primary"}]
+        assert select_group_match(groups, selector="nonexistent", product=ProductsCore.EDGE) is None
+
+    def test_select_group_match_raises_exact_ambiguity_messages(self) -> None:
+        """Ambiguity ValueError matches packs.py when server_name is None and sync.py when provided."""
+        duplicate_groups: list[dict[str, Any]] = [
+            {"id": "one", "description": "Shared"},
+            {"id": "two", "description": "Shared"},
+        ]
+
+        with pytest.raises(
+            ValueError,
+            match=r"^Group selector 'Shared' matched multiple edge groups by description\.$",
+        ):
+            select_group_match(duplicate_groups, selector="Shared", product=ProductsCore.EDGE)
+
+        with pytest.raises(
+            ValueError,
+            match=r"^Group selector 'Shared' matched multiple groups by description on server 'leader-a' for product 'edge'\.$",
+        ):
+            select_group_match(
+                duplicate_groups,
+                selector="Shared",
+                product=ProductsCore.EDGE,
+                server_name="leader-a",
+            )
 
 
 class TestGetGroupUrl:

@@ -17,9 +17,9 @@ import asyncio
 import inspect
 import logging
 import unicodedata
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import Any, Literal, cast
 from urllib.parse import quote, unquote
 
 import httpx
@@ -41,6 +41,7 @@ _MISSING = object()
 _FORBIDDEN_PATH_SEGMENT_CHARS = frozenset("/\\?#")
 
 type GroupEntry = dict[str, Any]
+type GroupMatchField = Literal["description", "id", "name"]
 type ProductResult = dict[str, Any]
 # CollectorFunc is used by tools/common.py for collector function signatures
 type CollectorFunc = Callable[..., Awaitable[dict[str, Any]]]
@@ -390,6 +391,66 @@ def select_group_ids(groups: list[dict[str, Any]], group_id: str | None) -> list
         return group_ids
     wanted = group_id.casefold()
     return [candidate for candidate in group_ids if candidate.casefold() == wanted]
+
+
+def normalize_group_text(value: object) -> str | None:
+    """Normalize group metadata values into comparable strings."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def match_groups(
+    groups: Iterable[dict[str, Any]],
+    *,
+    selector: str,
+    field: GroupMatchField,
+    case_sensitive: bool,
+) -> list[dict[str, Any]]:
+    """Return all groups whose selected field matches the selector."""
+    expected = selector if case_sensitive else selector.casefold()
+    matches: list[dict[str, Any]] = []
+    for group in groups:
+        actual = normalize_group_text(group.get(field))
+        if actual is None:
+            continue
+        candidate = actual if case_sensitive else actual.casefold()
+        if candidate == expected:
+            matches.append(group)
+    return matches
+
+
+def select_group_match(
+    groups: Sequence[dict[str, Any]],
+    *,
+    selector: str,
+    product: ProductsCore,
+    server_name: str | None = None,
+) -> tuple[dict[str, Any], GroupMatchField] | None:
+    """Find the best matching group by id, name, or description."""
+    # Prefer exact/case-sensitive matches before broader case-insensitive matches.
+    # Within each pass, stable identifiers intentionally win over display metadata.
+    for case_sensitive in (True, False):
+        for match_field in ("id", "name", "description"):
+            matches = match_groups(
+                groups,
+                selector=selector,
+                field=match_field,
+                case_sensitive=case_sensitive,
+            )
+            if len(matches) == 1:
+                return matches[0], match_field
+            if len(matches) > 1:
+                if server_name is None:
+                    msg = f"Group selector '{selector}' matched multiple {product.value} groups by {match_field}."
+                else:
+                    msg = (
+                        f"Group selector '{selector}' matched multiple groups by {match_field} "
+                        f"on server '{server_name}' for product '{product.value}'."
+                    )
+                raise ValueError(msg)
+    return None
 
 
 async def handle_product_unavailable(

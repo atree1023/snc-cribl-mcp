@@ -29,6 +29,7 @@ from .common import (
     encode_path_segment,
     validate_path_segment,
 )
+from .common import normalize_group_text as _optional_text
 from .git_diff import bounded_diff
 
 type CompareTo = Literal["deployed", "head"]
@@ -134,14 +135,6 @@ def _target_ref(target: GroupTarget) -> dict[str, str | None]:
         "name": target.name,
         "inherits": target.inherits,
     }
-
-
-def _optional_text(value: object) -> str | None:
-    """Return a stripped non-empty string."""
-    if value is None:
-        return None
-    text = str(value).strip()
-    return text or None
 
 
 def _optional_int(value: object) -> int | None:
