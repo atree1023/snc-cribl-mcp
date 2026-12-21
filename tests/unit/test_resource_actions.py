@@ -1,5 +1,6 @@
 """Unit tests for context-free SDK CRUD helpers."""
 
+import asyncio
 import json
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
@@ -11,6 +12,7 @@ from cribl_control_plane.models.productscore import ProductsCore
 from cribl_control_plane.models.security import Security
 
 import snc_cribl_mcp.operations.resource_actions as resource_actions_module
+from snc_cribl_mcp.operations.common import DEFAULT_MAX_CONCURRENCY
 from snc_cribl_mcp.operations.resource_actions import (
     append_resource,
     canonicalize_resource_item,
@@ -876,3 +878,48 @@ async def test_sdk_backed_actions_bind_to_installed_sdk_signatures(kind: resourc
     assert await get_resource(client, kind, item_id=item_id, timeout_ms=1000, **scope) == {"id": "item"}
     assert await create_resource(client, kind, item=item, timeout_ms=1000, **scope) == [{"id": "item"}]
     assert await update_resource(client, kind, item_id=item_id, item=item, timeout_ms=1000, **scope) == [{"id": "item"}]
+
+
+@pytest.mark.asyncio
+async def test_direct_list_resource_lookups_bounds_hydration_concurrency_and_preserves_order() -> None:
+    """Hydrating 25 raw lookups caps concurrent downloads and preserves original item order."""
+    lookup_ids = [f"lookup_{i:02d}.csv" for i in range(25)]
+    in_flight = 0
+    peak_in_flight = 0
+    download_count = 0
+
+    async def _handler(request: httpx.Request) -> httpx.Response:
+        nonlocal in_flight, peak_in_flight, download_count
+        if request.url.path.endswith("/system/lookups"):
+            return httpx.Response(200, json={"items": [{"id": lookup_id} for lookup_id in lookup_ids]})
+        in_flight += 1
+        download_count += 1
+        peak_in_flight = max(peak_in_flight, in_flight)
+        try:
+            lookup_id = request.url.path.split("/system/lookups/", maxsplit=1)[1].removesuffix("/content")
+            index = int(lookup_id.removeprefix("lookup_").removesuffix(".csv"))
+            await asyncio.sleep(0.006 if index % 3 == 0 else 0.001)
+            return httpx.Response(200, text=f"k,v\n{lookup_id},1\n", headers={"content-type": "text/csv; charset=utf-8"})
+        finally:
+            in_flight -= 1
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as http_client:
+        client = MagicMock()
+        client.sdk_configuration = MagicMock(
+            server_url="https://cribl.example.com/api/v1",
+            async_client=http_client,
+        )
+        items = await list_resource(
+            client,
+            "lookups",
+            timeout_ms=5000,
+            security=Security(bearer_auth="token"),
+            group_id="default",
+            hydrate_lookup_content=True,
+        )
+
+    assert download_count == 25
+    assert 1 < peak_in_flight <= DEFAULT_MAX_CONCURRENCY
+    assert [item["id"] for item in items] == lookup_ids
+    assert [item["_content"] for item in items] == [f"k,v\n{lookup_id},1\n" for lookup_id in lookup_ids]
+    assert all(item["_content_type"] == "text/csv" for item in items)

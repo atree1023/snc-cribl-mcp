@@ -1,5 +1,6 @@
 """Unit tests for top-level Pack operations."""
 
+import asyncio
 import socket
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,7 +15,13 @@ from cribl_control_plane.models.security import Security
 from pytest_httpx import HTTPXMock
 
 from snc_cribl_mcp.operations import packs
-from snc_cribl_mcp.operations.common import coerce_cursor, coerce_limit, enabled_state, optional_str
+from snc_cribl_mcp.operations.common import (
+    DEFAULT_MAX_CONCURRENCY,
+    coerce_cursor,
+    coerce_limit,
+    enabled_state,
+    optional_str,
+)
 
 
 def _counted_response(*items: dict[str, Any], count: int | None = None) -> MagicMock:
@@ -1285,3 +1292,71 @@ async def test_remote_https_pack_handles_http_errors_and_upload_failures(
 
     mock_client.packs.install_async.assert_not_awaited()
     mock_client.packs.update_async.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_get_pack_full_bounds_concurrent_sdk_and_http_requests(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """get_pack(kind=None) shares one concurrency cap across all 21 SDK and HTTP requests."""
+
+    async def _run_with_limit(limit: int) -> tuple[dict[str, Any], int, int]:
+        monkeypatch.setattr(packs, "DEFAULT_MAX_CONCURRENCY", limit)
+        in_flight = 0
+        peak_in_flight = 0
+        total_requests = 0
+
+        async def _sdk_call(**_kwargs: object) -> MagicMock:
+            nonlocal in_flight, peak_in_flight, total_requests
+            in_flight += 1
+            total_requests += 1
+            peak_in_flight = max(peak_in_flight, in_flight)
+            try:
+                await asyncio.sleep(0.004)
+                return _counted_response({"id": "sdk-item"})
+            finally:
+                in_flight -= 1
+
+        async def _http_handler(request: httpx.Request) -> httpx.Response:
+            nonlocal in_flight, peak_in_flight, total_requests
+            in_flight += 1
+            total_requests += 1
+            peak_in_flight = max(peak_in_flight, in_flight)
+            try:
+                await asyncio.sleep(0.004)
+                if request.url.path.endswith("/pipelines"):
+                    return httpx.Response(200, json={"items": [], "count": 0})
+                return httpx.Response(200, json={"items": [{"id": request.url.path.rsplit("/", maxsplit=1)[-1]}], "count": 1})
+            finally:
+                in_flight -= 1
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_http_handler)) as http_client:
+            client = MagicMock()
+            client.sdk_configuration = SimpleNamespace(
+                server_url="https://cribl.example.com/api/v1",
+                async_client=http_client,
+            )
+            client.packs.get_async = AsyncMock(return_value=_counted_response({"id": "cribl-pack", "version": "1.0.0"}))
+            client.packs.sources.list_async = AsyncMock(side_effect=_sdk_call)
+            client.packs.destinations.list_async = AsyncMock(side_effect=_sdk_call)
+            client.packs.routes.list_async = AsyncMock(side_effect=_sdk_call)
+
+            result = await packs.get_pack(
+                client,
+                timeout_ms=5000,
+                pack_id="cribl-pack",
+                security=Security(bearer_auth="test-token"),
+                kind=None,
+            )
+        return result, peak_in_flight, total_requests
+
+    default_result, default_peak, default_total = await _run_with_limit(DEFAULT_MAX_CONCURRENCY)
+    assert default_result["status"] == "ok"
+    assert set(default_result["sections"]) == {"sources", "destinations", "pipelines", "routes", "knowledge", "settings"}
+    assert default_total == 21
+    assert 1 < default_peak <= DEFAULT_MAX_CONCURRENCY
+
+    serial_result, serial_peak, serial_total = await _run_with_limit(1)
+    assert serial_result["status"] == "ok"
+    assert serial_total == 21
+    assert serial_peak == 1

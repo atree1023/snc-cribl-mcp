@@ -17,6 +17,7 @@ from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from snc_cribl_mcp.config import CriblConfig
 from snc_cribl_mcp.operations import leader_overview as leader_overview_module
+from snc_cribl_mcp.operations.common import DEFAULT_MAX_CONCURRENCY
 from snc_cribl_mcp.operations.leader_overview import collect_leader_overview
 from snc_cribl_mcp.tools.leader_overview import register as register_leader_overview
 
@@ -868,3 +869,80 @@ async def test_leader_overview_validation_errors_redact_secrets_in_ctx_error(
     assert any("sources" in msg and "default" in msg for msg in logged_messages)
     assert any("summary" in msg for msg in logged_messages)
     assert any("nodes" in msg for msg in logged_messages)
+
+
+@pytest.mark.asyncio
+async def test_collect_leader_overview_bounds_status_concurrency_across_stream_and_edge(
+    config: CriblConfig,
+    mock_ctx: Context,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """collect_leader_overview shares one status permit pool across 20 active Stream and Edge groups."""
+    stream_group_ids = [f"stream-g{i:02d}" for i in range(10)]
+    edge_group_ids = [f"edge-f{i:02d}" for i in range(10)]
+
+    async def _run_with_limit(limit: int) -> tuple[dict[str, Any], int, int]:
+        monkeypatch.setattr(leader_overview_module, "DEFAULT_MAX_CONCURRENCY", limit)
+        in_flight = 0
+        peak_in_flight = 0
+        total_status_calls = 0
+
+        async def _status_call(**kwargs: object) -> _Page:
+            nonlocal in_flight, peak_in_flight, total_status_calls
+            in_flight += 1
+            total_status_calls += 1
+            peak_in_flight = max(peak_in_flight, in_flight)
+            try:
+                server_url = str(kwargs["server_url"])
+                group_id = server_url.rsplit("/", maxsplit=1)[-1]
+                await asyncio.sleep(0.004)
+                return _Page([_Model({"id": f"st-{group_id}", "status": {"health": "green"}})])
+            finally:
+                in_flight -= 1
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_system_info_handler)) as async_client:
+            client = MagicMock()
+            client.sdk_configuration = SimpleNamespace(server_url=config.base_url_str, async_client=async_client)
+            client.health.get_async = AsyncMock(return_value=_Model({"status": "healthy"}))
+            client.groups.list_async = AsyncMock(
+                side_effect=lambda *, product, **_kwargs: _Counted(
+                    [
+                        _Model({"id": gid, "name": gid, "workerCount": 2})
+                        for gid in (stream_group_ids if product == ProductsCore.STREAM else edge_group_ids)
+                    ]
+                )
+            )
+            client.nodes.summaries.get_async = AsyncMock(
+                return_value=_Page([_Model({"workers": {"count": 20, "disconnectedCount": 0, "alive": 20}})])
+            )
+            client.nodes.list_async = AsyncMock(
+                side_effect=lambda *, product, **_kwargs: _Page(
+                    [
+                        _Model({"id": f"n-{gid}", "group": gid, "status": "healthy"})
+                        for gid in (stream_group_ids if product == ProductsCore.STREAM else edge_group_ids)
+                    ]
+                )
+            )
+            client.sources.statuses.list_async = AsyncMock(side_effect=_status_call)
+            client.destinations.statuses.list_async = AsyncMock(side_effect=_status_call)
+
+            result = await collect_leader_overview(
+                client,
+                config=config,
+                security=Security(bearer_auth="test-token"),
+                products=(ProductsCore.STREAM, ProductsCore.EDGE),
+                ctx=mock_ctx,
+            )
+        return result, peak_in_flight, total_status_calls
+
+    default_result, default_peak, default_calls = await _run_with_limit(DEFAULT_MAX_CONCURRENCY)
+    assert default_calls == 40
+    assert 1 < default_peak <= DEFAULT_MAX_CONCURRENCY
+    assert [g["id"] for g in default_result["products"]["stream"]["groups_with_nodes"]] == stream_group_ids
+    assert [g["id"] for g in default_result["products"]["edge"]["groups_with_nodes"]] == edge_group_ids
+
+    serial_result, serial_peak, serial_calls = await _run_with_limit(1)
+    assert serial_calls == 40
+    assert serial_peak == 1
+    assert [g["id"] for g in serial_result["products"]["stream"]["groups_with_nodes"]] == stream_group_ids
+    assert [g["id"] for g in serial_result["products"]["edge"]["groups_with_nodes"]] == edge_group_ids

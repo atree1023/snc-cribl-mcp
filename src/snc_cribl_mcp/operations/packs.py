@@ -17,6 +17,7 @@ from cribl_control_plane.models.productscore import ProductsCore
 from cribl_control_plane.models.security import Security
 
 from .common import (
+    DEFAULT_MAX_CONCURRENCY,
     HTTP_NOT_FOUND,
     GroupMatchField,
     build_unavailable_result,
@@ -28,6 +29,7 @@ from .common import (
     enabled_state,
     encode_path_segment,
     extract_group_id,
+    gather_bounded,
     get_auth_headers,
     get_group_url,
     is_counted_sdk_response,
@@ -106,6 +108,12 @@ _SDK_SECTION_TO_CONFIG_KIND: dict[str, ConfigObjectKind] = {
     "pipelines": "pipelines",
     "routes": "routes",
 }
+_SDK_PACK_SECTIONS: tuple[Literal["sources", "destinations", "pipelines", "routes"], ...] = (
+    "sources",
+    "destinations",
+    "pipelines",
+    "routes",
+)
 
 _KNOWLEDGE_ENDPOINTS: dict[str, str] = {
     "knowledge.appscope_configs": "lib/appscope-configs",
@@ -687,10 +695,11 @@ async def _gather_pack_http_categories(
     detail: PackObjectDetail,
     cursor: str | None,
     limit: int | None,
+    semaphore: asyncio.Semaphore | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Collect direct-HTTP Pack categories and return them keyed by friendly category name."""
-    results = await asyncio.gather(
-        *[
+    results = await gather_bounded(
+        [
             _collect_shaped_http_section(
                 client,
                 security=security,
@@ -705,7 +714,8 @@ async def _gather_pack_http_categories(
                 limit=limit,
             )
             for endpoint_kind, endpoint_path in endpoints.items()
-        ]
+        ],
+        semaphore=semaphore,
     )
     return {category_names[endpoint_kind]: category for endpoint_kind, category in zip(endpoints, results, strict=True)}
 
@@ -1288,54 +1298,25 @@ async def get_pack(  # ruff: ignore[too-many-return-statements]
             "objects": objects,
         }
 
-    sources, destinations, pipelines, routes, knowledge_categories, settings_categories = await asyncio.gather(
-        _collect_shaped_sdk_section(
-            client,
-            security=security,
-            section_kind="sources",
-            timeout_ms=timeout_ms,
-            pack_id=pack_id,
-            server_url=server_url,
-            object_id=None,
-            detail=detail,
-            cursor=None,
-            limit=None,
-        ),
-        _collect_shaped_sdk_section(
-            client,
-            security=security,
-            section_kind="destinations",
-            timeout_ms=timeout_ms,
-            pack_id=pack_id,
-            server_url=server_url,
-            object_id=None,
-            detail=detail,
-            cursor=None,
-            limit=None,
-        ),
-        _collect_shaped_sdk_section(
-            client,
-            security=security,
-            section_kind="pipelines",
-            timeout_ms=timeout_ms,
-            pack_id=pack_id,
-            server_url=server_url,
-            object_id=None,
-            detail=detail,
-            cursor=None,
-            limit=None,
-        ),
-        _collect_shaped_sdk_section(
-            client,
-            security=security,
-            section_kind="routes",
-            timeout_ms=timeout_ms,
-            pack_id=pack_id,
-            server_url=server_url,
-            object_id=None,
-            detail=detail,
-            cursor=None,
-            limit=None,
+    semaphore = asyncio.Semaphore(DEFAULT_MAX_CONCURRENCY)
+    sdk_sections, knowledge_categories, settings_categories = await asyncio.gather(
+        gather_bounded(
+            [
+                _collect_shaped_sdk_section(
+                    client,
+                    security=security,
+                    section_kind=section_kind,
+                    timeout_ms=timeout_ms,
+                    pack_id=pack_id,
+                    server_url=server_url,
+                    object_id=None,
+                    detail=detail,
+                    cursor=None,
+                    limit=None,
+                )
+                for section_kind in _SDK_PACK_SECTIONS
+            ],
+            semaphore=semaphore,
         ),
         _gather_pack_http_categories(
             client,
@@ -1348,6 +1329,7 @@ async def get_pack(  # ruff: ignore[too-many-return-statements]
             detail=detail,
             cursor=None,
             limit=None,
+            semaphore=semaphore,
         ),
         _gather_pack_http_categories(
             client,
@@ -1360,14 +1342,11 @@ async def get_pack(  # ruff: ignore[too-many-return-statements]
             detail=detail,
             cursor=None,
             limit=None,
+            semaphore=semaphore,
         ),
     )
-
     sections = {
-        "sources": sources,
-        "destinations": destinations,
-        "pipelines": pipelines,
-        "routes": routes,
+        **dict(zip(_SDK_PACK_SECTIONS, sdk_sections, strict=True)),
         "knowledge": _group_pack_categories(knowledge_categories, detail=detail),
         "settings": _group_pack_categories(settings_categories, detail=detail),
     }

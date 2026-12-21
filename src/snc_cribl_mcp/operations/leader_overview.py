@@ -20,10 +20,12 @@ from fastmcp import Context
 from ..client.cribl_client import sdk_http_client
 from ..config import CriblConfig
 from .common import (
+    DEFAULT_MAX_CONCURRENCY,
     HTTP_NOT_FOUND,
     collect_paginated_sdk_response_items,
     counted_sdk_response_items,
     extract_group_id,
+    gather_bounded,
     get_auth_headers,
     get_group_url,
     serialize_model,
@@ -769,25 +771,29 @@ async def _build_active_group_report(
     *,
     group: dict[str, Any],
     node_count: int,
+    status_semaphore: asyncio.Semaphore | None = None,
 ) -> dict[str, Any]:
     """Build the overview report for one active group/fleet."""
     group_id = extract_group_id(group)
     if group_id is None:
         return {"status": "error", "message": "Group item did not include an id.", "node_count": node_count}
 
-    source_statuses, destination_statuses = await asyncio.gather(
-        _collect_group_statuses(
-            overview_ctx,
-            group_id=group_id,
-            resource_type="sources",
-            list_method=overview_ctx.client.sources.statuses.list_async,
-        ),
-        _collect_group_statuses(
-            overview_ctx,
-            group_id=group_id,
-            resource_type="destinations",
-            list_method=overview_ctx.client.destinations.statuses.list_async,
-        ),
+    source_statuses, destination_statuses = await gather_bounded(
+        [
+            _collect_group_statuses(
+                overview_ctx,
+                group_id=group_id,
+                resource_type="sources",
+                list_method=overview_ctx.client.sources.statuses.list_async,
+            ),
+            _collect_group_statuses(
+                overview_ctx,
+                group_id=group_id,
+                resource_type="destinations",
+                list_method=overview_ctx.client.destinations.statuses.list_async,
+            ),
+        ],
+        semaphore=status_semaphore,
     )
 
     report: dict[str, Any] = {
@@ -815,6 +821,7 @@ async def _collect_product_overview(
     product: ProductsCore,
     timeout_ms: int,
     ctx: Context,
+    status_semaphore: asyncio.Semaphore | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Collect the Stream or Edge portion of the leader overview."""
     groups_task = asyncio.create_task(
@@ -850,12 +857,14 @@ async def _collect_product_overview(
         if node_count > 0:
             active_groups.append((group, node_count))
 
+    effective_semaphore = status_semaphore if status_semaphore is not None else asyncio.Semaphore(DEFAULT_MAX_CONCURRENCY)
     group_reports = await asyncio.gather(
         *[
             _build_active_group_report(
                 overview_ctx,
                 group=group,
                 node_count=node_count,
+                status_semaphore=effective_semaphore,
             )
             for group, node_count in active_groups
         ]
@@ -884,6 +893,7 @@ async def collect_leader_overview(
     """Return a compact overview report for the configured Cribl leader."""
     await ctx.info("Collecting Cribl leader overview.")
 
+    status_semaphore = asyncio.Semaphore(DEFAULT_MAX_CONCURRENCY)
     health_task = _collect_health(client, timeout_ms=config.timeout_ms)
     system_info_task = _collect_system_info(client, config=config, security=security)
     product_tasks = [
@@ -892,6 +902,7 @@ async def collect_leader_overview(
             product=product,
             timeout_ms=config.timeout_ms,
             ctx=ctx,
+            status_semaphore=status_semaphore,
         )
         for product in products
     ]

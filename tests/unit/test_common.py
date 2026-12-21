@@ -4,6 +4,8 @@ Covers utility functions for building API responses, serialization helpers,
 and shared HTTP/SDK collection logic.
 """
 
+import asyncio
+import warnings
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -17,6 +19,7 @@ from fastmcp import Context
 from pydantic import BaseModel, ValidationError
 
 from snc_cribl_mcp.operations.common import (
+    DEFAULT_MAX_CONCURRENCY,
     HTTP_NOT_FOUND,
     CollectionContext,
     HttpCollectionContext,
@@ -26,6 +29,7 @@ from snc_cribl_mcp.operations.common import (
     collect_items_via_http,
     collect_items_via_sdk,
     extract_group_id,
+    gather_bounded,
     get_auth_headers,
     get_group_url,
     handle_product_unavailable,
@@ -1358,3 +1362,191 @@ class TestGroupScope:
         mock_client.groups.list_async.assert_not_awaited()
         list_method.assert_not_awaited()
         assert result == {"status": "ok", "total_count": 0, "groups": []}
+
+
+class TestGatherBounded:
+    """Tests for the shared gather_bounded concurrency helper."""
+
+    async def test_empty_awaitables_returns_empty_list(self) -> None:
+        """Empty iterables return an empty list immediately."""
+        assert await gather_bounded([]) == []
+
+    async def test_invalid_max_concurrency_raises_and_closes_coroutines(self) -> None:
+        """Non-positive max_concurrency raises ValueError without leaking unawaited coroutines."""
+
+        async def _noop() -> int:
+            return 1
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", RuntimeWarning)
+            with pytest.raises(ValueError, match="max_concurrency must be at least 1"):
+                await gather_bounded([_noop()], max_concurrency=0)
+        assert not [w for w in caught if "was never awaited" in str(w.message)]
+
+    async def test_caps_concurrency_and_preserves_input_order(self) -> None:
+        """gather_bounded caps peak in-flight coroutines and returns results in input order."""
+        in_flight = 0
+        peak_in_flight = 0
+        limit = 4
+
+        async def _work(index: int) -> int:
+            nonlocal in_flight, peak_in_flight
+            in_flight += 1
+            peak_in_flight = max(peak_in_flight, in_flight)
+            try:
+                await asyncio.sleep(0.005 if index % 2 == 0 else 0.001)
+                return index
+            finally:
+                in_flight -= 1
+
+        results = await gather_bounded((_work(i) for i in range(16)), max_concurrency=limit)
+
+        assert results == list(range(16))
+        assert 1 < peak_in_flight <= limit
+
+    async def test_shared_semaphore_across_nested_coordinators_never_deadlocks(self) -> None:
+        """Nested coordinators sharing one Semaphore(1) never deadlock when permits wrap only leaf I/O."""
+        in_flight = 0
+        peak_in_flight = 0
+        shared = asyncio.Semaphore(1)
+
+        async def _leaf(value: str) -> str:
+            nonlocal in_flight, peak_in_flight
+            in_flight += 1
+            peak_in_flight = max(peak_in_flight, in_flight)
+            try:
+                await asyncio.sleep(0.001)
+                return value
+            finally:
+                in_flight -= 1
+
+        async def _coordinator(prefix: str) -> list[str]:
+            return await gather_bounded((_leaf(f"{prefix}-{i}") for i in range(3)), semaphore=shared)
+
+        first, second = await asyncio.gather(_coordinator("a"), _coordinator("b"))
+
+        assert first == ["a-0", "a-1", "a-2"]
+        assert second == ["b-0", "b-1", "b-2"]
+        assert peak_in_flight == 1
+
+    async def test_exception_cancels_queued_tasks_without_unawaited_warnings(self) -> None:
+        """Raising in one bounded task cancels queued tasks cleanly."""
+        started: list[int] = []
+
+        async def _task(index: int) -> int:
+            started.append(index)
+            await asyncio.sleep(0.002)
+            if index == 0:
+                msg = "boom"
+                raise RuntimeError(msg)
+            return index
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", RuntimeWarning)
+            with pytest.raises(RuntimeError, match="boom"):
+                await gather_bounded([_task(i) for i in range(10)], max_concurrency=2)
+
+        assert not [w for w in caught if "was never awaited" in str(w.message)]
+        assert len(started) < 10
+
+
+class TestBoundedCollectionConcurrency:
+    """Concurrency regression tests for collect_items_via_sdk and collect_items_via_http."""
+
+    async def test_collect_items_via_sdk_bounds_30_groups_and_preserves_order(self) -> None:
+        """collect_items_via_sdk caps in-flight SDK requests across 30 groups and preserves order."""
+        group_ids = [f"group-{i:02d}" for i in range(30)]
+        in_flight = 0
+        peak_in_flight = 0
+
+        mock_client = MagicMock(spec=CriblControlPlane)
+        mock_client.sdk_configuration = MagicMock()
+        mock_client.sdk_configuration.server_url = "https://cribl.example.com"
+        mock_ctx = MagicMock(spec=Context)
+        mock_ctx.warning = AsyncMock()
+        coll_ctx = CollectionContext(
+            client=mock_client,
+            product=ProductsCore.STREAM,
+            timeout_ms=5000,
+            ctx=mock_ctx,
+            resource_type="sources",
+        )
+
+        async def _list_method(*, server_url: str, timeout_ms: int) -> MagicMock:
+            nonlocal in_flight, peak_in_flight
+            _ = timeout_ms
+            in_flight += 1
+            peak_in_flight = max(peak_in_flight, in_flight)
+            try:
+                group_id = server_url.rsplit("/", maxsplit=1)[-1]
+                delay = 0.006 if int(group_id.split("-")[1]) % 3 == 0 else 0.001
+                await asyncio.sleep(delay)
+                item = MagicMock()
+                item.model_dump.return_value = {"id": f"src-{group_id}"}
+                return MagicMock(items=[item], count=1, spec=["items", "count"])
+            finally:
+                in_flight -= 1
+
+        result = await collect_items_via_sdk(coll_ctx, _list_method, group_ids=group_ids)
+
+        assert result["status"] == "ok"
+        assert result["total_count"] == 30
+        assert [entry["group_id"] for entry in result["groups"]] == group_ids
+        assert 1 < peak_in_flight <= DEFAULT_MAX_CONCURRENCY
+
+    async def test_collect_items_via_http_bounds_30_groups_and_preserves_order(self) -> None:
+        """collect_items_via_http caps in-flight HTTP requests across 30 groups and preserves order."""
+        group_ids = [f"group-{i:02d}" for i in range(30)]
+        in_flight = 0
+        peak_in_flight = 0
+
+        group_models = []
+        for group_id in group_ids:
+            model = MagicMock()
+            model.model_dump.return_value = {"id": group_id}
+            group_models.append(model)
+
+        mock_client = MagicMock(spec=CriblControlPlane)
+        mock_client.sdk_configuration = MagicMock()
+        mock_client.sdk_configuration.server_url = "https://cribl.example.com"
+        mock_client.groups = MagicMock()
+        mock_client.groups.list_async = AsyncMock(
+            return_value=MagicMock(items=group_models, count=len(group_models), spec=["items", "count"])
+        )
+
+        async def _http_get(url: str, **_kwargs: object) -> MagicMock:
+            nonlocal in_flight, peak_in_flight
+            in_flight += 1
+            peak_in_flight = max(peak_in_flight, in_flight)
+            try:
+                group_id = url.split("/m/", maxsplit=1)[1].split("/", maxsplit=1)[0]
+                delay = 0.006 if int(group_id.split("-")[1]) % 3 == 0 else 0.001
+                await asyncio.sleep(delay)
+                resp = MagicMock(status_code=200)
+                resp.json.return_value = {"items": [{"id": f"var-{group_id}"}], "count": 1}
+                return resp
+            finally:
+                in_flight -= 1
+
+        mock_client.sdk_configuration.async_client.get = AsyncMock(side_effect=_http_get)
+        mock_ctx = MagicMock(spec=Context)
+        mock_ctx.warning = AsyncMock()
+        coll_ctx = CollectionContext(
+            client=mock_client,
+            product=ProductsCore.STREAM,
+            timeout_ms=5000,
+            ctx=mock_ctx,
+            resource_type="variables",
+        )
+        http_ctx = HttpCollectionContext(
+            coll_ctx=coll_ctx,
+            security=Security(bearer_auth="token"),
+            endpoint_path="lib/vars",
+        )
+
+        result = await collect_items_via_http(http_ctx)
+
+        assert result["status"] == "ok"
+        assert result["total_count"] == 30
+        assert [entry["group_id"] for entry in result["groups"]] == group_ids
+        assert 1 < peak_in_flight <= DEFAULT_MAX_CONCURRENCY
