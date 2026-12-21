@@ -347,3 +347,215 @@ def test_cli_exit_codes_and_output(tmp_path: Path, capsys: pytest.CaptureFixture
     captured_fail = capsys.readouterr()
     assert code_fail == 1
     assert "src/demo_pkg/server.py:4: unreachable function demo_pkg.server.unused_fn" in captured_fail.err
+
+
+def test_unused_dunder_all_passthrough_reexport_fails_and_supports_allowlist_and_baseline(tmp_path: Path) -> None:
+    """Detect unused __all__ passthrough re-exports and honor allowlist/baseline suppression and staleness."""
+    _write_minimal_pyproject(tmp_path)
+    _write_file(tmp_path, "src/demo_pkg/__init__.py", "")
+    _write_file(
+        tmp_path,
+        "src/demo_pkg/pool.py",
+        "def close_pool() -> int:\n    return 1\n\ndef open_pool() -> int:\n    return 2\n",
+    )
+    _write_file(
+        tmp_path,
+        "src/demo_pkg/client.py",
+        "from .pool import close_pool, open_pool\n\n"
+        "def connect() -> int:\n"
+        "    return open_pool()\n\n"
+        "__all__ = [\n"
+        '    "close_pool",\n'
+        '    "connect",\n'
+        "]\n",
+    )
+    _write_file(
+        tmp_path,
+        "src/demo_pkg/server.py",
+        "from .client import connect\n"
+        "from .pool import close_pool\n\n"
+        "def main() -> int:\n"
+        "    return connect() + close_pool()\n",
+    )
+
+    failing = CHECKER.analyze_reachability(
+        repo_root=tmp_path,
+        package_name="demo_pkg",
+        allowlist={},
+        baseline=frozenset(),
+    )
+    assert not failing.ok
+    assert [(f.path, f.lineno, f.kind, f.symbol) for f in failing.unexpected_unreachable] == [
+        ("src/demo_pkg/client.py", 7, "reexport", "demo_pkg.client.close_pool"),
+    ]
+    assert "src/demo_pkg/client.py:7: unreachable reexport demo_pkg.client.close_pool" in CHECKER.format_report(failing)
+
+    allowlisted = CHECKER.analyze_reachability(
+        repo_root=tmp_path,
+        package_name="demo_pkg",
+        allowlist={"demo_pkg.client.close_pool": "Intentional test hook re-export."},
+        baseline=frozenset(),
+    )
+    assert allowlisted.ok, CHECKER.format_report(allowlisted)
+
+    baselined = CHECKER.analyze_reachability(
+        repo_root=tmp_path,
+        package_name="demo_pkg",
+        allowlist={},
+        baseline=frozenset({"demo_pkg.client.close_pool"}),
+    )
+    assert baselined.ok, CHECKER.format_report(baselined)
+
+    # Wiring a caller through demo_pkg.client makes the allowlist and baseline entries stale.
+    _write_file(
+        tmp_path,
+        "src/demo_pkg/server.py",
+        "from .client import close_pool, connect\n\ndef main() -> int:\n    return connect() + close_pool()\n",
+    )
+    stale = CHECKER.analyze_reachability(
+        repo_root=tmp_path,
+        package_name="demo_pkg",
+        allowlist={"demo_pkg.client.close_pool": "No longer unused."},
+        baseline=frozenset({"demo_pkg.client.close_pool"}),
+    )
+    assert not stale.ok
+    assert stale.stale_allowlist == ("demo_pkg.client.close_pool",)
+    assert stale.stale_baseline == ("demo_pkg.client.close_pool",)
+
+
+def test_live_dunder_all_reexports_pass_when_used_externally_or_internally(tmp_path: Path) -> None:
+    """Allow __all__ re-exports used by reached callers or referenced inside the same module."""
+    _write_minimal_pyproject(tmp_path)
+    _write_file(tmp_path, "src/demo_pkg/__init__.py", "")
+    _write_file(
+        tmp_path,
+        "src/demo_pkg/origin.py",
+        "def internal_used() -> int:\n    return 1\n\ndef external_used() -> int:\n    return 2\n",
+    )
+    _write_file(
+        tmp_path,
+        "src/demo_pkg/facade.py",
+        "from .origin import external_used, internal_used\n\n"
+        "def run_facade() -> int:\n"
+        "    return internal_used()\n\n"
+        '__all__ = ["external_used", "internal_used", "run_facade"]\n',
+    )
+    _write_file(
+        tmp_path,
+        "src/demo_pkg/server.py",
+        "from .facade import external_used, run_facade\n\ndef main() -> int:\n    return run_facade() + external_used()\n",
+    )
+
+    report = CHECKER.analyze_reachability(
+        repo_root=tmp_path,
+        package_name="demo_pkg",
+        allowlist={},
+        baseline=frozenset(),
+    )
+    assert report.ok, CHECKER.format_report(report)
+
+
+def test_local_scope_bindings_do_not_mask_unreachable_top_level_symbols(tmp_path: Path) -> None:
+    """Shadowed local vars, params, loops, with/except/walrus, and comprehensions must not mark module defs live."""
+    _write_minimal_pyproject(tmp_path)
+    _write_file(tmp_path, "src/demo_pkg/__init__.py", "")
+    _write_file(
+        tmp_path,
+        "src/demo_pkg/server.py",
+        "from contextlib import nullcontext\n\n"
+        "def dead_param() -> int:\n"
+        "    return 1\n\n"
+        "DEAD_LOCAL = 2\n"
+        "DEAD_FOR = 3\n"
+        "DEAD_WITH = 4\n"
+        "DEAD_EXCEPT = 5\n"
+        "DEAD_WALRUS = 6\n"
+        "DEAD_COMP = 7\n"
+        "DEAD_NONLOCAL = 8\n\n"
+        "def _worker(dead_param: int) -> int:\n"
+        "    DEAD_LOCAL = dead_param + 1\n"
+        "    total = DEAD_LOCAL\n"
+        "    for DEAD_FOR in [1, 2]:\n"
+        "        total += DEAD_FOR\n"
+        "    with nullcontext(3) as DEAD_WITH:\n"
+        "        total += DEAD_WITH\n"
+        "    try:\n"
+        "        raise ValueError\n"
+        "    except ValueError as DEAD_EXCEPT:\n"
+        "        total += len(str(DEAD_EXCEPT))\n"
+        "    if (DEAD_WALRUS := 4) > 0:\n"
+        "        total += DEAD_WALRUS\n"
+        "    total += sum(DEAD_COMP for DEAD_COMP in [1, 2])\n"
+        "    DEAD_NONLOCAL = 10\n"
+        "    def _nested() -> int:\n"
+        "        nonlocal DEAD_NONLOCAL\n"
+        "        DEAD_NONLOCAL += 1\n"
+        "        return DEAD_NONLOCAL\n"
+        "    return total + _nested()\n\n"
+        "def main() -> int:\n"
+        "    return _worker(1)\n",
+    )
+
+    report = CHECKER.analyze_reachability(
+        repo_root=tmp_path,
+        package_name="demo_pkg",
+        allowlist={},
+        baseline=frozenset(),
+    )
+    assert not report.ok
+    assert {f.symbol for f in report.unexpected_unreachable} == {
+        "demo_pkg.server.dead_param",
+        "demo_pkg.server.DEAD_LOCAL",
+        "demo_pkg.server.DEAD_FOR",
+        "demo_pkg.server.DEAD_WITH",
+        "demo_pkg.server.DEAD_EXCEPT",
+        "demo_pkg.server.DEAD_WALRUS",
+        "demo_pkg.server.DEAD_COMP",
+        "demo_pkg.server.DEAD_NONLOCAL",
+    }
+
+
+def test_global_defaults_decorators_annotations_and_class_methods_remain_reachable(tmp_path: Path) -> None:
+    """Respect global bindings, defaults, decorators, annotations, and whole-body ClassDef traversal."""
+    _write_minimal_pyproject(tmp_path)
+    _write_file(tmp_path, "src/demo_pkg/__init__.py", "")
+    _write_file(
+        tmp_path,
+        "src/demo_pkg/server.py",
+        "from collections.abc import Callable\n\n"
+        "COUNTER = 0\n"
+        "DEFAULT_STEP = 2\n\n"
+        "class ResultType:\n"
+        "    pass\n\n"
+        "class ForwardReturn:\n"
+        "    pass\n\n"
+        "def mark_handler(fn: Callable[..., int]) -> Callable[..., int]:\n"
+        "    return fn\n\n"
+        "class ModelWithValidator:\n"
+        "    def unused_protocol_method(self, value: int) -> int:\n"
+        "        return value + 1\n\n"
+        "    @property\n"
+        "    def computed_prop(self) -> int:\n"
+        "        return 1\n\n"
+        "@mark_handler\n"
+        "def _compute(\n"
+        "    DEFAULT_STEP: int = DEFAULT_STEP,\n"
+        "    ResultType: ResultType | None = None,\n"
+        ") -> 'ForwardReturn | int':\n"
+        "    global COUNTER\n"
+        "    COUNTER += DEFAULT_STEP\n"
+        "    _ = ResultType\n"
+        "    _ = ModelWithValidator()\n"
+        "    return COUNTER\n\n"
+        "def main() -> int:\n"
+        "    result = _compute()\n"
+        "    return result if isinstance(result, int) else 0\n",
+    )
+
+    report = CHECKER.analyze_reachability(
+        repo_root=tmp_path,
+        package_name="demo_pkg",
+        allowlist={},
+        baseline=frozenset(),
+    )
+    assert report.ok, CHECKER.format_report(report)

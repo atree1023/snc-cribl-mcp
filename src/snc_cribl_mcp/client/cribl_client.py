@@ -15,7 +15,7 @@ from cribl_control_plane.models.security import Security
 from cribl_control_plane.utils import BackoffStrategy, RetryConfig
 
 from ..config import CriblConfig
-from .http_pool import aclose_http_clients, get_http_client
+from .http_pool import get_http_client
 from .token_manager import get_token_manager
 
 type SecurityProvider = Callable[[], Awaitable[Security]]
@@ -125,7 +125,6 @@ async def connect_server_pair(
 
 __all__ = [
     "ResolvedControlPlane",
-    "aclose_http_clients",
     "connect_server_pair",
     "connect_to_server",
     "create_control_plane",

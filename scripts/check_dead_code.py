@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-type FindingKind = Literal["module", "function", "class", "type_alias", "variable"]
+type FindingKind = Literal["module", "function", "class", "type_alias", "variable", "reexport"]
 type DefinitionKind = Literal["function", "class", "type_alias", "variable"]
 
 DEFAULT_REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -69,6 +69,8 @@ class ModuleIndex:
     imports: dict[str, ImportBinding]
     star_imports: tuple[str, ...]
     exports: tuple[str, ...] | None
+    export_lines: dict[str, int]
+    reexports: dict[str, int]
     exec_statements: tuple[ast.AST, ...]
 
 
@@ -85,9 +87,14 @@ class _ModuleBuilder:
     star_imports: list[str]
     exec_statements: list[ast.AST]
     exports: tuple[str, ...] | None = None
+    export_lines: dict[str, int] | None = None
 
     def to_index(self) -> ModuleIndex:
         """Freeze accumulated module state into an immutable ``ModuleIndex``."""
+        export_lines = self.export_lines or {}
+        reexports = {
+            name: lineno for name, lineno in export_lines.items() if name in self.imports and name not in self.definitions
+        }
         return ModuleIndex(
             name=self.name,
             path=self.path,
@@ -96,6 +103,8 @@ class _ModuleBuilder:
             imports=self.imports,
             star_imports=tuple(self.star_imports),
             exports=self.exports,
+            export_lines=export_lines,
+            reexports=reexports,
             exec_statements=tuple(self.exec_statements),
         )
 
@@ -202,11 +211,17 @@ def _is_main_guard(node: ast.If) -> bool:
     )
 
 
-def _extract_dunder_all(stmt: ast.Assign | ast.AnnAssign) -> tuple[str, ...] | None:
+def _extract_dunder_all(stmt: ast.Assign | ast.AnnAssign) -> tuple[tuple[str, ...] | None, dict[str, int]]:
     value = stmt.value
     if not isinstance(value, (ast.List, ast.Tuple)):
-        return None
-    return tuple(elt.value for elt in value.elts if isinstance(elt, ast.Constant) and isinstance(elt.value, str))
+        return None, {}
+    names: list[str] = []
+    lines: dict[str, int] = {}
+    for elt in value.elts:
+        if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+            names.append(elt.value)
+            lines.setdefault(elt.value, elt.lineno)
+    return tuple(names), lines
 
 
 def _record_import_statement(
@@ -246,7 +261,7 @@ def _record_assignment(stmt: ast.Assign | ast.AnnAssign, builder: _ModuleBuilder
     targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
     names = [target.id for target in targets if isinstance(target, ast.Name)]
     if names == ["__all__"]:
-        builder.exports = _extract_dunder_all(stmt)
+        builder.exports, builder.export_lines = _extract_dunder_all(stmt)
         return
     for name in names:
         if name != "__all__":
@@ -327,6 +342,9 @@ def _resolve_star_imports(modules: dict[str, ModuleIndex]) -> None:
             )
             for name in exported:
                 mod.imports.setdefault(name, ImportBinding(module=target_name, symbol=name))
+        for name, lineno in mod.export_lines.items():
+            if name in mod.imports and name not in mod.definitions:
+                mod.reexports.setdefault(name, lineno)
 
 
 def _attribute_chain(node: ast.Attribute) -> list[str] | None:
@@ -347,78 +365,397 @@ def _is_literal_subscript(node: ast.Subscript) -> bool:
     return (isinstance(val, ast.Name) and val.id == "Literal") or (isinstance(val, ast.Attribute) and val.attr == "Literal")
 
 
-def _collect_string_type_refs(expr: ast.expr, names: set[str], chains: set[tuple[str, ...]]) -> None:
-    if isinstance(expr, ast.Subscript) and _is_literal_subscript(expr):
+def _collect_target_names(target: ast.AST, out: set[str]) -> None:
+    if isinstance(target, ast.Name):
+        out.add(target.id)
+    elif isinstance(target, (ast.Tuple, ast.List)):
+        for elt in target.elts:
+            _collect_target_names(elt, out)
+    elif isinstance(target, ast.Starred):
+        _collect_target_names(target.value, out)
+
+
+def _collect_pattern_names(pattern: ast.pattern, out: set[str]) -> None:
+    for node in ast.walk(pattern):
+        if isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name:
+            out.add(node.name)
+        elif isinstance(node, ast.MatchMapping) and node.rest:
+            out.add(node.rest)
+
+
+def _collect_arg_names(args: ast.arguments) -> set[str]:
+    names = {arg.arg for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs)}
+    if args.vararg is not None:
+        names.add(args.vararg.arg)
+    if args.kwarg is not None:
+        names.add(args.kwarg.arg)
+    return names
+
+
+def _collect_walrus_targets(node: ast.AST, out: set[str]) -> None:
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
         return
-    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
-        try:
-            parsed = ast.parse(expr.value, mode="eval")
-        except SyntaxError:
-            return
-        _collect_expression_refs(parsed.body, names, chains, in_annotation=True)
+    if isinstance(node, ast.NamedExpr):
+        out.add(node.target.id)
+    for child in ast.iter_child_nodes(node):
+        _collect_walrus_targets(child, out)
+
+
+@dataclass(frozen=True, slots=True)
+class _ScopeFrame:
+    """One lexical scope frame holding local bindings, local imports, and global declarations."""
+
+    bound_locals: frozenset[str] = frozenset()
+    local_imports: dict[str, ImportBinding] | None = None
+    globals_declared: frozenset[str] = frozenset()
+
+
+@dataclass(slots=True)
+class _BindingScanContext:
+    """Mutable accumulator for scanning static bindings within one function body."""
+
+    current_module: str
+    is_package: bool
+    known_modules: set[str]
+    bound: set[str]
+    local_imports: dict[str, ImportBinding]
+    globals_declared: set[str]
+    nonlocals_declared: set[str]
+
+
+def _scan_stmt_bindings(stmt: ast.stmt, ctx: _BindingScanContext) -> None:
+    if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        ctx.bound.add(stmt.name)
+        for dec in stmt.decorator_list:
+            _collect_walrus_targets(dec, ctx.bound)
         return
-    for child in ast.iter_child_nodes(expr):
-        if isinstance(child, ast.expr):
-            _collect_string_type_refs(child, names, chains)
+    if isinstance(stmt, ast.TypeAlias):
+        ctx.bound.add(stmt.name.id)
+        return
+    if isinstance(stmt, ast.Global):
+        ctx.globals_declared.update(stmt.names)
+        return
+    if isinstance(stmt, ast.Nonlocal):
+        ctx.nonlocals_declared.update(stmt.names)
+        return
+    if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+        _record_import_statement(
+            stmt,
+            current_module=ctx.current_module,
+            is_package=ctx.is_package,
+            known_modules=ctx.known_modules,
+            imports=ctx.local_imports,
+            star_imports=[],
+        )
+        return
+    _scan_simple_and_compound_bindings(stmt, ctx)
 
 
-def _annotation_expr_for_node(node: ast.AST) -> ast.expr | None:
-    if isinstance(node, ast.Call):
-        fn = node.func
-        is_cast = (isinstance(fn, ast.Name) and fn.id == "cast") or (isinstance(fn, ast.Attribute) and fn.attr == "cast")
-        return node.args[0] if is_cast and node.args else None
-    if isinstance(node, (ast.arg, ast.AnnAssign)):
-        return node.annotation
-    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-        return node.returns
-    if isinstance(node, ast.TypeAlias):
-        return node.value
-    return None
+def _record_direct_stmt_bindings(stmt: ast.stmt, bound: set[str]) -> None:
+    if isinstance(stmt, ast.Assign):
+        for target in stmt.targets:
+            _collect_target_names(target, bound)
+    elif isinstance(stmt, (ast.AnnAssign, ast.AugAssign, ast.For, ast.AsyncFor)):
+        _collect_target_names(stmt.target, bound)
+    elif isinstance(stmt, ast.Delete):
+        bound.update(target.id for target in stmt.targets if isinstance(target, ast.Name))
+    elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+        for item in stmt.items:
+            if item.optional_vars is not None:
+                _collect_target_names(item.optional_vars, bound)
+    elif isinstance(stmt, ast.Match):
+        for case in stmt.cases:
+            _collect_pattern_names(case.pattern, bound)
 
 
-def _collect_expression_refs(
-    root: ast.AST,
-    names: set[str],
-    chains: set[tuple[str, ...]],
-    *,
-    in_annotation: bool = False,
-) -> None:
-    for node in ast.walk(root):
-        if isinstance(node, ast.Name):
-            names.add(node.id)
-        elif isinstance(node, ast.Attribute):
-            chain = _attribute_chain(node)
-            if chain is not None:
-                chains.add(tuple(chain))
-        else:
-            ann_expr = _annotation_expr_for_node(node)
-            if ann_expr is not None:
-                _collect_string_type_refs(ann_expr, names, chains)
-
-    if in_annotation and isinstance(root, ast.expr):
-        _collect_string_type_refs(root, names, chains)
+def _scan_simple_and_compound_bindings(stmt: ast.stmt, ctx: _BindingScanContext) -> None:
+    _record_direct_stmt_bindings(stmt, ctx.bound)
+    for child in ast.iter_child_nodes(stmt):
+        if isinstance(child, ast.stmt):
+            _scan_stmt_bindings(child, ctx)
+        elif isinstance(child, ast.ExceptHandler):
+            if child.name:
+                ctx.bound.add(child.name)
+            for body_stmt in child.body:
+                _scan_stmt_bindings(body_stmt, ctx)
+        elif isinstance(child, ast.match_case):
+            if child.guard is not None:
+                _collect_walrus_targets(child.guard, ctx.bound)
+            for body_stmt in child.body:
+                _scan_stmt_bindings(body_stmt, ctx)
+        elif isinstance(child, ast.expr):
+            _collect_walrus_targets(child, ctx.bound)
 
 
-def _collect_local_imports(
-    node: ast.AST,
+def _build_function_scope(
+    fn: ast.FunctionDef | ast.AsyncFunctionDef,
     *,
     current_module: str,
     is_package: bool,
     known_modules: set[str],
-) -> dict[str, ImportBinding]:
-    local_imports: dict[str, ImportBinding] = {}
-    ignored_stars: list[str] = []
-    for child in ast.walk(node):
-        if isinstance(child, (ast.Import, ast.ImportFrom)):
-            _record_import_statement(
-                child,
-                current_module=current_module,
-                is_package=is_package,
-                known_modules=known_modules,
-                imports=local_imports,
-                star_imports=ignored_stars,
+) -> _ScopeFrame:
+    ctx = _BindingScanContext(
+        current_module=current_module,
+        is_package=is_package,
+        known_modules=known_modules,
+        bound=_collect_arg_names(fn.args),
+        local_imports={},
+        globals_declared=set(),
+        nonlocals_declared=set(),
+    )
+    for stmt in fn.body:
+        _scan_stmt_bindings(stmt, ctx)
+    external = ctx.globals_declared | ctx.nonlocals_declared
+    ctx.bound.difference_update(external)
+    for name in external:
+        ctx.local_imports.pop(name, None)
+    return _ScopeFrame(
+        bound_locals=frozenset(ctx.bound),
+        local_imports=ctx.local_imports or None,
+        globals_declared=frozenset(ctx.globals_declared),
+    )
+
+
+class _ScopedRefCollector:
+    """Scope-aware AST visitor collecting module-scope references and local-import uses."""
+
+    def __init__(self, mod: ModuleIndex, known_modules: set[str]) -> None:
+        self._mod = mod
+        self._known_modules = known_modules
+        self._scopes: list[_ScopeFrame] = []
+        self.module_names: set[str] = set()
+        self.module_chains: set[tuple[str, ...]] = set()
+        self.local_import_refs: list[ImportBinding] = []
+        self.local_import_targets: list[tuple[str, str | None]] = []
+
+    def _resolve_name(self, name: str, *, store_only: bool = False) -> None:
+        for frame in reversed(self._scopes):
+            if name in frame.globals_declared:
+                self.module_names.add(name)
+                return
+            if store_only:
+                continue
+            if frame.local_imports is not None and name in frame.local_imports:
+                self.local_import_refs.append(frame.local_imports[name])
+                return
+            if name in frame.bound_locals:
+                return
+        if not store_only:
+            self.module_names.add(name)
+
+    def _resolve_chain(self, chain: tuple[str, ...]) -> None:
+        root = chain[0]
+        for frame in reversed(self._scopes):
+            if root in frame.globals_declared:
+                self.module_chains.add(chain)
+                return
+            if frame.local_imports is not None and root in frame.local_imports:
+                resolved = _resolve_chain_to_target(chain, frame.local_imports, self._known_modules)
+                if resolved is not None:
+                    self.local_import_targets.append(resolved)
+                return
+            if root in frame.bound_locals:
+                return
+        self.module_chains.add(chain)
+
+    def _visit_string_type_refs(self, expr: ast.expr) -> None:
+        if isinstance(expr, ast.Subscript) and _is_literal_subscript(expr):
+            return
+        if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+            try:
+                parsed = ast.parse(expr.value, mode="eval")
+            except SyntaxError:
+                return
+            self.visit(parsed.body)
+            self._visit_string_type_refs(parsed.body)
+            return
+        for child in ast.iter_child_nodes(expr):
+            if isinstance(child, ast.expr):
+                self._visit_string_type_refs(child)
+
+    def _visit_annotation(self, expr: ast.expr | None) -> None:
+        if expr is None:
+            return
+        self.visit(expr)
+        self._visit_string_type_refs(expr)
+
+    def _push_type_params(self, type_params: list[ast.type_param]) -> bool:
+        if not type_params:
+            return False
+        param_names = frozenset(
+            param.name for param in type_params if isinstance(param, (ast.TypeVar, ast.ParamSpec, ast.TypeVarTuple))
+        )
+        self._scopes.append(_ScopeFrame(bound_locals=param_names))
+        for param in type_params:
+            for child in ast.iter_child_nodes(param):
+                if isinstance(child, ast.expr):
+                    self._visit_annotation(child)
+        return True
+
+    def _visit_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        for dec in node.decorator_list:
+            self.visit(dec)
+        for default in node.args.defaults:
+            self.visit(default)
+        for kw_default in node.args.kw_defaults:
+            if kw_default is not None:
+                self.visit(kw_default)
+
+        pushed_type_params = self._push_type_params(node.type_params)
+        try:
+            for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
+                self._visit_annotation(arg.annotation)
+            if node.args.vararg is not None:
+                self._visit_annotation(node.args.vararg.annotation)
+            if node.args.kwarg is not None:
+                self._visit_annotation(node.args.kwarg.annotation)
+            self._visit_annotation(node.returns)
+
+            fn_frame = _build_function_scope(
+                node,
+                current_module=self._mod.name,
+                is_package=self._mod.is_package,
+                known_modules=self._known_modules,
             )
-    return local_imports
+            self._scopes.append(fn_frame)
+            try:
+                for stmt in node.body:
+                    self.visit(stmt)
+            finally:
+                self._scopes.pop()
+        finally:
+            if pushed_type_params:
+                self._scopes.pop()
+
+    def _visit_lambda(self, node: ast.Lambda) -> None:
+        for default in node.args.defaults:
+            self.visit(default)
+        for kw_default in node.args.kw_defaults:
+            if kw_default is not None:
+                self.visit(kw_default)
+        self._scopes.append(_ScopeFrame(bound_locals=frozenset(_collect_arg_names(node.args))))
+        try:
+            self.visit(node.body)
+        finally:
+            self._scopes.pop()
+
+    def _visit_comprehension(self, node: ast.ListComp | ast.SetComp | ast.DictComp | ast.GeneratorExp) -> None:
+        generators = node.generators
+        if not generators:
+            return
+        self.visit(generators[0].iter)
+        comp_targets: set[str] = set()
+        for gen in generators:
+            _collect_target_names(gen.target, comp_targets)
+        self._scopes.append(_ScopeFrame(bound_locals=frozenset(comp_targets)))
+        try:
+            for if_expr in generators[0].ifs:
+                self.visit(if_expr)
+            for gen in generators[1:]:
+                self.visit(gen.iter)
+                for if_expr in gen.ifs:
+                    self.visit(if_expr)
+            if isinstance(node, ast.DictComp):
+                self.visit(node.key)
+                if node.value is not None:
+                    self.visit(node.value)
+            else:
+                self.visit(node.elt)
+        finally:
+            self._scopes.pop()
+
+    def _visit_class(self, node: ast.ClassDef) -> None:
+        for dec in node.decorator_list:
+            self.visit(dec)
+        pushed_type_params = self._push_type_params(node.type_params)
+        try:
+            for base in node.bases:
+                self.visit(base)
+            for kw in node.keywords:
+                self.visit(kw.value)
+            for stmt in node.body:
+                self.visit(stmt)
+        finally:
+            if pushed_type_params:
+                self._scopes.pop()
+
+    def _visit_type_alias(self, node: ast.TypeAlias) -> None:
+        pushed_type_params = self._push_type_params(node.type_params)
+        try:
+            self._visit_annotation(node.value)
+        finally:
+            if pushed_type_params:
+                self._scopes.pop()
+
+    def _visit_call(self, node: ast.Call) -> None:
+        fn = node.func
+        is_cast = (isinstance(fn, ast.Name) and fn.id == "cast") or (isinstance(fn, ast.Attribute) and fn.attr == "cast")
+        if is_cast and node.args:
+            self._visit_string_type_refs(node.args[0])
+        for child in ast.iter_child_nodes(node):
+            self.visit(child)
+
+    def _visit_except_handler(self, node: ast.ExceptHandler) -> None:
+        if node.type is not None:
+            self.visit(node.type)
+        pushed = bool(node.name and not self._scopes)
+        if pushed and node.name:
+            self._scopes.append(_ScopeFrame(bound_locals=frozenset({node.name})))
+        try:
+            for stmt in node.body:
+                self.visit(stmt)
+        finally:
+            if pushed:
+                self._scopes.pop()
+
+    def _visit_scoped_node(self, node: ast.AST) -> bool:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            self._visit_function(node)
+        elif isinstance(node, ast.Lambda):
+            self._visit_lambda(node)
+        elif isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            self._visit_comprehension(node)
+        elif isinstance(node, ast.ClassDef):
+            self._visit_class(node)
+        elif isinstance(node, ast.TypeAlias):
+            self._visit_type_alias(node)
+        elif isinstance(node, ast.ExceptHandler):
+            self._visit_except_handler(node)
+        else:
+            return False
+        return True
+
+    def _visit_special_node(self, node: ast.AST) -> bool:
+        if isinstance(node, ast.AnnAssign):
+            self._visit_annotation(node.annotation)
+            self.visit(node.target)
+            if node.value is not None:
+                self.visit(node.value)
+            return True
+        if isinstance(node, ast.AugAssign):
+            if isinstance(node.target, ast.Name):
+                self._resolve_name(node.target.id)
+            else:
+                self.visit(node.target)
+            self.visit(node.value)
+            return True
+        if isinstance(node, ast.Call):
+            self._visit_call(node)
+            return True
+        return isinstance(node, (ast.Import, ast.ImportFrom))
+
+    def visit(self, node: ast.AST) -> None:
+        """Traverse an AST node while maintaining lexical scope frames."""
+        if isinstance(node, ast.Name):
+            self._resolve_name(node.id, store_only=isinstance(node.ctx, ast.Store))
+        elif isinstance(node, ast.Attribute):
+            chain = _attribute_chain(node)
+            if chain is not None:
+                self._resolve_chain(tuple(chain))
+            self.visit(node.value)
+        elif not self._visit_scoped_node(node) and not self._visit_special_node(node):
+            for child in ast.iter_child_nodes(node):
+                self.visit(child)
 
 
 def _resolve_chain_to_target(
@@ -484,32 +821,30 @@ class _ReachabilityWalker:
         else:
             self.enqueue_symbol(binding.module, binding.symbol)
 
+    def _enqueue_target(self, target_mod: str, target_sym: str | None) -> None:
+        if target_sym is None:
+            self.enqueue_module(target_mod)
+        else:
+            self.enqueue_symbol(target_mod, target_sym)
+
     def _visit_node(self, mod: ModuleIndex, node: ast.AST) -> None:
-        local_imports = _collect_local_imports(
-            node,
-            current_module=mod.name,
-            is_package=mod.is_package,
-            known_modules=self._known_modules,
-        )
-        combined_imports = {**mod.imports, **local_imports}
-        names: set[str] = set()
-        chains: set[tuple[str, ...]] = set()
-        _collect_expression_refs(node, names, chains)
+        collector = _ScopedRefCollector(mod, self._known_modules)
+        collector.visit(node)
 
-        for name in names:
-            if name in mod.definitions:
+        for name in collector.module_names:
+            if name in mod.definitions or name in mod.imports:
                 self.enqueue_symbol(mod.name, name)
-            elif name in combined_imports:
-                self._enqueue_binding(combined_imports[name])
 
-        for chain in chains:
-            resolved = _resolve_chain_to_target(chain, combined_imports, self._known_modules)
+        for binding in collector.local_import_refs:
+            self._enqueue_binding(binding)
+
+        for chain in collector.module_chains:
+            resolved = _resolve_chain_to_target(chain, mod.imports, self._known_modules)
             if resolved is not None:
-                target_mod, target_sym = resolved
-                if target_sym is None:
-                    self.enqueue_module(target_mod)
-                else:
-                    self.enqueue_symbol(target_mod, target_sym)
+                self._enqueue_target(*resolved)
+
+        for target_mod, target_sym in collector.local_import_targets:
+            self._enqueue_target(target_mod, target_sym)
 
     def run(self) -> None:
         """Drain the BFS work queue until all reachable modules and symbols are visited."""
@@ -546,16 +881,28 @@ def _collect_unreachable_findings(
                 findings.append(UnreachableFinding(kind="module", path=rel_path, lineno=1, symbol=mod_name))
             continue
 
-        findings.extend(
+        module_findings = [
             UnreachableFinding(
                 kind=sym_def.kind,
                 path=rel_path,
                 lineno=sym_def.lineno,
                 symbol=f"{mod_name}.{sym_def.name}",
             )
-            for sym_def in sorted(mod.definitions.values(), key=lambda item: (item.lineno, item.name))
+            for sym_def in mod.definitions.values()
             if (mod_name, sym_def.name) not in reached_symbols
+        ]
+        module_findings.extend(
+            UnreachableFinding(
+                kind="reexport",
+                path=rel_path,
+                lineno=lineno,
+                symbol=f"{mod_name}.{name}",
+            )
+            for name, lineno in mod.reexports.items()
+            if (mod_name, name) not in reached_symbols
         )
+        module_findings.sort(key=lambda item: (item.lineno, item.symbol))
+        findings.extend(module_findings)
     return tuple(findings)
 
 
