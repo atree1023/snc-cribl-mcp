@@ -6,7 +6,6 @@ intentionally independent of FastMCP ``Context`` so they can be reused by
 aggregate workflows such as cross-leader copy and sync validation.
 """
 
-import asyncio
 import inspect
 import re
 from copy import deepcopy
@@ -24,6 +23,7 @@ from .common import (
     collect_paginated_sdk_response_items,
     counted_sdk_response_items,
     encode_path_segment,
+    gather_bounded,
     get_auth_headers,
     get_group_url,
     serialize_model,
@@ -420,19 +420,15 @@ async def _direct_list_resource(
     )
     items = _response_items(payload)
     if kind == "lookups" and hydrate_lookup_content:
-        return list(
-            await asyncio.gather(
-                *(
-                    _hydrate_lookup_content(
-                        client,
-                        group_id=group_id,
-                        item=item,
-                        security=security,
-                        timeout_ms=timeout_ms,
-                    )
-                    for item in items
-                )
+        return await gather_bounded(
+            _hydrate_lookup_content(
+                client,
+                group_id=group_id,
+                item=item,
+                security=security,
+                timeout_ms=timeout_ms,
             )
+            for item in items
         )
     return items
 

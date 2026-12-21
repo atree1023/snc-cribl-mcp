@@ -33,6 +33,7 @@ from .validation_errors import SDKValidationError, report_response_validation_er
 
 logger = logging.getLogger("snc_cribl_mcp.operations.common")
 
+DEFAULT_MAX_CONCURRENCY = 8
 HTTP_NOT_FOUND = 404
 MAX_ERROR_MESSAGE_CHARS = 2000
 _DEFAULT_PAGE_LIMIT = 50
@@ -61,6 +62,55 @@ class CollectionContext:
     resource_type: str
     # Exact group/fleet id (case-insensitive) to collect from; None collects every group.
     group_id: str | None = None
+
+
+def _close_unstarted_coroutine(awaitable: object) -> None:
+    """Close a coroutine that has not started so cancellation avoids warnings."""
+    if inspect.iscoroutine(awaitable) and inspect.getcoroutinestate(awaitable) == inspect.CORO_CREATED:
+        awaitable.close()
+
+
+async def gather_bounded[T](
+    awaitables: Iterable[Awaitable[T]],
+    *,
+    max_concurrency: int = DEFAULT_MAX_CONCURRENCY,
+    semaphore: asyncio.Semaphore | None = None,
+) -> list[T]:
+    """Run awaitables concurrently under a shared or default semaphore cap.
+
+    Preserves the input order of ``awaitables``. Pass a pre-created ``semaphore``
+    so nested fan-outs share one permit pool rather than multiplying concurrency.
+    Acquire permits only around leaf I/O coroutines, never around outer
+    coordinator coroutines that await nested bounded calls.
+    """
+    pending = list(awaitables)
+    if semaphore is None and max_concurrency < 1:
+        for awaitable in pending:
+            _close_unstarted_coroutine(awaitable)
+        msg = "max_concurrency must be at least 1."
+        raise ValueError(msg)
+    if not pending:
+        return []
+
+    effective_semaphore = semaphore if semaphore is not None else asyncio.Semaphore(max_concurrency)
+
+    async def _run_bounded(awaitable: Awaitable[T]) -> T:
+        try:
+            async with effective_semaphore:
+                return await awaitable
+        except BaseException:
+            _close_unstarted_coroutine(awaitable)
+            raise
+
+    tasks = [asyncio.create_task(_run_bounded(awaitable)) for awaitable in pending]
+    try:
+        return list(await asyncio.gather(*tasks))
+    except BaseException:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
 
 
 def serialize_model(obj: object) -> dict[str, Any]:
@@ -662,7 +712,7 @@ async def collect_items_via_sdk(
     ]
 
     try:
-        group_results: list[GroupEntry] = list(await asyncio.gather(*tasks))
+        group_results: list[GroupEntry] = await gather_bounded(tasks)
     except SDKValidationError as exc:
         return exc.error_response
 
@@ -801,7 +851,7 @@ async def collect_items_via_http(http_ctx: HttpCollectionContext) -> ProductResu
         )
         for group_id in group_ids
     ]
-    group_results: list[GroupEntry] = list(await asyncio.gather(*tasks))
+    group_results: list[GroupEntry] = await gather_bounded(tasks)
 
     return build_success_result(group_results)
 
@@ -881,6 +931,7 @@ async def _collect_group_items_http(
 
 
 __all__ = [
+    "DEFAULT_MAX_CONCURRENCY",
     "HTTP_NOT_FOUND",
     "MAX_ERROR_MESSAGE_CHARS",
     "CollectionContext",
@@ -905,6 +956,7 @@ __all__ = [
     "encode_path_segment",
     "exception_detail",
     "extract_group_id",
+    "gather_bounded",
     "get_auth_headers",
     "get_group_url",
     "handle_product_unavailable",
