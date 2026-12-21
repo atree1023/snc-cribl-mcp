@@ -251,6 +251,7 @@ async def test_pack_mutation_tools_forward_arguments(
         password="pass",
         allow_custom_pack_functions=True,
         allowed_pack_source_hosts=("example.com",),
+        pack_upload_dir=tmp_path,
     )
     deps.resolve_config.return_value = deps.config
     app = _FakeApp()
@@ -544,3 +545,71 @@ async def test_install_and_update_pack_block_redirects_from_allowlisted_hosts(
     deps.client.packs.upload_async.assert_not_awaited()
     deps.client.packs.install_async.assert_not_awaited()
     deps.client.packs.update_async.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_upload_pack_tool_rejects_traversal_symlinks_oversized_and_unconfigured(
+    deps: SimpleNamespace,
+    tmp_path: Path,
+) -> None:
+    """upload_pack must confine reads to pack_upload_dir, reject symlinks/oversized files, and allow valid .crbl files."""
+    allowed_dir = tmp_path / "allowed"
+    outside_dir = tmp_path / "outside"
+    allowed_dir.mkdir()
+    outside_dir.mkdir()
+
+    (outside_dir / "inert-canary.crbl").write_bytes(b"canary")
+    outside_target = outside_dir / "inert-target.txt"
+    outside_target.write_text("inert-secret", encoding="utf-8")
+    (allowed_dir / "inert-link.crbl").symlink_to(outside_target)
+    (allowed_dir / "oversized.crbl").write_bytes(b"123456789")
+    (allowed_dir / "valid.crbl").write_bytes(b"ok")
+
+    app = FastMCP("test-upload-packs")
+    register_pack_tools(app, deps=deps)
+
+    async with Client(app) as client:
+        unconfigured_res = await client.call_tool("upload_pack", {"file_path": "valid.crbl", "server": "local"})
+
+        deps.config = CriblConfig(
+            url="https://cribl.example.com/api/v1",
+            username="user",
+            password="pass",
+            pack_upload_dir=allowed_dir,
+            max_pack_upload_bytes=8,
+        )
+        deps.resolve_config.return_value = deps.config
+
+        traversal_res = await client.call_tool(
+            "upload_pack",
+            {"file_path": "../outside/inert-canary.crbl", "server": "local"},
+        )
+        symlink_res = await client.call_tool(
+            "upload_pack",
+            {"file_path": "inert-link.crbl", "server": "local"},
+        )
+        oversized_res = await client.call_tool(
+            "upload_pack",
+            {"file_path": "oversized.crbl", "server": "local"},
+        )
+
+        deps.token_manager.get_security.assert_not_awaited()
+        deps.create_cp.assert_not_called()
+        deps.client.packs.upload_async.assert_not_awaited()
+
+        valid_res = await client.call_tool(
+            "upload_pack",
+            {"file_path": "valid.crbl", "server": "local"},
+        )
+
+    assert cast("dict[str, Any]", unconfigured_res.data)["upload"]["status"] == "validation_error"
+    assert cast("dict[str, Any]", traversal_res.data)["upload"]["status"] == "validation_error"
+    assert str(outside_dir) not in cast("dict[str, Any]", traversal_res.data)["upload"]["message"]
+    assert cast("dict[str, Any]", symlink_res.data)["upload"]["status"] == "validation_error"
+    assert cast("dict[str, Any]", oversized_res.data)["upload"]["status"] == "validation_error"
+    assert cast("dict[str, Any]", valid_res.data)["upload"] == {"status": "ok", "source": "uploaded.crbl"}
+    deps.client.packs.upload_async.assert_awaited_once_with(
+        filename="valid.crbl",
+        request_body=b"ok",
+        timeout_ms=10000,
+    )

@@ -10,6 +10,7 @@ from cribl_control_plane import CriblControlPlane
 from cribl_control_plane.models.security import Security
 from fastmcp import Context, FastMCP
 
+from ..config import DEFAULT_MAX_PACK_UPLOAD_BYTES
 from ..operations.packs import (
     PackSecurityPolicy,
     PackUpdateRequest,
@@ -23,6 +24,7 @@ from ..operations.packs import (
     upload_pack,
     validate_pack_install_request,
     validate_pack_update_request,
+    validate_pack_upload_request,
 )
 from .common import resolve_tool_deps
 from .params import (
@@ -76,6 +78,8 @@ def _pack_security_policy(deps: SimpleNamespace) -> PackSecurityPolicy:
     return PackSecurityPolicy(
         allow_custom_functions=bool(getattr(deps.config, "allow_custom_pack_functions", False)),
         allowed_source_hosts=tuple(getattr(deps.config, "allowed_pack_source_hosts", ())),
+        pack_upload_dir=getattr(deps.config, "pack_upload_dir", None),
+        max_pack_upload_bytes=int(getattr(deps.config, "max_pack_upload_bytes", DEFAULT_MAX_PACK_UPLOAD_BYTES)),
     )
 
 
@@ -336,7 +340,8 @@ def register(app: FastMCP, *, deps: SimpleNamespace) -> None:  # ruff: ignore[co
         name="upload_pack",
         description=(
             "Upload a local .crbl Pack file and return the source value to pass to install_pack. "
-            "The file_path is resolved on the MCP server host. "
+            "Files must be regular .crbl files inside the configured pack_upload_dir (symlinks are rejected) "
+            "and must not exceed max_pack_upload_bytes. "
             f"{_PACK_SCOPE_DESCRIPTION}"
         ),
         annotations={
@@ -353,14 +358,24 @@ def register(app: FastMCP, *, deps: SimpleNamespace) -> None:  # ruff: ignore[co
         product: PackProduct = "stream",
         group: PackGroup = None,
     ) -> dict[str, Any]:
+        def _preflight(policy: PackSecurityPolicy) -> None:
+            validate_pack_upload_request(file_path, policy=policy)
+
         async def _operation(
             client: CriblControlPlane,
             timeout_ms: int,
             server_url: str | None,
             security: Security,  # ruff: ignore[unused-function-parameter]
-            policy: PackSecurityPolicy,  # ruff: ignore[unused-function-parameter]
+            policy: PackSecurityPolicy,
         ) -> dict[str, Any]:
-            return await upload_pack(client, timeout_ms=timeout_ms, file_path=file_path, server_url=server_url)
+            return await upload_pack(
+                client,
+                timeout_ms=timeout_ms,
+                file_path=file_path,
+                server_url=server_url,
+                allowed_dir=policy.pack_upload_dir,
+                max_bytes=policy.max_pack_upload_bytes,
+            )
 
         return await _run_pack_operation(
             ctx,
@@ -372,6 +387,7 @@ def register(app: FastMCP, *, deps: SimpleNamespace) -> None:  # ruff: ignore[co
                 section_name="upload",
                 product=product,
                 group=group,
+                preflight_validator=_preflight,
             ),
         )
 

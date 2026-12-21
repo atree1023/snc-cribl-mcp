@@ -1,9 +1,12 @@
 """Helpers for managing top-level and distributed worker-group or Edge-fleet Cribl Packs."""
 
 import asyncio
+import errno
 import ipaddress
+import os
 import re
 import socket
+import stat
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -16,6 +19,7 @@ from cribl_control_plane.errors import CriblControlPlaneError, ResponseValidatio
 from cribl_control_plane.models.productscore import ProductsCore
 from cribl_control_plane.models.security import Security
 
+from ..config import DEFAULT_MAX_PACK_UPLOAD_BYTES
 from .common import (
     DEFAULT_MAX_CONCURRENCY,
     HTTP_NOT_FOUND,
@@ -165,10 +169,12 @@ _SETTINGS_CATEGORY_NAMES: dict[str, str] = {
 
 @dataclass(frozen=True, slots=True)
 class PackSecurityPolicy:
-    """Server-side policy controlling Pack source hosts and custom JavaScript functions."""
+    """Server-side policy controlling Pack source hosts, local uploads, and custom JavaScript functions."""
 
     allow_custom_functions: bool = False
     allowed_source_hosts: tuple[str, ...] = ()
+    pack_upload_dir: Path | None = None
+    max_pack_upload_bytes: int = DEFAULT_MAX_PACK_UPLOAD_BYTES
 
 
 @dataclass(frozen=True, slots=True)
@@ -1059,16 +1065,166 @@ def _pack_update_kwargs(
     return kwargs
 
 
-def _resolve_pack_file(file_path: str | Path) -> Path:
-    """Return an existing Pack file path or raise a clear error."""
-    path = Path(file_path).expanduser()
-    if not path.is_file():
-        msg = f"Pack file not found: {path}"
+def _validate_max_pack_upload_bytes(max_bytes: int) -> int:
+    """Ensure the configured local Pack upload byte limit is a positive integer."""
+    if isinstance(max_bytes, bool) or max_bytes < 1:
+        msg = "max_pack_upload_bytes must be a positive integer."
         raise ValueError(msg)
-    if path.suffix.lower() != ".crbl":
-        msg = f"Invalid Pack file extension: {path.suffix}. Expected .crbl"
+    return max_bytes
+
+
+def _normalize_allowed_upload_dir(allowed_dir: str | Path | None) -> Path:
+    """Return the canonical allowed Pack upload directory or raise ValueError."""
+    if allowed_dir is None:
+        msg = "Local Pack uploads require pack_upload_dir to be configured in config.toml."
         raise ValueError(msg)
-    return path
+    if isinstance(allowed_dir, str) and not allowed_dir.strip():
+        msg = "Local Pack uploads require pack_upload_dir to be configured in config.toml."
+        raise ValueError(msg)
+    canonical = Path(allowed_dir).expanduser().resolve()
+    if not canonical.is_dir():
+        msg = "Configured pack_upload_dir does not exist or is not a directory."
+        raise ValueError(msg)
+    return canonical
+
+
+def _reject_relative_symlink_components(raw_path: Path, *, allowed_dir: Path) -> None:
+    """Reject symlinks and escapes while walking a relative path beneath allowed_dir."""
+    current = allowed_dir
+    for part in raw_path.parts:
+        if part in {"", "."}:
+            continue
+        if part == "..":
+            current = current.parent
+            if not current.is_relative_to(allowed_dir):
+                msg = "Pack file path must be within the configured pack_upload_dir."
+                raise ValueError(msg)
+            continue
+        current /= part
+        if current.is_symlink():
+            msg = "Symlinks are not allowed for Pack uploads."
+            raise ValueError(msg)
+
+
+def _reject_symlink_components(candidate: Path, *, allowed_dir: Path, raw_path: Path) -> None:
+    """Reject symlinks at the target or any intermediate component beneath allowed_dir."""
+    if candidate.is_symlink():
+        msg = "Symlinks are not allowed for Pack uploads."
+        raise ValueError(msg)
+    if not raw_path.is_absolute():
+        _reject_relative_symlink_components(raw_path, allowed_dir=allowed_dir)
+        return
+
+    for parent in candidate.parents:
+        if parent == allowed_dir:
+            return
+        if parent.is_symlink():
+            msg = "Symlinks are not allowed for Pack uploads."
+            raise ValueError(msg)
+        if parent.resolve(strict=False) == allowed_dir:
+            return
+
+
+def _resolve_pack_file(file_path: str | Path, *, allowed_dir: str | Path | None) -> Path:
+    """Return a canonical regular .crbl Pack file confined to allowed_dir."""
+    base_dir = _normalize_allowed_upload_dir(allowed_dir)
+    raw_text = str(file_path)
+    if not raw_text.strip():
+        msg = "Pack file_path must not be blank."
+        raise ValueError(msg)
+    if "\x00" in raw_text:
+        msg = "Pack file_path must not contain null bytes."
+        raise ValueError(msg)
+
+    raw_path = Path(file_path)
+    candidate = raw_path if raw_path.is_absolute() else base_dir / raw_path
+
+    _reject_symlink_components(candidate, allowed_dir=base_dir, raw_path=raw_path)
+
+    # Check lexical confinement before strict resolution to avoid an outside existence oracle.
+    if not candidate.resolve(strict=False).is_relative_to(base_dir):
+        msg = "Pack file path must be within the configured pack_upload_dir."
+        raise ValueError(msg)
+
+    try:
+        resolved = candidate.resolve(strict=True)
+    except OSError as exc:
+        msg = "Pack file not found."
+        raise ValueError(msg) from exc
+
+    if not resolved.is_relative_to(base_dir):
+        msg = "Pack file path must be within the configured pack_upload_dir."
+        raise ValueError(msg)
+    if resolved.suffix.lower() != ".crbl":
+        msg = f"Invalid Pack file extension: {resolved.suffix}. Expected .crbl"
+        raise ValueError(msg)
+    if not resolved.is_file():
+        msg = "Pack file must be a regular file."
+        raise ValueError(msg)
+    return resolved
+
+
+def _read_pack_file_bytes(path: Path, *, max_bytes: int) -> bytes:
+    """Safely open, stat, size-check, and read a regular Pack file without following symlinks."""
+    validated_max = _validate_max_pack_upload_bytes(max_bytes)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            msg = "Symlinks are not allowed for Pack uploads."
+            raise ValueError(msg) from exc
+        if exc.errno == errno.ENOENT:
+            msg = "Pack file not found."
+            raise ValueError(msg) from exc
+        msg = f"Unable to open Pack file: {exc.strerror or type(exc).__name__}"
+        raise ValueError(msg) from exc
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            msg = "Pack file must be a regular file."
+            raise ValueError(msg)
+        if st.st_size > validated_max:
+            msg = f"Pack file exceeds maximum allowed size of {validated_max} bytes."
+            raise ValueError(msg)
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            data = handle.read(validated_max + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+    if len(data) > validated_max:
+        msg = f"Pack file exceeds maximum allowed size of {validated_max} bytes."
+        raise ValueError(msg)
+    return data
+
+
+def validate_pack_upload_request(
+    file_path: str | Path,
+    *,
+    policy: PackSecurityPolicy | None = None,
+) -> Path:
+    """Validate a local Pack upload path and file size against the active security policy."""
+    effective_policy = policy or PackSecurityPolicy()
+    max_bytes = _validate_max_pack_upload_bytes(effective_policy.max_pack_upload_bytes)
+    resolved = _resolve_pack_file(file_path, allowed_dir=effective_policy.pack_upload_dir)
+    try:
+        st = resolved.lstat()
+    except OSError as exc:
+        msg = "Pack file not found."
+        raise ValueError(msg) from exc
+    if stat.S_ISLNK(st.st_mode):
+        msg = "Symlinks are not allowed for Pack uploads."
+        raise ValueError(msg)
+    if not stat.S_ISREG(st.st_mode):
+        msg = "Pack file must be a regular file."
+        raise ValueError(msg)
+    if st.st_size > max_bytes:
+        msg = f"Pack file exceeds maximum allowed size of {max_bytes} bytes."
+        raise ValueError(msg)
+    return resolved
 
 
 async def resolve_pack_group_scope(
@@ -1497,10 +1653,13 @@ async def upload_pack(
     timeout_ms: int,
     file_path: str | Path,
     server_url: str | None = None,
+    allowed_dir: str | Path | None = None,
+    max_bytes: int = DEFAULT_MAX_PACK_UPLOAD_BYTES,
 ) -> dict[str, Any]:
     """Upload a local Pack file and return the install source returned by Cribl."""
-    path = _resolve_pack_file(file_path)
-    request_body = await asyncio.to_thread(path.read_bytes)
+    validated_max = _validate_max_pack_upload_bytes(max_bytes)
+    path = _resolve_pack_file(file_path, allowed_dir=allowed_dir)
+    request_body = await asyncio.to_thread(_read_pack_file_bytes, path, max_bytes=validated_max)
 
     return await _run_pack_api_call(
         lambda: client.packs.upload_async(
@@ -1588,4 +1747,5 @@ __all__ = [
     "validate_pack_install_request",
     "validate_pack_source",
     "validate_pack_update_request",
+    "validate_pack_upload_request",
 ]
