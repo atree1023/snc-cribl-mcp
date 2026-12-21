@@ -8,7 +8,7 @@ import pytest
 from pydantic import ValidationError
 
 import snc_cribl_mcp.config as config_module
-from snc_cribl_mcp.config import CriblConfig
+from snc_cribl_mcp.config import CriblConfig, server_env_fragment
 
 
 def _write_config(path: Path, content: str) -> None:
@@ -703,3 +703,19 @@ def test_cribl_config_accepts_url_alias_and_base_url_name() -> None:
     assert from_alias.base_url == "https://cribl.example.com/api/v1"
     assert from_name.base_url == "https://cribl.example.com/api/v1"
     assert from_alias == from_name
+
+
+@pytest.mark.parametrize(
+    ("raw_value", "expected"),
+    [
+        ("prod", "PROD"),
+        ("golden.oak-01", "GOLDEN_OAK_01"),
+        ("  --my.server/name--  ", "MY_SERVER_NAME"),
+        ("svc__user@example.com", "SVC_USER_EXAMPLE_COM"),
+        ("---", ""),
+        ("", ""),
+    ],
+)
+def test_server_env_fragment_normalizes_values(raw_value: str, expected: str) -> None:
+    """server_env_fragment should normalize names into uppercase env-safe fragments."""
+    assert server_env_fragment(raw_value) == expected

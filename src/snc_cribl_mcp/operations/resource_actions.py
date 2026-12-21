@@ -27,6 +27,7 @@ from .common import (
     encode_path_segment,
     get_auth_headers,
     get_group_url,
+    require_security,
     serialize_model,
     validate_path_segment,
 )
@@ -374,14 +375,11 @@ def _serialize_items(response: object, *, context: str = "SDK response") -> list
     return [serialize_model(item) for item in raw_items]
 
 
-def _require_security(kind: ResourceKind, security: Security | None, client: CriblControlPlane | None = None) -> Security:
+def _direct_http_security(kind: ResourceKind, security: Security | None, client: CriblControlPlane) -> Security:
     """Return bearer security for direct HTTP resources or raise a clear error."""
-    if kind in CONNECTOR_ENDPOINTS and client is not None:
+    if kind in CONNECTOR_ENDPOINTS:
         return config_security(client, security)
-    if security is None:
-        msg = f"Resource kind '{kind}' requires direct HTTP security."
-        raise ValueError(msg)
-    return security
+    return require_security(security, message=f"Resource kind '{kind}' requires direct HTTP security.")
 
 
 def _require_http_spec(kind: ResourceKind) -> ResourceSpec:
@@ -665,7 +663,7 @@ async def list_resource(
             client,
             kind,
             timeout_ms=timeout_ms,
-            security=_require_security(kind, security, client),
+            security=_direct_http_security(kind, security, client),
             group_id=group_id,
         )
 
@@ -699,7 +697,7 @@ async def get_resource(
             kind,
             item_id=item_id,
             timeout_ms=timeout_ms,
-            security=_require_security(kind, security, client),
+            security=_direct_http_security(kind, security, client),
             group_id=group_id,
             hydrate_lookup_content=hydrate_lookup_content,
         )
@@ -739,7 +737,7 @@ async def create_resource(
             action="create",
             item=item,
             timeout_ms=timeout_ms,
-            security=_require_security(kind, security, client),
+            security=_direct_http_security(kind, security, client),
             group_id=group_id,
         )
 
@@ -777,7 +775,7 @@ async def update_resource(
             item_id=item_id,
             item=item,
             timeout_ms=timeout_ms,
-            security=_require_security(kind, security, client),
+            security=_direct_http_security(kind, security, client),
             group_id=group_id,
         )
 
@@ -812,7 +810,7 @@ async def append_resource(
         client,
         method="POST",
         url=f"{_direct_item_url(client, http_spec, group_id, item_id)}/append",
-        security=_require_security(kind, security, client),
+        security=_direct_http_security(kind, security, client),
         timeout_ms=timeout_ms,
         json_body=cast("list[dict[str, Any]]", clean_item.get("routes", [])),
     )

@@ -36,6 +36,7 @@ from .common import (
     list_groups_minimal,
     normalize_group_text,
     optional_str,
+    require_security,
     select_group_match,
     serialize_model,
     unwrap_sdk_response,
@@ -720,14 +721,6 @@ async def _gather_pack_http_categories(
     return {category_names[endpoint_kind]: category for endpoint_kind, category in zip(endpoints, results, strict=True)}
 
 
-def _require_security(security: Security | None) -> Security:
-    """Return direct-HTTP security or fail with a clear validation error."""
-    if security is not None:
-        return security
-    msg = "security is required for HTTP-backed Pack kinds"
-    raise ValueError(msg)
-
-
 def _aggregate_kind(kind: PackObjectKind | None) -> bool:
     """Return whether a Pack kind targets a multi-section aggregate."""
     return kind in {None, "knowledge", "settings"}
@@ -1196,7 +1189,7 @@ async def get_pack(  # ruff: ignore[too-many-return-statements]
             "objects": objects,
         }
 
-    http_security = _require_security(security)
+    http_security = require_security(security, message="security is required for HTTP-backed Pack kinds")
     if kind in _KNOWLEDGE_ENDPOINTS:
         objects = await _collect_shaped_http_section(
             client,

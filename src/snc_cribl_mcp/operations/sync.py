@@ -18,7 +18,9 @@ from ..models.json_types import JsonValue, canonical_json_digest
 from .common import (
     HTTP_NOT_FOUND,
     exception_detail,
+    extract_item_id,
     gather_bounded,
+    join_path,
     normalize_group_text,
     select_group_match,
 )
@@ -305,17 +307,6 @@ def _selection_warnings(selection: dict[str, Any], *, matched_count: int) -> lis
     return []
 
 
-def _resource_item_id(item: dict[str, Any]) -> str | None:
-    """Return the canonical item id from a serialized resource."""
-    item_id = item.get("id") or item.get("groupId")
-    return str(item_id) if item_id is not None else None
-
-
-def _join_path(prefix: str, suffix: str) -> str:
-    """Join nested diff segments into a dotted path."""
-    return suffix if not prefix else f"{prefix}.{suffix}"
-
-
 def _diff_paths(source: JsonValue, target: JsonValue, *, prefix: str = "") -> list[str]:  # ruff: ignore[complex-structure]
     """Return a bounded list of differing paths between two payloads."""
     if source == target:
@@ -328,7 +319,7 @@ def _diff_paths(source: JsonValue, target: JsonValue, *, prefix: str = "") -> li
         for key in sorted(set(source_dict) | set(target_dict)):
             if len(diffs) >= _MAX_DIFF_PATHS:
                 break
-            child = _join_path(prefix, str(key))
+            child = join_path(prefix, str(key))
             if key not in source_dict or key not in target_dict:
                 diffs.append(child)
                 continue
@@ -341,7 +332,7 @@ def _diff_paths(source: JsonValue, target: JsonValue, *, prefix: str = "") -> li
         source_list = source
         target_list = target
         if len(source_list) != len(target_list):
-            return [_join_path(prefix, "length")]
+            return [join_path(prefix, "length")]
         diffs: list[str] = []
         for index, (left, right) in enumerate(zip(source_list, target_list, strict=False)):
             if len(diffs) >= _MAX_DIFF_PATHS:
@@ -373,7 +364,7 @@ def _semantic_change_summary(  # ruff: ignore[complex-structure]
             return
         if isinstance(source_value, dict) and isinstance(target_value, dict):
             for key in sorted(set(source_value) | set(target_value)):
-                child = _join_path(prefix, str(key))
+                child = join_path(prefix, str(key))
                 if key not in target_value:
                     record("added", child)
                 elif key not in source_value:
@@ -383,7 +374,7 @@ def _semantic_change_summary(  # ruff: ignore[complex-structure]
             return
         if isinstance(source_value, list) and isinstance(target_value, list):
             if len(source_value) != len(target_value):
-                record("changed", _join_path(prefix, "length"))
+                record("changed", join_path(prefix, "length"))
                 return
             for index, (source_child, target_child) in enumerate(zip(source_value, target_value, strict=True)):
                 walk(source_child, target_child, prefix=f"{prefix}[{index}]")
@@ -444,7 +435,7 @@ async def _resolve_group_selector(
         raise ValueError(msg)
 
     group, matched_by = matched
-    group_id = _resource_item_id(group)
+    group_id = extract_item_id(group)
     if group_id is None:
         msg = (
             f"Resolved group selector '{selector}' on server '{resolved.server_name}' "
@@ -668,7 +659,7 @@ def _index_items(items: Iterable[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     """Index serialized items by id, skipping entries without a stable identifier."""
     indexed: dict[str, dict[str, Any]] = {}
     for item in items:
-        item_id = _resource_item_id(item)
+        item_id = extract_item_id(item)
         if item_id:
             indexed[item_id] = item
     return indexed

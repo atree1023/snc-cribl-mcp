@@ -8,6 +8,7 @@ from collections.abc import Iterator
 from typing import Any, cast
 
 from ..models.json_types import JsonValue
+from .common import join_path
 from .config_objects import ConfigObjectKind
 
 _MAX_DIFFERENCES = 100
@@ -60,10 +61,6 @@ _VOLATILE_LEAVES = {
 }
 
 
-def _join_path(prefix: str, suffix: str) -> str:
-    return suffix if not prefix else f"{prefix}.{suffix}"
-
-
 def _indexed_path(prefix: str, index: int) -> str:
     return f"{prefix}[{index}]" if prefix else f"[{index}]"
 
@@ -104,7 +101,7 @@ def _diff_paths(source: JsonValue, target: JsonValue, *, prefix: str = "") -> It
         return
     if isinstance(source, dict) and isinstance(target, dict):
         for key in sorted(source.keys() | target.keys()):
-            child = _join_path(prefix, key)
+            child = join_path(prefix, key)
             if key not in source or key not in target:
                 yield child
             else:
@@ -113,7 +110,7 @@ def _diff_paths(source: JsonValue, target: JsonValue, *, prefix: str = "") -> It
         for index, (left, right) in enumerate(zip(source, target, strict=False)):
             yield from _diff_paths(left, right, prefix=_indexed_path(prefix, index))
         if len(source) != len(target):
-            yield _join_path(prefix, "length")
+            yield join_path(prefix, "length")
     else:
         yield prefix or "$"
 

@@ -13,22 +13,18 @@ from ..client.cribl_client import (
     resolve_security,
     sdk_http_client,
 )
+from ..config import server_env_fragment
 from .common import HTTP_NOT_FOUND, encode_path_segment, get_auth_headers, validate_path_segment
 from .sync import _compare_items, _serialize_copy_error
 from .validation_errors import is_sensitive_field_name
 
 
-def _server_env_fragment(value: str) -> str:
-    """Return an env-safe fragment for server and user names."""
-    return re.sub(r"[^A-Z0-9]+", "_", value.upper()).strip("_")
-
-
 def _password_env_candidates(username: str, *, target_server: str | None = None) -> tuple[str, ...]:
     """Return supported environment variable names for a local user's password."""
-    user_fragment = _server_env_fragment(username)
+    user_fragment = server_env_fragment(username)
     candidates: list[str] = []
     if target_server is not None:
-        server_fragment = _server_env_fragment(target_server)
+        server_fragment = server_env_fragment(target_server)
         if server_fragment and user_fragment:
             candidates.extend(
                 [

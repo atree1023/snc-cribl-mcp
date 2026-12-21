@@ -183,6 +183,31 @@ def coerce_cursor(cursor: str | None) -> int:
     return max(parsed, 0)
 
 
+def as_dict(value: object) -> dict[str, Any] | None:
+    """Return a string-keyed dictionary when the value is a dict."""
+    if isinstance(value, dict):
+        return cast("dict[str, Any]", value)
+    return None
+
+
+def join_path(prefix: str, suffix: str) -> str:
+    """Join nested diff segments into a dotted path."""
+    return suffix if not prefix else f"{prefix}.{suffix}"
+
+
+def extract_item_id(item: dict[str, Any]) -> str | None:
+    """Return the canonical item id from a serialized resource."""
+    value = item.get("id") or item.get("groupId")
+    return str(value) if value is not None else None
+
+
+def require_security(security: Security | None, *, message: str) -> Security:
+    """Return direct-HTTP security or raise ValueError with the given message."""
+    if security is None:
+        raise ValueError(message)
+    return security
+
+
 def optional_str(value: object) -> str | None:
     """Return a non-empty string representation when available."""
     if value is None:
@@ -943,6 +968,7 @@ __all__ = [
     "GroupEntry",
     "HttpCollectionContext",
     "ProductResult",
+    "as_dict",
     "build_bounded_error_payload",
     "build_group_entry",
     "build_success_result",
@@ -959,13 +985,16 @@ __all__ = [
     "encode_path_segment",
     "exception_detail",
     "extract_group_id",
+    "extract_item_id",
     "gather_bounded",
     "get_auth_headers",
     "get_group_url",
     "handle_product_unavailable",
     "is_counted_sdk_response",
+    "join_path",
     "list_groups_minimal",
     "optional_str",
+    "require_security",
     "select_group_ids",
     "serialize_model",
     "unwrap_sdk_response",

@@ -213,14 +213,14 @@ def _get_keyring_password(service_name: str, username: str) -> str | None:
     return password or None
 
 
-def _server_env_fragment(server_name: str) -> str:
-    """Return the environment-variable fragment for a server name."""
-    return re.sub(r"[^A-Z0-9]+", "_", server_name.upper()).strip("_")
+def server_env_fragment(value: str) -> str:
+    """Return an uppercase environment-variable fragment for a server or user name."""
+    return re.sub(r"[^A-Z0-9]+", "_", value.upper()).strip("_")
 
 
 def _password_env_names(server_name: str) -> tuple[str, ...]:
     """Return per-server environment variable names for password fallback."""
-    fragment = _server_env_fragment(server_name)
+    fragment = server_env_fragment(server_name)
     if not fragment:
         return ()
 
@@ -546,5 +546,6 @@ __all__ = [
     "config_manifest_root",
     "configured_server_names",
     "resolve_server_name",
+    "server_env_fragment",
     "state_database_path",
 ]
