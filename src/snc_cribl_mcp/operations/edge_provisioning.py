@@ -41,7 +41,15 @@ async def leader_file_snapshot(server: str | None, files: list[str]) -> dict[str
     result: dict[str, Any] = {}
     for filename in files:
         diff = await collect_leader_git_diff(server, filename=filename, diff_line_limit=1)
-        result[filename] = {"diff_sha256": diff["diff_sha256"], "file_count": diff["summary"]["file_count"]}
+        summary = diff["summary"]
+        if (
+            summary["too_big_file_count"]
+            or summary["binary_file_count"]
+            or (diff["git"]["file_pending"] and not summary["file_count"])
+        ):
+            msg = f"Pending Leader file '{filename}' has no complete, reviewable diff."
+            raise ValueError(msg)
+        result[filename] = {"diff_sha256": diff["diff_sha256"], "file_count": summary["file_count"]}
     return result
 
 

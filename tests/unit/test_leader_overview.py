@@ -871,8 +871,9 @@ async def test_leader_overview_validation_errors_redact_secrets_in_ctx_error(
     assert any("nodes" in msg for msg in logged_messages)
 
 
-@pytest.mark.asyncio
+@pytest.mark.parametrize("page_count", [1, 4])
 async def test_collect_leader_overview_bounds_status_concurrency_across_stream_and_edge(
+    page_count: int,
     config: CriblConfig,
     mock_ctx: Context,
     monkeypatch: pytest.MonkeyPatch,
@@ -896,7 +897,9 @@ async def test_collect_leader_overview_bounds_status_concurrency_across_stream_a
                 server_url = str(kwargs["server_url"])
                 group_id = server_url.rsplit("/", maxsplit=1)[-1]
                 await asyncio.sleep(0.004)
-                return _Page([_Model({"id": f"st-{group_id}", "status": {"health": "green"}})])
+                return _Page(
+                    [_Model({"id": f"st-{group_id}-{kwargs['offset']}", "status": {"health": "green"}})], total_count=page_count
+                )
             finally:
                 in_flight -= 1
 
@@ -936,13 +939,13 @@ async def test_collect_leader_overview_bounds_status_concurrency_across_stream_a
         return result, peak_in_flight, total_status_calls
 
     default_result, default_peak, default_calls = await _run_with_limit(DEFAULT_MAX_CONCURRENCY)
-    assert default_calls == 40
+    assert default_calls == 40 * page_count
     assert 1 < default_peak <= DEFAULT_MAX_CONCURRENCY
     assert [g["id"] for g in default_result["products"]["stream"]["groups_with_nodes"]] == stream_group_ids
     assert [g["id"] for g in default_result["products"]["edge"]["groups_with_nodes"]] == edge_group_ids
 
     serial_result, serial_peak, serial_calls = await _run_with_limit(1)
-    assert serial_calls == 40
+    assert serial_calls == 40 * page_count
     assert serial_peak == 1
     assert [g["id"] for g in serial_result["products"]["stream"]["groups_with_nodes"]] == stream_group_ids
     assert [g["id"] for g in serial_result["products"]["edge"]["groups_with_nodes"]] == edge_group_ids

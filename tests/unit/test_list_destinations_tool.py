@@ -18,6 +18,8 @@ from snc_cribl_mcp.config import CriblConfig
 from snc_cribl_mcp.operations.destinations import collect_product_destinations as _collect_product_destinations
 from snc_cribl_mcp.tools.list_destinations import register as register_list_destinations
 
+pytestmark = pytest.mark.usefixtures("connector_lists")
+
 
 class _FakeApp:
     """Minimal stand-in for FastMCP app to capture registered tools."""

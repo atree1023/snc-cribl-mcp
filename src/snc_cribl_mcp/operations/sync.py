@@ -13,11 +13,12 @@ import httpx
 from cribl_control_plane.errors import CriblControlPlaneError
 from cribl_control_plane.models.productscore import ProductsCore
 
-from ..client.cribl_client import ResolvedControlPlane, connect_server_pair, resolve_optional_security
+from ..client.cribl_client import ResolvedControlPlane, connect_server_pair, resolve_optional_security, resolve_security
 from ..models.json_types import JsonValue, canonical_json_digest
 from .common import (
     HTTP_NOT_FOUND,
     exception_detail,
+    gather_bounded,
     normalize_group_text,
     select_group_match,
 )
@@ -25,11 +26,13 @@ from .common import GroupMatchField as CommonGroupMatchField
 from .resource_actions import (
     ResourceKind,
     ResourceSpec,
+    _hydrate_lookup_content,
     append_resource,
     canonicalize_resource_item,
     create_resource,
     get_resource,
     get_resource_spec,
+    group_copy_payload,
     list_resource,
     update_resource,
 )
@@ -673,13 +676,7 @@ def _index_items(items: Iterable[dict[str, Any]]) -> dict[str, dict[str, Any]]:
 
 def _copy_plan_snapshot(kind: ResourceKind, item: dict[str, Any]) -> dict[str, Any]:
     """Return write-relevant config state for copy-plan drift detection."""
-    snapshot = canonicalize_resource_item(kind, item)
-    snapshot.pop("status", None)
-    if kind == "lookups":
-        for key in ("_content", "_content_type"):
-            if key in item:
-                snapshot[key] = item[key]
-    return snapshot
+    return _canonical_compare_payload(kind, item)
 
 
 async def _bounded_map[T, R](
@@ -756,6 +753,7 @@ async def _inspect_target_item_for_plan(
             item_id=item_id,
             product=product,
             group_id=group_id,
+            hydrate_lookup_content=kind == "lookups",
         )
     except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - include target read failures in the reviewed plan
         return None, exc
@@ -826,6 +824,28 @@ def _plan_copy_item(
     }
 
 
+async def _group_update_payload(
+    target: ResolvedControlPlane,
+    product: ProductsCore | None,
+    item_id: str,
+    source_item: dict[str, Any],
+    target_item: dict[str, Any] | None,
+    *,
+    from_list: bool,
+) -> dict[str, Any]:
+    """A list can omit managed state. Refresh batch targets before complete PATCHes."""
+    if target_item is None or target_item.get("id") != item_id:
+        msg = "Missing or unexpected target group for update."
+        raise ValueError(msg)
+    if from_list:
+        current = await _get_scope_item(target, "groups", item_id=item_id, product=product)
+        if _compare_items("groups", item_id, target_item, current)["status"] != "in_sync":
+            msg = "Target group settings changed after review."
+            raise ValueError(msg)
+        target_item = current
+    return group_copy_payload(source_item, target_item)
+
+
 async def _execute_copy_inspection(
     inspection: CopyInspection,
     *,
@@ -833,9 +853,10 @@ async def _execute_copy_inspection(
     kind: ResourceKind,
     product: ProductsCore | None,
     resolved_target_group_id: str | None,
+    from_list: bool = False,
 ) -> dict[str, Any]:
     """Execute one planned copy mutation with per-item failure isolation."""
-    current_item_id, source_item, _target_item, plan_result = inspection
+    current_item_id, source_item, target_item, plan_result = inspection
     planned_action = plan_result.get("action")
     if planned_action in {"failed", "unsupported"}:
         return plan_result
@@ -848,7 +869,7 @@ async def _execute_copy_inspection(
             await create_resource(
                 target.client,
                 kind,
-                item=source_item,
+                item=group_copy_payload(source_item) if kind == "groups" else source_item,
                 timeout_ms=target.config.timeout_ms,
                 product=product,
                 group_id=resolved_target_group_id,
@@ -867,11 +888,16 @@ async def _execute_copy_inspection(
             )
             action = "appended"
         else:
+            update_item = (
+                await _group_update_payload(target, product, current_item_id, source_item, target_item, from_list=from_list)
+                if kind == "groups"
+                else source_item
+            )
             await update_resource(
                 target.client,
                 kind,
                 item_id=current_item_id,
-                item=source_item,
+                item=update_item,
                 timeout_ms=target.config.timeout_ms,
                 product=product,
                 group_id=resolved_target_group_id,
@@ -922,6 +948,7 @@ async def _open_sync_scope(
     exclude_item_pattern: str | None,
     exclude_item_regex: str | None,
     case_sensitive: bool,
+    resolved_groups: tuple[ResolvedGroupSelector, ResolvedGroupSelector] | None = None,
 ) -> AsyncGenerator[_SyncScopeContext]:
     """Resolve resource spec, item filters, server connections, and group selectors."""
     spec = get_resource_spec(kind)
@@ -941,7 +968,7 @@ async def _open_sync_scope(
         resolved_source_group_id = group_id
         resolved_target_group_id = effective_target_group
         if spec.scope == "group":
-            source_group, target_group = await asyncio.gather(
+            source_group, target_group = resolved_groups or await asyncio.gather(
                 _resolve_group_selector(source, selector=group_id, product=product),
                 _resolve_group_selector(target, selector=effective_target_group, product=product),
             )
@@ -963,6 +990,48 @@ async def _open_sync_scope(
             item_filter=item_filter,
             item_selection=item_selection,
         )
+
+
+async def _hydrate_selected_lookups(
+    scope: _SyncScopeContext,
+    item_ids: Iterable[str],
+    *,
+    source: dict[str, dict[str, Any]] | None = None,
+    target: dict[str, dict[str, Any]],
+    retain_source: bool = False,
+    errors: dict[str, Exception] | None = None,
+) -> None:
+    """Read just the selected files, sharing one concurrency limit across both Leaders."""
+
+    async def _download(
+        resolved: ResolvedControlPlane,
+        group_id: str | None,
+        index: dict[str, dict[str, Any]],
+        item_id: str,
+        *,
+        retain: bool,
+    ) -> None:
+        try:
+            index[item_id] = await _hydrate_lookup_content(
+                resolved.client,
+                item=index[item_id],
+                group_id=group_id,
+                security=await resolve_security(resolved),
+                timeout_ms=resolved.config.timeout_ms,
+                retain_content=retain,
+            )
+        except Exception as exc:
+            if errors is None:
+                raise
+            errors[item_id] = exc
+
+    downloads: list[Awaitable[None]] = []
+    for item_id in item_ids:
+        if source is not None and item_id in source:
+            downloads.append(_download(scope.source, scope.resolved_source_group_id, source, item_id, retain=retain_source))
+        if item_id in target:
+            downloads.append(_download(scope.target, scope.resolved_target_group_id, target, item_id, retain=False))
+    await gather_bounded(downloads)
 
 
 def _build_sync_response_metadata(
@@ -1011,6 +1080,7 @@ async def validate_resource_sync(
     exclude_item_regex: str | None = None,
     case_sensitive: bool = False,
     include_payloads: bool | Literal["different"] = False,
+    _resolved_groups: tuple[ResolvedGroupSelector, ResolvedGroupSelector] | None = None,
 ) -> dict[str, Any]:
     """Validate whether two leaders are in sync for a resource scope."""
     async with _open_sync_scope(
@@ -1026,6 +1096,7 @@ async def validate_resource_sync(
         exclude_item_pattern=exclude_item_pattern,
         exclude_item_regex=exclude_item_regex,
         case_sensitive=case_sensitive,
+        resolved_groups=_resolved_groups,
     ) as scope:
         if item_id is not None:
             source_item, target_item = await asyncio.gather(
@@ -1035,6 +1106,7 @@ async def validate_resource_sync(
                     item_id=item_id,
                     product=product,
                     group_id=scope.resolved_source_group_id,
+                    hydrate_lookup_content=kind == "lookups",
                 ),
                 _maybe_get_item(
                     scope.target,
@@ -1042,6 +1114,7 @@ async def validate_resource_sync(
                     item_id=item_id,
                     product=product,
                     group_id=scope.resolved_target_group_id,
+                    hydrate_lookup_content=kind == "lookups",
                 ),
             )
             item_result = _compare_items(
@@ -1076,6 +1149,14 @@ async def validate_resource_sync(
         source_index = _index_items(source_items)
         target_index = _index_items(target_items)
         compared_ids = sorted(item_id for item_id in set(source_index) | set(target_index) if scope.item_filter(item_id))
+
+        if kind == "lookups":
+            await _hydrate_selected_lookups(
+                scope,
+                (key for key in compared_ids if key in source_index and key in target_index),
+                source=source_index,
+                target=target_index,
+            )
 
         results = [
             _compare_items(
@@ -1149,6 +1230,7 @@ async def copy_resource_config(  # ruff: ignore[complex-structure, too-many-bran
     ) as scope:
         target_items_by_id: dict[str, dict[str, Any]] = {}
         target_read_error: Exception | None = None
+        lookup_errors: dict[str, Exception] = {}
         if item_id is not None:
             source_item, (single_target_item, target_read_error) = await asyncio.gather(
                 _get_scope_item(
@@ -1177,7 +1259,6 @@ async def copy_resource_config(  # ruff: ignore[complex-structure, too-many-bran
                     kind,
                     product=product,
                     group_id=scope.resolved_source_group_id,
-                    hydrate_lookup_content=kind == "lookups",
                 ),
                 _list_target_items_for_plan(
                     scope.target,
@@ -1189,12 +1270,25 @@ async def copy_resource_config(  # ruff: ignore[complex-structure, too-many-bran
             source_items = _filter_indexed_items(_index_items(raw_source_items), scope.item_filter)
             if raw_target_items is not None:
                 target_items_by_id = _index_items(raw_target_items)
+            if kind == "lookups" and target_read_error is None:
+                await _hydrate_selected_lookups(
+                    scope,
+                    source_items,
+                    source=source_items,
+                    target=target_items_by_id,
+                    retain_source=not dry_run,
+                    errors=lookup_errors,
+                )
 
         inspections: list[CopyInspection] = []
         plan_items: list[dict[str, Any]] = []
         for current_item_id, source_item in source_items.items():
             target_item: dict[str, Any] | None = None
-            if target_read_error is not None:
+            if current_item_id in lookup_errors:
+                plan_result = _build_failed_copy_result(
+                    current_item_id, attempted_action="download_lookup", exc=lookup_errors[current_item_id]
+                )
+            elif target_read_error is not None:
                 plan_result = _build_failed_copy_result(
                     current_item_id,
                     attempted_action="inspect_target",
@@ -1272,6 +1366,7 @@ async def copy_resource_config(  # ruff: ignore[complex-structure, too-many-bran
                 kind=kind,
                 product=product,
                 resolved_target_group_id=scope.resolved_target_group_id,
+                from_list=item_id is None,
             )
 
         item_results = await _bounded_map(
@@ -1282,6 +1377,7 @@ async def copy_resource_config(  # ruff: ignore[complex-structure, too-many-bran
 
         successful_results = [result for result in item_results if result.get("action") in {"appended", "created", "updated"}]
         if validate_after and successful_results:
+            validation_errors: dict[str, Exception] = {}
             try:
                 if item_id is not None:
                     persisted_target = await _maybe_get_item(
@@ -1295,16 +1391,15 @@ async def copy_resource_config(  # ruff: ignore[complex-structure, too-many-bran
                     target_validation_items = {item_id: persisted_target} if persisted_target is not None else {}
                 else:
                     target_validation_items = _index_items(
-                        await list_resource(
-                            scope.target.client,
-                            kind,
-                            timeout_ms=scope.target.config.timeout_ms,
-                            product=product,
-                            group_id=scope.resolved_target_group_id,
-                            security=await resolve_optional_security(scope.target),
-                            hydrate_lookup_content=kind == "lookups",
-                        )
+                        await _list_scope_items(scope.target, kind, product=product, group_id=scope.resolved_target_group_id)
                     )
+                    if kind == "lookups":
+                        await _hydrate_selected_lookups(
+                            scope,
+                            (str(result["item_id"]) for result in successful_results),
+                            target=target_validation_items,
+                            errors=validation_errors,
+                        )
             except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - preserve successful writes even if validation lookup fails
                 validation_error = _serialize_copy_error(exc)
                 for result in successful_results:
@@ -1312,6 +1407,9 @@ async def copy_resource_config(  # ruff: ignore[complex-structure, too-many-bran
             else:
                 for result in successful_results:
                     current_item_id = str(result["item_id"])
+                    if current_item_id in validation_errors:
+                        result["validation_error"] = _serialize_copy_error(validation_errors[current_item_id])
+                        continue
                     result["validation"] = _compare_items(
                         kind,
                         current_item_id,

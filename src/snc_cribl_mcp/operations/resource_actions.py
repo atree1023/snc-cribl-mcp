@@ -6,11 +6,12 @@ intentionally independent of FastMCP ``Context`` so they can be reused by
 aggregate workflows such as cross-leader copy and sync validation.
 """
 
+import hashlib
 import inspect
 import re
 from copy import deepcopy
 from dataclasses import dataclass
-from functools import cache
+from functools import cache, partial
 from typing import Any, Literal, cast
 
 from cribl_control_plane import CriblControlPlane
@@ -20,6 +21,7 @@ from cribl_control_plane.models.security import Security
 from ..client.cribl_client import sdk_http_client
 from ..models.json_types import JsonValue
 from .common import (
+    HTTP_NOT_FOUND,
     collect_paginated_sdk_response_items,
     counted_sdk_response_items,
     encode_path_segment,
@@ -29,6 +31,7 @@ from .common import (
     serialize_model,
     validate_path_segment,
 )
+from .lossless_api import CONNECTOR_ENDPOINTS, config_security, request_config
 from .pipeline_api import request_pipelines
 
 type CrudAction = Literal["append", "create", "get", "list", "update"]
@@ -44,6 +47,20 @@ type ResourceKind = Literal[
 ]
 type ResourceScope = Literal["group", "product"]
 type ResourceTransport = Literal["http", "sdk"]
+
+# Generated 0.15 input/output models can drop OpenTelemetry and Cribl Lake
+# settings. Keep both directions on the same lossless path as pipeline JSON.
+_LOSSLESS_REQUESTS = {
+    "pipelines": request_pipelines,
+    "sources": partial(request_config, resource="sources"),
+    "destinations": partial(request_config, resource="destinations"),
+}
+_CONNECTOR_MANAGED_FIELDS = frozenset({"status", "notifications", "__srcGroup", "__srcOverridden"})
+_SOURCE_MANAGED_FIELDS = _CONNECTOR_MANAGED_FIELDS | {
+    "criblSourceProvenance",
+    "captureHeadersWarning",
+    "visibilityTimeoutWarning",
+}
 
 _DUMMY_CLIENT = CriblControlPlane(server_url="https://example.invalid")
 _METHOD_NAME_BY_ACTION: dict[CrudAction, str] = {
@@ -62,6 +79,34 @@ _METHOD_INFRASTRUCTURE_PARAMS = {
     "timeout_ms",
 }
 _CAMEL_BOUNDARY = re.compile(r"(?<!^)(?=[A-Z])")
+_LOOKUP_NON_CONFIG = frozenset(
+    {
+        "_content",
+        "_content_type",
+        "_content_sha256",
+        "fileInfo",
+        "modified",
+        "modifiedAt",
+        "pendingTask",
+        "rows",
+        "size",
+        "status",
+        "version",
+    }
+)
+# These are accepted by the create schema, but describe the installation or
+# the origin of a group. Cross-Leader copies must not change cloud provisioning.
+_GROUP_LOCAL_PARAMS = frozenset(
+    {
+        "cloud",
+        "estimated_ingest_rate",
+        "on_prem",
+        "provisioned",
+        "source_group_id",
+        "src_group",
+        "src_overridden",
+    }
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,13 +134,17 @@ RESOURCE_SPECS: dict[ResourceKind, ResourceSpec] = {
     ),
     "sources": ResourceSpec(
         kind="sources",
-        client_attr="sources",
+        client_attr=None,
+        transport="http",
+        endpoint_path=CONNECTOR_ENDPOINTS["sources"],
         scope="group",
         supported_actions=frozenset({"create", "get", "list", "update"}),
     ),
     "destinations": ResourceSpec(
         kind="destinations",
-        client_attr="destinations",
+        client_attr=None,
+        transport="http",
+        endpoint_path=CONNECTOR_ENDPOINTS["destinations"],
         scope="group",
         supported_actions=frozenset({"create", "get", "list", "update"}),
     ),
@@ -188,36 +237,41 @@ def _strip_none_and_copy(value: JsonValue) -> JsonValue:
 
 def _normalize_keyword_payload(kind: ResourceKind, action: CrudAction, item: dict[str, Any]) -> dict[str, Any]:
     """Normalize item data into explicit SDK keyword arguments."""
-    normalized = {_camel_to_snake(str(key)): _strip_none_and_copy(value) for key, value in item.items() if value is not None}
     allowed = _allowed_method_params(kind, action)
-    return {key: value for key, value in normalized.items() if key in allowed}
+    return {
+        name: deepcopy(value) for key, value in item.items() if value is not None and (name := _camel_to_snake(key)) in allowed
+    }
+
+
+def group_copy_payload(source: dict[str, Any], target: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Overlay portable settings on the target's managed state for a complete group PATCH."""
+    portable = _allowed_method_params("groups", "create") - _GROUP_LOCAL_PARAMS
+    payload = {key: value for key, value in source.items() if _camel_to_snake(key) in portable}
+    if target is not None:
+        if target.get("id") != source.get("id"):
+            msg = "Source and target group ids must match for a group update."
+            raise ValueError(msg)
+        # A group PATCH replaces all fields. Retain target-only values, including
+        # configVersion, worker counters and lookupDeployments, even if false or empty.
+        payload.update({key: value for key, value in target.items() if _camel_to_snake(key) not in portable})
+    return payload
 
 
 def _build_create_kwargs(kind: ResourceKind, item: dict[str, Any]) -> dict[str, Any]:
     """Build SDK create kwargs from a serialized resource item."""
-    clean_item = cast("dict[str, Any]", _strip_none_and_copy(item))
     if kind == "groups":
-        return _normalize_keyword_payload(kind, "create", clean_item)
-    if kind == "sources":
-        return {"request": clean_item}
-    if kind == "destinations":
-        return {"request": clean_item}
+        return _normalize_keyword_payload(kind, "create", item)
     msg = f"Create is not supported for resource kind '{kind}'."
     raise ValueError(msg)
 
 
 def _build_update_kwargs(kind: ResourceKind, item_id: str, item: dict[str, Any]) -> dict[str, Any]:
     """Build SDK update kwargs from a serialized resource item."""
-    clean_item = cast("dict[str, Any]", _strip_none_and_copy(item))
     if kind == "groups":
-        kwargs = _normalize_keyword_payload(kind, "update", clean_item)
+        kwargs = _normalize_keyword_payload(kind, "update", item)
         kwargs["id_param"] = item_id
-        kwargs["id"] = str(clean_item.get("id", item_id))
+        kwargs["id"] = str(item.get("id", item_id))
         return kwargs
-    if kind == "sources":
-        return {"id": item_id, "input_": clean_item}
-    if kind == "destinations":
-        return {"id": item_id, "output": clean_item}
     msg = f"Update is not supported for resource kind '{kind}'."
     raise ValueError(msg)
 
@@ -238,26 +292,46 @@ def _routes_table_payload(clean_item: dict[str, Any]) -> dict[str, Any]:
     return payload
 
 
-def canonicalize_resource_item(kind: ResourceKind, item: dict[str, Any]) -> dict[str, Any]:  # ruff: ignore[too-many-return-statements]
+def _lookup_metadata(item: dict[str, Any]) -> dict[str, Any]:
+    """Compare and write only portable metadata, excluding server-generated file details."""
+    return {key: value for key, value in item.items() if key not in _LOOKUP_NON_CONFIG and value is not None}
+
+
+def _lookup_bytes(item: dict[str, Any]) -> bytes:
+    """Avoid a lossy text transcoding step when copying a lookup."""
+    content = item.get("_content")
+    if isinstance(content, bytes):
+        return content
+    if isinstance(content, str):
+        return content.encode("utf-8")
+    msg = f"Lookup '{item['id']}' does not include downloadable content."
+    raise TypeError(msg)
+
+
+def canonicalize_resource_item(kind: ResourceKind, item: dict[str, Any]) -> dict[str, Any]:
     """Project a resource into a stable, comparable config payload."""
+    if kind in CONNECTOR_ENDPOINTS:
+        managed = _SOURCE_MANAGED_FIELDS if kind == "sources" else _CONNECTOR_MANAGED_FIELDS
+        return {key: deepcopy(value) for key, value in item.items() if key not in managed}
     if kind == "pipelines":
         # The raw pipeline write path preserves explicit nulls inside function config.
         # Review and drift digests must include the same state that will be written.
         return {"id": str(item["id"]), "conf": deepcopy(item["conf"])}
+    if kind == "lookups":
+        payload = _lookup_metadata(item)
+        digest = item.get("_content_sha256")
+        if digest is None and "_content" in item:
+            digest = hashlib.sha256(_lookup_bytes(item)).hexdigest()
+        if digest is not None:
+            payload["content_sha256"] = digest
+        return payload
+    if kind == "groups":
+        return _build_create_kwargs(kind, group_copy_payload(item))
     clean_item = cast("dict[str, Any]", _strip_none_and_copy(item))
     if kind in {"breakers", "variables"}:
         return clean_item
-    if kind == "lookups":
-        volatile_lookup_keys = {"_content", "_content_type", "pendingTask", "rows"}
-        return {key: value for key, value in clean_item.items() if key not in volatile_lookup_keys}
     if kind == "routes":
         return _routes_table_payload(clean_item)
-    if kind == "groups":
-        return _build_create_kwargs(kind, clean_item)
-    if kind == "sources":
-        return cast("dict[str, Any]", _build_create_kwargs(kind, clean_item)["request"])
-    if kind == "destinations":
-        return cast("dict[str, Any]", _build_create_kwargs(kind, clean_item)["request"])
     msg = f"Unsupported resource kind '{kind}'."
     raise ValueError(msg)
 
@@ -301,8 +375,10 @@ def _serialize_items(response: object, *, context: str = "SDK response") -> list
     return [serialize_model(item) for item in raw_items]
 
 
-def _require_security(kind: ResourceKind, security: Security | None) -> Security:
+def _require_security(kind: ResourceKind, security: Security | None, client: CriblControlPlane | None = None) -> Security:
     """Return bearer security for direct HTTP resources or raise a clear error."""
+    if kind in CONNECTOR_ENDPOINTS and client is not None:
+        return config_security(client, security)
     if security is None:
         msg = f"Resource kind '{kind}' requires direct HTTP security."
         raise ValueError(msg)
@@ -372,6 +448,7 @@ async def _hydrate_lookup_content(
     item: dict[str, Any],
     security: Security,
     timeout_ms: int,
+    retain_content: bool = True,
 ) -> dict[str, Any]:
     """Attach raw lookup content so lookups can be copied and compared."""
     item_id = item.get("id")
@@ -385,10 +462,17 @@ async def _hydrate_lookup_content(
         headers=get_auth_headers(security),
         timeout=timeout_ms / 1000,
     )
+    if response.status_code == HTTP_NOT_FOUND:
+        # A metadata GET already found the lookup. Never turn a missing body
+        # into a missing object (which would authorize a create).
+        msg = f"Could not download content for existing lookup '{item_id}'."
+        raise RuntimeError(msg)
     response.raise_for_status()
     hydrated = dict(item)
-    hydrated["_content"] = response.content.decode(response.encoding or "utf-8")
-    hydrated["_content_type"] = response.headers.get("content-type", "text/csv").split(";", maxsplit=1)[0]
+    hydrated["_content_sha256"] = hashlib.sha256(response.content).hexdigest()
+    if retain_content:
+        hydrated["_content"] = response.content
+        hydrated["_content_type"] = response.headers.get("content-type", "text/csv").split(";", maxsplit=1)[0]
     return hydrated
 
 
@@ -403,8 +487,8 @@ async def _direct_list_resource(
 ) -> list[dict[str, Any]]:
     """List a direct-HTTP resource in a group scope."""
     spec = _require_http_spec(kind)
-    if kind == "pipelines":
-        response = await request_pipelines(
+    if kind in _LOSSLESS_REQUESTS:
+        response = await _LOSSLESS_REQUESTS[kind](
             client,
             collection_url=_direct_collection_url(client, spec, group_id),
             timeout_ms=timeout_ms,
@@ -445,8 +529,8 @@ async def _direct_get_resource(
 ) -> dict[str, Any]:
     """Fetch one direct-HTTP resource item."""
     spec = _require_http_spec(kind)
-    if kind == "pipelines":
-        response = await request_pipelines(
+    if kind in _LOSSLESS_REQUESTS:
+        response = await _LOSSLESS_REQUESTS[kind](
             client,
             collection_url=_direct_collection_url(client, spec, group_id),
             item_id=item_id,
@@ -467,6 +551,11 @@ async def _direct_get_resource(
         msg = f"Resource '{kind}' with id '{item_id}' returned no items."
         raise RuntimeError(msg)
     item = items[0]
+    if kind in CONNECTOR_ENDPOINTS and (len(items) != 1 or item.get("id") != item_id):
+        # Raw connector JSON has no generated model enforcing the identity.
+        # Never authorize a copy from an ambiguous or unrelated detail response.
+        msg = f"Expected exactly one matching {kind} item for '{item_id}'."
+        raise RuntimeError(msg)
     if kind == "lookups" and hydrate_lookup_content:
         return await _hydrate_lookup_content(
             client,
@@ -488,17 +577,14 @@ async def _upload_lookup_content(
 ) -> str:
     """Upload lookup content and return the temporary filename from Cribl."""
     item_id = str(item["id"])
-    content = item.get("_content")
-    if not isinstance(content, str):
-        msg = f"Lookup '{item_id}' does not include downloadable content."
-        raise TypeError(msg)
+    content = _lookup_bytes(item)
 
     spec = _require_http_spec("lookups")
     response = await sdk_http_client(client).put(
         _direct_collection_url(client, spec, group_id),
         params={"filename": item_id},
         headers={**get_auth_headers(security), "Content-Type": str(item.get("_content_type") or "text/csv")},
-        content=content.encode("utf-8"),
+        content=content,
         timeout=timeout_ms / 1000,
     )
     response.raise_for_status()
@@ -512,8 +598,7 @@ async def _upload_lookup_content(
 
 def _lookup_write_payload(item: dict[str, Any], uploaded_filename: str) -> dict[str, Any]:
     """Build a create/update body for a lookup from hydrated metadata."""
-    ignored = {"_content", "_content_type", "fileInfo", "pendingTask", "rows", "size", "version"}
-    payload = {key: value for key, value in item.items() if key not in ignored and value is not None}
+    payload = _lookup_metadata(item)
     payload["id"] = str(item["id"])
     # Cribl requires the temporary upload name here, not the source lookup's original fileInfo metadata.
     payload["fileInfo"] = {"filename": uploaded_filename}
@@ -533,13 +618,13 @@ async def _direct_write_resource(
 ) -> list[dict[str, Any]]:
     """Create or update one direct-HTTP resource."""
     spec = _require_http_spec(kind)
-    if kind == "pipelines":
-        response = await request_pipelines(
+    if kind in _LOSSLESS_REQUESTS:
+        response = await _LOSSLESS_REQUESTS[kind](
             client,
             collection_url=_direct_collection_url(client, spec, group_id),
             method="POST" if action == "create" else "PATCH",
             item_id=None if action == "create" else item_id or str(item["id"]),
-            item=canonicalize_resource_item("pipelines", item),
+            item=canonicalize_resource_item(kind, item),
             timeout_ms=timeout_ms,
             security=security,
         )
@@ -587,12 +672,15 @@ async def list_resource(
 ) -> list[dict[str, Any]]:
     """List resource items within the requested scope."""
     spec = get_resource_spec(kind)
+    if spec.scope == "group" and group_id is None:
+        msg = f"Resource kind '{kind}' requires a group_id."
+        raise ValueError(msg)
     if spec.transport == "http":
         return await _direct_list_resource(
             client,
             kind,
             timeout_ms=timeout_ms,
-            security=_require_security(kind, security),
+            security=_require_security(kind, security, client),
             group_id=group_id,
             hydrate_lookup_content=hydrate_lookup_content,
         )
@@ -627,7 +715,7 @@ async def get_resource(
             kind,
             item_id=item_id,
             timeout_ms=timeout_ms,
-            security=_require_security(kind, security),
+            security=_require_security(kind, security, client),
             group_id=group_id,
             hydrate_lookup_content=hydrate_lookup_content,
         )
@@ -667,7 +755,7 @@ async def create_resource(
             action="create",
             item=item,
             timeout_ms=timeout_ms,
-            security=_require_security(kind, security),
+            security=_require_security(kind, security, client),
             group_id=group_id,
         )
 
@@ -705,7 +793,7 @@ async def update_resource(
             item_id=item_id,
             item=item,
             timeout_ms=timeout_ms,
-            security=_require_security(kind, security),
+            security=_require_security(kind, security, client),
             group_id=group_id,
         )
 
@@ -740,7 +828,7 @@ async def append_resource(
         client,
         method="POST",
         url=f"{_direct_item_url(client, http_spec, group_id, item_id)}/append",
-        security=_require_security(kind, security),
+        security=_require_security(kind, security, client),
         timeout_ms=timeout_ms,
         json_body=cast("list[dict[str, Any]]", clean_item.get("routes", [])),
     )
@@ -758,6 +846,7 @@ __all__ = [
     "create_resource",
     "get_resource",
     "get_resource_spec",
+    "group_copy_payload",
     "list_resource",
     "update_resource",
 ]

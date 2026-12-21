@@ -28,6 +28,7 @@ from snc_cribl_mcp.operations.common import (
     build_unavailable_result,
     collect_items_via_http,
     collect_items_via_sdk,
+    collect_paginated_sdk_response_items,
     extract_group_id,
     gather_bounded,
     get_auth_headers,
@@ -40,6 +41,29 @@ from snc_cribl_mcp.operations.common import (
     select_group_match,
     serialize_model,
 )
+
+
+async def test_sdk_pagination_holds_shared_permit_only_during_requests() -> None:
+    """A sequential SDK chain releases the request permit between pages."""
+    permits = asyncio.Semaphore(1)
+
+    class _Page:
+        def __init__(self, number: int) -> None:
+            self.number = number
+
+        @property
+        def items(self) -> list[int]:
+            assert not permits.locked()
+            return [self.number]
+
+        async def next(self) -> object | None:
+            assert permits.locked()
+            return _Page(self.number + 1) if self.number < 3 else None
+
+    items, count = await collect_paginated_sdk_response_items(_Page(1), page_semaphore=permits)
+    assert items == [1, 2, 3]
+    assert count == 3
+    assert not permits.locked()
 
 
 class TestSerializeModel:

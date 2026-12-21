@@ -867,6 +867,12 @@ async def _write_target(  # ruff: ignore[complex-structure, too-many-branches, t
     receipt_leader: dict[str, Any] = {}
     try:
         receipt_leader = await edge.leader_file_snapshot(target_server, _manifest_leader_files(manifest))
+        mapping_written = any(
+            result["kind"] == "fleet_mappings" and result["action"] in {"created", "updated"} for result in results
+        )
+        if mapping_written and not receipt_leader[edge.MAPPING_FILE]["file_count"]:
+            msg = f"Mapping write produced no reviewable change to '{edge.MAPPING_FILE}'."
+            raise ValueError(msg)  # ruff: ignore[raise-within-try]
     except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - an incomplete receipt must never authorize commits
         receipt_leader = {"error": build_bounded_error_payload(exc)}
     failed = sum(result["action"] == "failed" for result in results) + int("error" in receipt_leader)
@@ -1178,9 +1184,9 @@ async def validate_config_manifest(
                         "item_id": source["item_id"],
                         "status": comparison["status"],
                         "action": action,
-                        "functional_difference_count": len(comparison["functional_differences"]),
-                        "identity_difference_count": len(comparison["identity_differences"]),
-                        "volatile_difference_count": len(comparison["volatile_differences"]),
+                        "functional_difference_count": comparison["difference_counts"]["functional"],
+                        "identity_difference_count": comparison["difference_counts"]["identity"],
+                        "volatile_difference_count": comparison["difference_counts"]["volatile"],
                     }
                 )
         create = sum(item["action"] == "create" for item in items)

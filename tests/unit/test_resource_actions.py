@@ -1,6 +1,7 @@
 """Unit tests for context-free SDK CRUD helpers."""
 
 import asyncio
+import hashlib
 import json
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
@@ -40,30 +41,6 @@ def _make_response(*items: dict[str, Any]) -> MagicMock:
 def _request_json(request: httpx.Request) -> dict[str, Any]:
     """Return a decoded JSON request body for mock transport assertions."""
     return cast("dict[str, Any]", json.loads(request.content))
-
-
-@pytest.mark.asyncio
-async def test_create_resource_sources_uses_group_scope() -> None:
-    """Source creates should send the raw request payload to the group-scoped SDK endpoint."""
-    client = MagicMock()
-    client.sdk_configuration = MagicMock(server_url="https://cribl.example.com/api/v1")
-    client.sources.create_async = AsyncMock(return_value=_make_response({"id": "in_http"}))
-
-    item: dict[str, Any] = {"id": "in_http", "type": "http", "port": 10080}
-    await create_resource(
-        client,
-        "sources",
-        item=item,
-        timeout_ms=2000,
-        group_id="default",
-    )
-
-    client.sources.create_async.assert_awaited_once()
-    assert client.sources.create_async.await_args is not None
-    kwargs = client.sources.create_async.await_args.kwargs
-    assert kwargs["request"] == item
-    assert kwargs["timeout_ms"] == 2000
-    assert kwargs["server_url"] == "https://cribl.example.com/api/v1/m/default"
 
 
 @pytest.mark.asyncio
@@ -175,37 +152,15 @@ def test_canonicalize_resource_item_routes_defaults_and_preserves_fields() -> No
 
 
 @pytest.mark.asyncio
-async def test_list_resource_destinations_uses_group_scope() -> None:
-    """List operations should pass group-scoped server URLs to SDK methods."""
-    client = MagicMock()
-    client.sdk_configuration = MagicMock(server_url="https://cribl.example.com/api/v1")
-    client.destinations.list_async = AsyncMock(return_value=_make_response({"id": "splunk:hec"}))
-
-    items = await list_resource(
-        client,
-        "destinations",
-        timeout_ms=1200,
-        group_id="default",
-    )
-
-    assert items == [{"id": "splunk:hec"}]
-    client.destinations.list_async.assert_awaited_once()
-    assert client.destinations.list_async.await_args is not None
-    kwargs = client.destinations.list_async.await_args.kwargs
-    assert kwargs["timeout_ms"] == 1200
-    assert kwargs["server_url"] == "https://cribl.example.com/api/v1/m/default"
-
-
-@pytest.mark.asyncio
 async def test_list_resource_reads_current_sdk_result_wrapper() -> None:
     """Context-free list helpers should unwrap SDK 0.11 paginated results."""
     client = MagicMock()
     client.sdk_configuration = MagicMock(server_url="https://cribl.example.com/api/v1")
-    client.sources.list_async = AsyncMock(return_value=SimpleNamespace(result=_make_response({"id": "in_http"})))
+    client.groups.list_async = AsyncMock(return_value=SimpleNamespace(result=_make_response({"id": "default"})))
 
-    items = await list_resource(client, "sources", timeout_ms=1200, group_id="default")
+    items = await list_resource(client, "groups", timeout_ms=1200, product=ProductsCore.STREAM)
 
-    assert items == [{"id": "in_http"}]
+    assert items == [{"id": "default"}]
 
 
 @pytest.mark.asyncio
@@ -308,33 +263,6 @@ async def test_append_resource_rejects_non_route_resources() -> None:
         )
 
 
-@pytest.mark.asyncio
-async def test_update_resource_sources_and_destinations() -> None:
-    """Update helpers should build SDK-specific payload names for each kind."""
-    client = MagicMock()
-    client.sdk_configuration = MagicMock(server_url="https://cribl.example.com/api/v1")
-    client.sources.update_async = AsyncMock(return_value=_make_response({"id": "in_http"}))
-    client.destinations.update_async = AsyncMock(return_value=_make_response({"id": "splunk:hec"}))
-
-    source = {"id": "in_http", "type": "http", "port": 10080}
-    destination = {"id": "splunk:hec", "type": "splunk_hec", "endpoint": "https://example.com"}
-
-    await update_resource(client, "sources", item_id="in_http", item=source, timeout_ms=1000, group_id="default")
-    await update_resource(
-        client,
-        "destinations",
-        item_id="splunk:hec",
-        item=destination,
-        timeout_ms=1000,
-        group_id="default",
-    )
-
-    assert client.sources.update_async.await_args is not None
-    assert client.destinations.update_async.await_args is not None
-    assert client.sources.update_async.await_args.kwargs["input_"] == source
-    assert client.destinations.update_async.await_args.kwargs["output"] == destination
-
-
 def test_canonicalize_resource_item_covers_all_supported_payload_shapes() -> None:
     """Canonicalization should normalize all resource kinds into comparable payloads."""
     source = {
@@ -347,16 +275,8 @@ def test_canonicalize_resource_item_covers_all_supported_payload_shapes() -> Non
     pipeline: dict[str, Any] = {"id": "parse_firewall", "conf": {"functions": []}}
     group = {"id": "default", "description": "Default", "lookupDeployments": None, "type": "stream"}
 
-    assert canonicalize_resource_item("sources", source) == {
-        "id": "in_http",
-        "type": "http",
-        "nested": {"keep": [{"value": 1}]},
-    }
-    assert canonicalize_resource_item("destinations", destination) == {
-        "id": "splunk:hec",
-        "type": "splunk_hec",
-        "endpoint": "https://example.com",
-    }
+    assert canonicalize_resource_item("sources", source) == source
+    assert canonicalize_resource_item("destinations", destination) == destination
     assert canonicalize_resource_item("pipelines", pipeline) == {
         "id": "parse_firewall",
         "conf": {"functions": []},
@@ -370,7 +290,7 @@ def test_canonicalize_resource_item_covers_all_supported_payload_shapes() -> Non
             "version": "volatile",
             "_content": "a,b\n1,2\n",
         },
-    ) == {"id": "lookup.csv", "size": 10, "version": "volatile"}
+    ) == {"id": "lookup.csv", "content_sha256": hashlib.sha256(b"a,b\n1,2\n").hexdigest()}
     assert canonicalize_resource_item("variables", {"id": "var1", "value": "1"}) == {"id": "var1", "value": "1"}
 
 
@@ -404,7 +324,7 @@ def test_private_resource_helpers_reject_unsupported_shapes() -> None:
         resource_actions_module._require_security("variables", None)
 
     with pytest.raises(ValueError, match="not a direct HTTP resource"):
-        resource_actions_module._require_http_spec("sources")
+        resource_actions_module._require_http_spec("groups")
 
     spec = resource_actions_module.get_resource_spec("variables")
     with pytest.raises(ValueError, match="requires a group_id"):
@@ -581,7 +501,8 @@ async def test_direct_http_lookup_writes_upload_content_first() -> None:
                 "id": "sample.csv",
                 "size": 12,
                 "description": "sample lookup",
-                "_content": "a,b\n1,2\n",
+                "_content": b"a,b\n1,2\n",
+                "_content_sha256": hashlib.sha256(b"a,b\n1,2\n").hexdigest(),
                 "_content_type": "text/csv",
             }
         ]
@@ -629,7 +550,7 @@ async def test_direct_http_lookup_get_can_hydrate_content() -> None:
             hydrate_lookup_content=True,
         )
 
-    assert item["_content"] == "a,b\n1,2\n"
+    assert item["_content"] == b"a,b\n1,2\n"
     assert item["_content_type"] == "text/csv"
     assert [request.method for request in requests] == ["GET", "GET"]
 
@@ -813,8 +734,6 @@ _SDK_KINDS: list[resource_actions_module.ResourceKind] = [
 ]
 _SDK_CONTRACT_ITEMS: dict[str, dict[str, Any]] = {
     "groups": {"id": "default", "description": "Default", "isFleet": False, "onPrem": True},
-    "sources": {"id": "in_http", "type": "http", "port": 10080},
-    "destinations": {"id": "out_hec", "type": "splunk_hec", "url": "https://example.com"},
 }
 
 
@@ -841,7 +760,7 @@ def _autospec_sdk_client() -> SimpleNamespace:
 
 def test_resource_specs_match_the_installed_sdk_surface() -> None:
     """Every SDK-backed action must exist on the installed SDK; HTTP kinds must not name a component."""
-    assert set(_SDK_KINDS) == {"groups", "sources", "destinations"}
+    assert set(_SDK_KINDS) == {"groups"}
     for kind, spec in resource_actions_module.RESOURCE_SPECS.items():
         if spec.transport == "http":
             assert spec.client_attr is None, kind
@@ -858,7 +777,7 @@ def test_autospec_sdk_client_rejects_arguments_the_sdk_does_not_accept() -> None
     client = _autospec_sdk_client()
 
     with pytest.raises(TypeError, match="unexpected keyword argument"):
-        client.sources.get_async(id="in_http", id_param="in_http")
+        client.groups.get_async(product=ProductsCore.STREAM, id="default", id_param="default")
     with pytest.raises(TypeError, match="missing a required"):
         client.groups.get_async(id="default")
 
@@ -921,5 +840,5 @@ async def test_direct_list_resource_lookups_bounds_hydration_concurrency_and_pre
     assert download_count == 25
     assert 1 < peak_in_flight <= DEFAULT_MAX_CONCURRENCY
     assert [item["id"] for item in items] == lookup_ids
-    assert [item["_content"] for item in items] == [f"k,v\n{lookup_id},1\n" for lookup_id in lookup_ids]
+    assert [item["_content"] for item in items] == [f"k,v\n{lookup_id},1\n".encode() for lookup_id in lookup_ids]
     assert all(item["_content_type"] == "text/csv" for item in items)

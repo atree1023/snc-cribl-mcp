@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import sqlite3
 import threading
 import weakref
@@ -13,7 +14,8 @@ from pathlib import Path
 from typing import Any, Literal, cast
 from uuid import uuid4
 
-from ..config import MAX_JOB_POLL_INTERVAL_SECONDS
+from ..client.http_pool import aclose_http_clients
+from ..config import MAX_JOB_POLL_INTERVAL_SECONDS, resolve_server_name
 from .common import build_bounded_error_payload
 
 type JobRunner = Callable[[], Awaitable[dict[str, Any]]]
@@ -32,7 +34,18 @@ def _now() -> str:
 
 def _run_in_worker_loop(runner: JobRunner) -> dict[str, Any]:
     """Run one async mutation in a dedicated worker-thread event loop."""
-    return asyncio.run(runner())
+
+    async def run_and_close() -> dict[str, Any]:
+        try:
+            return await runner()
+        finally:
+            # The server lifespan only closes clients on its own event loop.
+            try:
+                await aclose_http_clients()
+            except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - preserve the actual mutation outcome
+                logging.getLogger(__name__).warning("Worker HTTP pool cleanup failed (%s).", type(exc).__name__)
+
+    return asyncio.run(run_and_close())
 
 
 def _empty_target_details() -> dict[str, dict[str, Any]]:
@@ -60,6 +73,12 @@ class _JobRecord:
     resume_of: str | None = None
     target_details: dict[str, dict[str, Any]] = field(default_factory=_empty_target_details)
     finished: asyncio.Event = field(default_factory=asyncio.Event)
+
+    def target_key(self, selector: str) -> str:
+        """Resolve aliases against the submitted identities, even after a config change."""
+        if selector in self.servers or selector in self.target_details:
+            return selector
+        return next((name for name in self.servers if name.lower() == selector.lower()), selector)
 
     def as_dict(self, *, include_result: bool, target: str | None = None) -> dict[str, Any]:
         """Return a stable public job snapshot."""
@@ -330,7 +349,7 @@ class VersionControlJobManager:
 
         return await self.submit_aggregate(
             operation=operation,
-            servers=(server or "default",),
+            servers=(server or None,),
             expected_plan_sha256=expected_plan_sha256,
             runner=_context_runner,
         )
@@ -339,7 +358,7 @@ class VersionControlJobManager:
         self,
         *,
         operation: str,
-        servers: Iterable[str],
+        servers: Iterable[str | None],
         expected_plan_sha256: str | None,
         runner: ContextJobRunner,
         request: dict[str, Any] | None = None,
@@ -348,12 +367,18 @@ class VersionControlJobManager:
     ) -> dict[str, Any]:
         """Queue a durable aggregate mutation serialized across every target server."""
         poll_interval = self.poll_interval()
-        self._ensure_database()
-        self._prune_completed_jobs()
-        normalized_servers = tuple(dict.fromkeys(server.strip() for server in servers if server.strip()))
+        normalized_servers = tuple(
+            dict.fromkeys(
+                resolve_server_name(server.strip() if server is not None else None)
+                for server in servers
+                if server is None or server.strip()
+            )
+        )
         if not normalized_servers:
             msg = "Aggregate jobs require at least one server."
             raise ValueError(msg)
+        self._ensure_database()
+        self._prune_completed_jobs()
         if resume_of is not None:
             prior = self._require_record(resume_of)
             if prior.operation != operation:
@@ -433,7 +458,7 @@ class VersionControlJobManager:
             raise ValueError(msg)
         if job_id is not None:
             record = self._require_record(job_id.strip())
-            normalized_target = target.strip() if target is not None else None
+            normalized_target = record.target_key(target.strip()) if target is not None else None
             # Validate target before waiting. Progress alone does not end the wait:
             # frequent progress updates must not recreate the client's tight loop.
             record.as_dict(include_result=False, target=normalized_target)
@@ -527,6 +552,7 @@ class VersionControlJobManager:
             raise ValueError(msg)
         with self._state_lock:
             record = self._require_record(job_id)
+            normalized = record.target_key(normalized)
             record.target_details[normalized] = dict(detail)
             if self._connection is not None:
                 with self._connection:

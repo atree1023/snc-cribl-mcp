@@ -7,9 +7,74 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 
+from snc_cribl_mcp.client.http_pool import get_http_client
 from snc_cribl_mcp.operations.version_control_jobs import JobContext, VersionControlJobManager
+
+pytestmark = pytest.mark.usefixtures("job_servers")
+
+
+async def test_job_aliases_share_a_lock_and_unrelated_servers_can_run() -> None:
+    """Default, case variants and aggregate jobs must serialize on the same configured Leader."""
+    manager = VersionControlJobManager()
+    started, release, second_started = threading.Event(), threading.Event(), threading.Event()
+
+    async def first() -> dict[str, Any]:
+        started.set()
+        release.wait(timeout=5)
+        return {}
+
+    async def second(context: JobContext) -> dict[str, Any]:
+        second_started.set()
+        context.set_target_detail("PROD", {"status": "noop"})
+        return {}
+
+    async def independent() -> dict[str, Any]:
+        return {}
+
+    initial = await manager.submit(operation="one", server=None, expected_plan_sha256=None, runner=first)
+    try:
+        assert await asyncio.to_thread(started.wait, 2)
+        alias = await manager.submit_aggregate(
+            operation="two",
+            servers=["PROD", "prod", "test"],
+            expected_plan_sha256=None,
+            runner=second,
+        )
+        # A literal server named "default" is distinct from the implicit first server.
+        other = await manager.submit(operation="other", server="default", expected_plan_sha256=None, runner=independent)
+        assert (await manager.get(job_id=other["job_id"], wait_seconds=2))["status"] == "completed"
+        assert initial["servers"] == ["prod"]
+        assert alias["servers"] == ["prod", "test"]
+        assert (await manager.get(job_id=alias["job_id"]))["status"] == "queued"
+        assert not second_started.is_set()
+    finally:
+        release.set()
+    assert (await manager.get(job_id=alias["job_id"], wait_seconds=2))["status"] == "completed"
+    assert second_started.is_set()
+    assert (await manager.get(job_id=alias["job_id"], target="Prod"))["target_detail"] == {"status": "noop"}
+    assert manager.target_details(alias["job_id"]) == {"prod": {"status": "noop"}}
+
+
+@pytest.mark.parametrize("fail", [True, False])
+async def test_job_closes_its_own_http_pool(*, fail: bool) -> None:
+    """Each worker must dispose of the clients on its event loop before shutdown."""
+    manager = VersionControlJobManager()
+    clients: list[httpx.AsyncClient] = []
+
+    async def run() -> dict[str, Any]:
+        clients.append(await get_http_client(verify_ssl=True, timeout_ms=1000))
+        if fail:
+            msg = "planned failure"
+            raise RuntimeError(msg)
+        return {}
+
+    handle = await manager.submit(operation="probe", server="prod", runner=run, expected_plan_sha256=None)
+    job = await manager.get(job_id=handle["job_id"], wait_seconds=3)
+    assert job["status"] == ("failed" if fail else "completed")
+    assert clients[0].is_closed
 
 
 async def _wait_for_terminal(manager: VersionControlJobManager, job_id: str) -> dict[str, Any]:
