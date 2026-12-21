@@ -61,7 +61,6 @@ async def _patch_system_settings(resolved: ResolvedControlPlane, settings: dict[
 
 
 def _compare_system_settings(
-    item_id: str,
     source_settings: dict[str, Any],
     target_settings: dict[str, Any],
     *,
@@ -70,7 +69,7 @@ def _compare_system_settings(
     """Compare raw system settings using the generic JSON diff path."""
     return _compare_items(
         "raw",
-        item_id,
+        "system_settings",
         source_settings,
         target_settings,
         include_payloads=include_payloads,
@@ -107,7 +106,6 @@ async def validate_system_settings_sync(
         source_settings = await _get_system_settings(source)
         target_settings = await _get_system_settings(target)
         item_result = _compare_system_settings(
-            "system_settings",
             source_settings,
             target_settings,
             include_payloads=include_payloads,
@@ -126,7 +124,7 @@ async def replicate_system_settings(
     async with connect_server_pair(source_server, target_server) as (source, target):
         source_settings = await _get_system_settings(source)
         target_settings = await _get_system_settings(target)
-        before = _compare_system_settings("system_settings", source_settings, target_settings)
+        before = _compare_system_settings(source_settings, target_settings)
 
         if before["status"] == "in_sync":
             action = "skipped"
@@ -154,7 +152,7 @@ async def replicate_system_settings(
         if validate_after:
             try:
                 target_after = await _get_system_settings(target)
-                result["validation"] = _compare_system_settings("system_settings", source_settings, target_after)
+                result["validation"] = _compare_system_settings(source_settings, target_after)
             except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - keep mutation result visible
                 result["validation_error"] = _serialize_copy_error(exc)
         return result

@@ -843,15 +843,12 @@ def _collect_external_edge_ancestors(
 async def _edge_ancestor_preflight(
     resolved: ResolvedControlPlane,
     target: GroupTarget,
-    *,
-    edge_targets: dict[str, GroupTarget] | None = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Inspect a targeted subfleet's ancestors and require them to be settled first."""
     if target.product != ProductsCore.EDGE or target.inherits is None:
         return [], []
 
-    if edge_targets is None:
-        edge_targets = {item.group_id: item for item in await _list_targets(resolved, (ProductsCore.EDGE,))}
+    edge_targets = {item.group_id: item for item in await _list_targets(resolved, (ProductsCore.EDGE,))}
 
     async def _load_status(parent: GroupTarget) -> dict[str, Any] | Exception:
         try:
