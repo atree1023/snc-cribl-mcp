@@ -2703,3 +2703,115 @@ async def test_scoped_diff_excludes_unrelated_changes_before_paging_and_hashing(
     assert first["diff_sha256"] == second["diff_sha256"]
     if scope == "group":
         assert first["pending_diff_sha256"] != second["pending_diff_sha256"]
+
+
+@pytest.mark.asyncio
+async def test_all_plan_blocks_push_only_conflicted_leader_without_duplicate_reasons(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A push-only all-target plan must block a conflicted Leader once while push=false stays unblocked."""
+    settled = _group_payload("default", product=ProductsCore.STREAM, local_changes=0, deployed="commit-1")
+    harness = _Harness((ProductsCore.STREAM, settled))
+    harness.global_ahead = 1
+    harness.global_conflicts = ["groups/other/local/cribl/inputs.yml"]
+    _install_harness(monkeypatch, harness)
+
+    push_plan = (await vc.commit_and_deploy_all("test", message="Push only", product="stream", push=True))["plan"]
+    assert push_plan["targets"][0]["action"] == "noop"
+    assert push_plan["leader_commit"]["action"] == "noop"
+    assert push_plan["push_action"] == "push"
+    assert push_plan["blocked_reasons"] == ["The Leader Git working tree contains conflicts."]
+    with pytest.raises(ValueError, match="blocked"):
+        await vc.commit_and_deploy_all(
+            "test",
+            message="Push only",
+            product="stream",
+            push=True,
+            dry_run=False,
+            expected_plan_sha256=push_plan["plan_sha256"],
+        )
+    assert harness.mutation_order == []
+
+    local_plan = (await vc.commit_and_deploy_all("test", message="Push only", product="stream", push=False))["plan"]
+    assert local_plan["push_action"] == "noop"
+    assert local_plan["blocked_reasons"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["dirty", "undeployed", "unreadable", "missing", "cycle"])
+async def test_edge_ancestor_preflight_parity_between_single_target_and_manifest(
+    monkeypatch: pytest.MonkeyPatch, scenario: str
+) -> None:
+    """Single-target and manifest Edge ancestor preflight must emit identical snapshots and blockers."""
+    root = _group_payload(
+        "root",
+        product=ProductsCore.EDGE,
+        local_changes=int(scenario == "dirty"),
+        deployed="commit-0" if scenario == "undeployed" else "commit-1",
+    )
+    mid = _group_payload(
+        "mid",
+        product=ProductsCore.EDGE,
+        local_changes=0,
+        deployed="commit-1",
+        inherits="child" if scenario == "cycle" else "root",
+    )
+    child = _group_payload("child", product=ProductsCore.EDGE, inherits="mid")
+    groups = [(ProductsCore.EDGE, mid), (ProductsCore.EDGE, child)]
+    if scenario != "missing":
+        groups.insert(0, (ProductsCore.EDGE, root))
+    harness = _Harness(*groups)
+    _install_harness(monkeypatch, harness)
+    if scenario == "unreadable":
+
+        async def _status(*, server_url: str | None = None, **kwargs: object) -> _Counted:
+            if harness._scope_group(server_url) == "root":
+                msg = "Root status unavailable"
+                raise RuntimeError(msg)
+            return await harness._status(server_url=server_url, **kwargs)
+
+        harness.client.versions.statuses.get_async.side_effect = _status
+
+    async with vc.connect_to_server("test") as resolved:
+        inventory = await vc._list_targets(resolved, (ProductsCore.EDGE,))
+        edge_targets = {target.group_id: target for target in inventory}
+        child_target = edge_targets["child"]
+        single_ancestors, single_blocks = await vc._edge_ancestor_preflight(resolved, child_target, edge_targets=edge_targets)
+        manifest_ancestors, manifest_blocks = await vc._manifest_ancestor_preflight(
+            resolved, targets=[child_target], inventory=inventory
+        )
+
+    assert single_ancestors == manifest_ancestors
+    assert single_blocks == manifest_blocks
+    expected_fragments = {
+        "dirty": "Edge ancestor 'root' has pending configuration",
+        "undeployed": "Edge ancestor 'root' has pending configuration",
+        "unreadable": "Cannot verify Edge ancestor 'root'",
+        "missing": "Cannot inspect Edge ancestor 'root'",
+        "cycle": "contains a cycle involving 'child'",
+    }
+    assert any(expected_fragments[scenario] in reason for reason in single_blocks)
+    if scenario in {"dirty", "undeployed", "unreadable"}:
+        assert [item["target"]["id"] for item in single_ancestors] == ["root", "mid"]
+
+
+@pytest.mark.asyncio
+async def test_push_config_git_emits_canonical_leader_blocked_reason_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """push_config_git must report Leader Git blockers in canonical conflict/versioning/remote/behind order."""
+    harness = _Harness()
+    harness.global_ahead = 1
+    harness.global_conflicts = ["local/cribl/settings.yml"]
+    harness.versioning = False
+    harness.remote = False
+    harness.global_behind = 2
+    _install_harness(monkeypatch, harness)
+
+    planned = await vc.push_config_git("test")
+    assert planned["plan"]["blocked_reasons"] == [
+        "The Leader Git working tree contains conflicts.",
+        "Git versioning is disabled for this Cribl Leader.",
+        "No remote Git repository is configured for this Cribl Leader.",
+        "The Leader branch is behind its remote; reconcile it before pushing.",
+    ]
