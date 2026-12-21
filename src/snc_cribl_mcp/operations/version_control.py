@@ -7,6 +7,7 @@ between review and execution.
 """
 
 import asyncio
+import inspect
 import re
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
@@ -777,18 +778,13 @@ def _blocked_edge_ancestor(
     return None
 
 
-async def _edge_ancestor_preflight(
-    resolved: ResolvedControlPlane,
+async def _walk_edge_ancestors(
     target: GroupTarget,
     *,
-    edge_targets: dict[str, GroupTarget] | None = None,
+    edge_targets: dict[str, GroupTarget],
+    load_status: Callable[[GroupTarget], Awaitable[dict[str, Any] | Exception] | dict[str, Any] | Exception],
 ) -> tuple[list[dict[str, Any]], list[str]]:
-    """Inspect a targeted subfleet's ancestors and require them to be settled first."""
-    if target.product != ProductsCore.EDGE or target.inherits is None:
-        return [], []
-
-    if edge_targets is None:
-        edge_targets = {item.group_id: item for item in await _list_targets(resolved, (ProductsCore.EDGE,))}
+    """Walk one Edge target's parent chain and collect ancestor snapshots and blockers."""
     ancestors: list[dict[str, Any]] = []
     blocked_reasons: list[str] = []
     seen = {target.group_id}
@@ -804,17 +800,17 @@ async def _edge_ancestor_preflight(
                 f"Cannot inspect Edge ancestor '{parent_id}'; deploy the parent chain before targeting '{target.group_id}'."
             )
             break
-        try:
-            git_status = await _group_status(resolved, parent)
-        except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - return a reviewable blocked plan
-            ancestors.append({"target": _target_ref(parent), "status": "error", "error": build_bounded_error_payload(exc)})
+        loaded = load_status(parent)
+        outcome = await loaded if inspect.isawaitable(loaded) else loaded
+        if isinstance(outcome, Exception):
+            ancestors.append({"target": _target_ref(parent), "status": "error", "error": build_bounded_error_payload(outcome)})
             blocked_reasons.append(
                 f"Cannot verify Edge ancestor '{parent_id}'; deploy the parent chain before targeting '{target.group_id}'."
             )
             break
 
-        ancestors.append({"target": _target_ref(parent), "status": "ok", "git": _compact_git_status(git_status)})
-        if not bool(git_status["clean"]) or bool(git_status["local_changes"]) or bool(git_status["deployment_pending"]):
+        ancestors.append({"target": _target_ref(parent), "status": "ok", "git": _compact_git_status(outcome)})
+        if not bool(outcome["clean"]) or bool(outcome["local_changes"]) or bool(outcome["deployment_pending"]):
             blocked_reasons.append(
                 f"Edge ancestor '{parent_id}' has pending configuration; commit and deploy the parent chain first."
             )
@@ -824,21 +820,14 @@ async def _edge_ancestor_preflight(
     return ancestors, blocked_reasons
 
 
-async def _manifest_ancestor_preflight(  # ruff: ignore[complex-structure, too-many-branches]
-    resolved: ResolvedControlPlane,
+def _collect_external_edge_ancestors(
+    external_targets: list[GroupTarget],
     *,
-    targets: list[GroupTarget],
-    inventory: list[GroupTarget],
-    semaphore: asyncio.Semaphore | None = None,
-) -> tuple[list[dict[str, Any]], list[str]]:
-    """Guard ancestors outside the selected subtrees without adding them to deployment scope."""
-    edge_targets = {target.group_id: target for target in inventory if target.product == ProductsCore.EDGE}
-    selected_ids = {target.group_id for target in targets if target.product == ProductsCore.EDGE}
-
+    edge_targets: dict[str, GroupTarget],
+) -> dict[str, GroupTarget]:
+    """Collect unique external Edge ancestors referenced by the selected subtrees."""
     unique_ancestors: dict[str, GroupTarget] = {}
-    for target in targets:
-        if target.product != ProductsCore.EDGE or target.inherits is None or target.inherits in selected_ids:
-            continue
+    for target in external_targets:
         seen = {target.group_id}
         parent_id: str | None = target.inherits
         while parent_id is not None and parent_id not in seen:
@@ -848,6 +837,47 @@ async def _manifest_ancestor_preflight(  # ruff: ignore[complex-structure, too-m
                 break
             unique_ancestors.setdefault(parent_id, parent)
             parent_id = parent.inherits
+    return unique_ancestors
+
+
+async def _edge_ancestor_preflight(
+    resolved: ResolvedControlPlane,
+    target: GroupTarget,
+    *,
+    edge_targets: dict[str, GroupTarget] | None = None,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Inspect a targeted subfleet's ancestors and require them to be settled first."""
+    if target.product != ProductsCore.EDGE or target.inherits is None:
+        return [], []
+
+    if edge_targets is None:
+        edge_targets = {item.group_id: item for item in await _list_targets(resolved, (ProductsCore.EDGE,))}
+
+    async def _load_status(parent: GroupTarget) -> dict[str, Any] | Exception:
+        try:
+            return await _group_status(resolved, parent)
+        except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - return a reviewable blocked plan
+            return exc
+
+    return await _walk_edge_ancestors(target, edge_targets=edge_targets, load_status=_load_status)
+
+
+async def _manifest_ancestor_preflight(
+    resolved: ResolvedControlPlane,
+    *,
+    targets: list[GroupTarget],
+    inventory: list[GroupTarget],
+    semaphore: asyncio.Semaphore | None = None,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Guard ancestors outside the selected subtrees without adding them to deployment scope."""
+    edge_targets = {target.group_id: target for target in inventory if target.product == ProductsCore.EDGE}
+    selected_ids = {target.group_id for target in targets if target.product == ProductsCore.EDGE}
+    external_targets = [
+        target
+        for target in targets
+        if target.product == ProductsCore.EDGE and target.inherits is not None and target.inherits not in selected_ids
+    ]
+    unique_ancestors = _collect_external_edge_ancestors(external_targets, edge_targets=edge_targets)
 
     read_semaphore = semaphore if semaphore is not None else asyncio.Semaphore(_DEFAULT_READ_CONCURRENCY)
 
@@ -862,45 +892,39 @@ async def _manifest_ancestor_preflight(  # ruff: ignore[complex-structure, too-m
 
     ancestors: dict[str, dict[str, Any]] = {}
     blocked_reasons: list[str] = []
-    for target in targets:
-        if target.product != ProductsCore.EDGE or target.inherits is None or target.inherits in selected_ids:
-            continue
+    for target in external_targets:
         if target.inherits in ancestors:
             continue
-        inspected: list[dict[str, Any]] = []
-        seen = {target.group_id}
-        parent_id = target.inherits
-        while parent_id is not None:
-            if parent_id in seen:
-                blocked_reasons.append(f"Edge fleet inheritance contains a cycle involving '{parent_id}'.")
-                break
-            seen.add(parent_id)
-            parent = edge_targets.get(parent_id)
-            if parent is None:
-                blocked_reasons.append(
-                    f"Cannot inspect Edge ancestor '{parent_id}'; deploy the parent chain before targeting '{target.group_id}'."
-                )
-                break
-            outcome = fetched_statuses[parent_id]
-            if isinstance(outcome, Exception):
-                inspected.append(
-                    {"target": _target_ref(parent), "status": "error", "error": build_bounded_error_payload(outcome)}
-                )
-                blocked_reasons.append(
-                    f"Cannot verify Edge ancestor '{parent_id}'; deploy the parent chain before targeting '{target.group_id}'."
-                )
-                break
-            inspected.append({"target": _target_ref(parent), "status": "ok", "git": _compact_git_status(outcome)})
-            if not bool(outcome["clean"]) or bool(outcome["local_changes"]) or bool(outcome["deployment_pending"]):
-                blocked_reasons.append(
-                    f"Edge ancestor '{parent_id}' has pending configuration; commit and deploy the parent chain first."
-                )
-            parent_id = parent.inherits
-
-        inspected.reverse()
+        inspected, target_blocks = await _walk_edge_ancestors(
+            target,
+            edge_targets=edge_targets,
+            load_status=lambda parent: fetched_statuses[parent.group_id],
+        )
+        blocked_reasons.extend(target_blocks)
         for ancestor in inspected:
             ancestors[str(ancestor["target"]["id"])] = ancestor
     return [ancestors[target.group_id] for target in edge_targets.values() if target.group_id in ancestors], blocked_reasons
+
+
+def _leader_git_blocked_reasons(
+    leader_status: dict[str, Any],
+    git_info: dict[str, Any] | None,
+    *,
+    check_conflict: bool,
+    check_push: bool,
+    require_versioning: bool = False,
+) -> list[str]:
+    """Return canonical Leader Git preflight blockers for mutation or push plans."""
+    reasons: list[str] = []
+    if check_conflict and leader_status["conflicted"]:
+        reasons.append("The Leader Git working tree contains conflicts.")
+    if (require_versioning or check_push) and git_info is not None and not git_info["versioning"]:
+        reasons.append("Git versioning is disabled for this Cribl Leader.")
+    if check_push and git_info is not None and not git_info["remote_configured"]:
+        reasons.append("No remote Git repository is configured for this Cribl Leader.")
+    if check_push and leader_status["behind"]:
+        reasons.append("The Leader branch is behind its remote; reconcile it before pushing.")
+    return reasons
 
 
 def _validate_message(message: str) -> str:
@@ -1285,15 +1309,15 @@ async def _build_group_plan(
     if git_status["conflicted"]:
         blocked_reasons.append("The group/fleet Git working tree contains conflicts.")
     leader_status = await _global_status(resolved)
-    if action != "noop" and leader_status["conflicted"]:
-        blocked_reasons.append("The Leader Git working tree contains conflicts.")
     git_info = await _git_info(resolved) if push and action != "noop" else None
-    if push and action != "noop" and git_info is not None and not git_info["versioning"]:
-        blocked_reasons.append("Git versioning is disabled for this Cribl Leader.")
-    if push and action != "noop" and git_info is not None and not git_info["remote_configured"]:
-        blocked_reasons.append("No remote Git repository is configured for this Cribl Leader.")
-    if push and action != "noop" and leader_status["behind"]:
-        blocked_reasons.append("The Leader branch is behind its remote; reconcile it before pushing.")
+    blocked_reasons.extend(
+        _leader_git_blocked_reasons(
+            leader_status,
+            git_info,
+            check_conflict=action != "noop",
+            check_push=push and action != "noop",
+        )
+    )
     edge_ancestors: list[dict[str, Any]] = []
     if action != "noop" and (deploy or effective):
         edge_ancestors, ancestor_blocks = await _edge_ancestor_preflight(resolved, target)
@@ -1483,14 +1507,15 @@ async def _build_leader_commit_plan(
     payload = {"items": [{"diffJson": list(diff_files.values())}]}
     pending = {"payload": payload, "sha256": canonical_json_digest(list(diff_files.values()))}
     git_info = await _git_info(resolved)
-    if status["conflicted"]:
-        blocked.append("The Leader Git working tree contains conflicts.")
-    if not git_info["versioning"]:
-        blocked.append("Git versioning is disabled for this Cribl Leader.")
-    if push and pending_files and not git_info["remote_configured"]:
-        blocked.append("No remote Git repository is configured for this Cribl Leader.")
-    if push and pending_files and status["behind"]:
-        blocked.append("The Leader branch is behind its remote; reconcile it before pushing.")
+    blocked.extend(
+        _leader_git_blocked_reasons(
+            status,
+            git_info,
+            check_conflict=True,
+            check_push=bool(push and pending_files),
+            require_versioning=True,
+        )
+    )
     body = {
         "server": resolved.server_name,
         "scope": "leader",
@@ -1726,15 +1751,12 @@ async def deploy_group_config(
         leader_status = await _global_status(resolved)
         action = "noop" if _same_version(target.config_version, normalized_version) else "deploy"
         git_info = await _git_info(resolved) if push and action == "deploy" else None
-        blocked_reasons: list[str] = []
-        if action == "deploy" and leader_status["conflicted"]:
-            blocked_reasons.append("The Leader Git working tree contains conflicts.")
-        if push and action == "deploy" and git_info is not None and not git_info["versioning"]:
-            blocked_reasons.append("Git versioning is disabled for this Cribl Leader.")
-        if push and action == "deploy" and git_info is not None and not git_info["remote_configured"]:
-            blocked_reasons.append("No remote Git repository is configured for this Cribl Leader.")
-        if push and action == "deploy" and leader_status["behind"]:
-            blocked_reasons.append("The Leader branch is behind its remote; reconcile it before pushing.")
+        blocked_reasons = _leader_git_blocked_reasons(
+            leader_status,
+            git_info,
+            check_conflict=action == "deploy",
+            check_push=push and action == "deploy",
+        )
         edge_ancestors: list[dict[str, Any]] = []
         if action == "deploy":
             edge_ancestors, ancestor_blocks = await _edge_ancestor_preflight(resolved, target)
@@ -1971,16 +1993,14 @@ async def _build_all_plan(
     blocked_reasons.extend(cast("list[str]", leader_plan.pop("blocked_reasons")))
     has_actions = deploy_planned or leader_plan["action"] == "commit"
     push_action = "push" if push and (has_actions or bool(leader_status["ahead"])) else "noop"
-    if has_actions and leader_status["conflicted"]:
-        blocked_reasons.append("The Leader Git working tree contains conflicts.")
-    if push_action == "push" and git_info is not None and not git_info["versioning"]:
-        blocked_reasons.append("Git versioning is disabled for this Cribl Leader.")
-    if push_action == "push" and git_info is not None and not git_info["remote_configured"]:
-        blocked_reasons.append("No remote Git repository is configured for this Cribl Leader.")
-    if push_action == "push" and leader_status["conflicted"]:
-        blocked_reasons.append("The Leader Git working tree contains conflicts.")
-    if push_action == "push" and leader_status["behind"]:
-        blocked_reasons.append("The Leader branch is behind its remote; reconcile it before pushing.")
+    blocked_reasons.extend(
+        _leader_git_blocked_reasons(
+            leader_status,
+            git_info,
+            check_conflict=has_actions or push_action == "push",
+            check_push=push_action == "push",
+        )
+    )
 
     plan_body = {
         "product": product,
@@ -2315,15 +2335,12 @@ async def push_config_git(
         info = await _git_info(resolved)
         status = await _global_status(resolved)
         action = "push" if status["ahead"] else "noop"
-        blocked_reasons: list[str] = []
-        if action == "push" and not info["versioning"]:
-            blocked_reasons.append("Git versioning is disabled for this Cribl Leader.")
-        if action == "push" and not info["remote_configured"]:
-            blocked_reasons.append("No remote Git repository is configured for this Cribl Leader.")
-        if action == "push" and status["conflicted"]:
-            blocked_reasons.append("The Leader Git working tree contains conflicts.")
-        if action == "push" and status["behind"]:
-            blocked_reasons.append("The Leader branch is behind its remote; reconcile it before pushing.")
+        blocked_reasons = _leader_git_blocked_reasons(
+            status,
+            info,
+            check_conflict=action == "push",
+            check_push=action == "push",
+        )
         plan_body = {
             "action": action,
             "git_integration": info,
