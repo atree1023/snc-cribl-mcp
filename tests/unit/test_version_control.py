@@ -2776,7 +2776,7 @@ async def test_edge_ancestor_preflight_parity_between_single_target_and_manifest
         inventory = await vc._list_targets(resolved, (ProductsCore.EDGE,))
         edge_targets = {target.group_id: target for target in inventory}
         child_target = edge_targets["child"]
-        single_ancestors, single_blocks = await vc._edge_ancestor_preflight(resolved, child_target, edge_targets=edge_targets)
+        single_ancestors, single_blocks = await vc._edge_ancestor_preflight(resolved, child_target)
         manifest_ancestors, manifest_blocks = await vc._manifest_ancestor_preflight(
             resolved, targets=[child_target], inventory=inventory
         )

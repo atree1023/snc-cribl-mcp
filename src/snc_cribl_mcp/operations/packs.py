@@ -1393,10 +1393,8 @@ async def _download_remote_pack(
     url: str,
     *,
     timeout_ms: int,
-    max_bytes: int | None = None,
 ) -> tuple[str, bytes]:
     """Download an allowlisted HTTPS Pack archive on the MCP host without following redirects."""
-    effective_max_bytes = _MAX_REMOTE_PACK_BYTES if max_bytes is None else max_bytes
     timeout_seconds = max(timeout_ms / 1000.0, 0.001)
     filename = _pack_filename_from_url(url)
     payload = bytearray()
@@ -1409,12 +1407,12 @@ async def _download_remote_pack(
             msg = f"Remote Pack source URL '{url}' returned an HTTP {response.status_code} redirect, which is not allowed."
             raise ValueError(msg)
         response.raise_for_status()
-        _check_content_length_cap(response.headers, url=url, max_bytes=effective_max_bytes)
+        _check_content_length_cap(response.headers, url=url, max_bytes=_MAX_REMOTE_PACK_BYTES)
 
         async for chunk in response.aiter_bytes():
             payload.extend(chunk)
-            if len(payload) > effective_max_bytes:
-                msg = f"Remote Pack archive '{url}' exceeds maximum allowed size of {effective_max_bytes} bytes."
+            if len(payload) > _MAX_REMOTE_PACK_BYTES:
+                msg = f"Remote Pack archive '{url}' exceeds maximum allowed size of {_MAX_REMOTE_PACK_BYTES} bytes."
                 raise ValueError(msg)
 
     if not payload:

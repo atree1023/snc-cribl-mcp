@@ -70,7 +70,6 @@ async def collect_for_products(
     *,
     requires_security: bool = False,
     collector_kwargs: dict[str, Any] | None = None,
-    products: Sequence[ProductsCore] | None = None,
     downgrade_errors: bool = False,
 ) -> dict[str, ProductResult]:
     """Collect data concurrently across all products using the given collector function.
@@ -80,7 +79,6 @@ async def collect_for_products(
         collector: Async function to call for each product.
         requires_security: Whether the collector requires a security parameter.
         collector_kwargs: Extra keyword arguments forwarded to the collector.
-        products: Optional subset/order of products; defaults to ``deps.products``.
         downgrade_errors: When True, convert per-product exceptions into structured
             error payloads instead of propagating them.
 
@@ -89,7 +87,6 @@ async def collect_for_products(
 
     """
     extra_kwargs = collector_kwargs or {}
-    target_products = deps.products if products is None else products
     security: Security = await deps.token_manager.get_security()
     async with deps.create_cp(deps.config, security=security) as client:
 
@@ -112,7 +109,7 @@ async def collect_for_products(
             )
 
         return await collect_products_concurrently(
-            target_products,
+            deps.products,
             _collect_one,
             downgrade_errors=downgrade_errors,
         )
