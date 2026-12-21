@@ -12,6 +12,7 @@ import pytest
 from cribl_control_plane.errors import CriblControlPlaneError, ResponseValidationError
 from cribl_control_plane.models.productscore import ProductsCore
 from cribl_control_plane.models.security import Security
+from pytest_httpx import HTTPXMock
 
 from snc_cribl_mcp.operations import packs
 from snc_cribl_mcp.operations.common import (
@@ -782,13 +783,47 @@ async def test_get_pack_rejects_unsupported_kind(mock_client: MagicMock) -> None
 
 
 @pytest.mark.asyncio
-async def test_install_pack_forwards_request_body(mock_client: MagicMock) -> None:
-    """Pack install should pass the caller's request mapping through to the SDK."""
+async def test_install_pack_forwards_allowlisted_git_request_body(mock_client: MagicMock) -> None:
+    """Pack install should forward an allowlisted git+https request mapping through to the SDK."""
     request = {"source": "git+https://github.com/criblpacks/cribl-duo-rest-io", "allow_custom_functions": False}
+    policy = packs.PackSecurityPolicy(allowed_source_hosts=("github.com",))
 
-    result = await packs.install_pack(mock_client, timeout_ms=1234, request=request)
+    result = await packs.install_pack(mock_client, timeout_ms=1234, request=request, policy=policy)
 
+    mock_client.packs.upload_async.assert_not_awaited()
     mock_client.packs.install_async.assert_awaited_once_with(request=request, timeout_ms=1234)
+    assert result["items"] == [{"id": "cribl-duo", "source": "git+repo"}]
+
+
+@pytest.mark.asyncio
+async def test_install_pack_downloads_and_uploads_allowlisted_https_archive(
+    mock_client: MagicMock,
+    httpx_mock: HTTPXMock,
+) -> None:
+    """Allowlisted https:// Pack installs must download on the MCP host and upload before install."""
+    url = "https://artifacts.internal.local/packs/cribl-duo-1.0.0.crbl"
+    httpx_mock.add_response(url=url, content=b"pack-archive-bytes")
+    policy = packs.PackSecurityPolicy(allowed_source_hosts=("artifacts.internal.local",))
+
+    result = await packs.install_pack(
+        mock_client,
+        timeout_ms=1234,
+        request={"source": url},
+        server_url="https://cribl.example.com/api/v1/m/worker-main",
+        policy=policy,
+    )
+
+    mock_client.packs.upload_async.assert_awaited_once_with(
+        filename="cribl-duo-1.0.0.crbl",
+        request_body=b"pack-archive-bytes",
+        timeout_ms=1234,
+        server_url="https://cribl.example.com/api/v1/m/worker-main",
+    )
+    mock_client.packs.install_async.assert_awaited_once_with(
+        request={"source": "cribl-duo-1.0.0.crbl", "allow_custom_functions": False},
+        timeout_ms=1234,
+        server_url="https://cribl.example.com/api/v1/m/worker-main",
+    )
     assert result["items"] == [{"id": "cribl-duo", "source": "git+repo"}]
 
 
@@ -844,27 +879,38 @@ async def test_upload_pack_rejects_non_crbl_file(mock_client: MagicMock, tmp_pat
 
 
 @pytest.mark.asyncio
-async def test_update_pack_forwards_upgrade_options(mock_client: MagicMock) -> None:
-    """Pack upgrade should forward optional SDK upgrade flags when explicitly permitted by policy."""
+async def test_update_pack_forwards_upgrade_options(mock_client: MagicMock, httpx_mock: HTTPXMock) -> None:
+    """Pack upgrade should download and upload allowlisted https:// archives and forward SDK upgrade flags."""
+    url = "https://example.com/cribl-duo.crbl"
+    httpx_mock.add_response(url=url, content=b"upgraded-pack-bytes")
     result = await packs.update_pack(
         mock_client,
         timeout_ms=1234,
         pack_id="cribl-duo",
         server_url="https://cribl.example.com/api/v1/m/worker-main",
         request=packs.PackUpdateRequest(
-            source="https://example.com/cribl-duo.crbl",
+            source=url,
             options=packs.PackUpgradeOptions(
                 allow_custom_functions=True,
                 minor=True,
                 spec="2.0.0",
             ),
         ),
-        policy=packs.PackSecurityPolicy(allow_custom_functions=True),
+        policy=packs.PackSecurityPolicy(
+            allow_custom_functions=True,
+            allowed_source_hosts=("example.com",),
+        ),
     )
 
+    mock_client.packs.upload_async.assert_awaited_once_with(
+        filename="cribl-duo.crbl",
+        request_body=b"upgraded-pack-bytes",
+        timeout_ms=1234,
+        server_url="https://cribl.example.com/api/v1/m/worker-main",
+    )
     mock_client.packs.update_async.assert_awaited_once_with(
         id="cribl-duo",
-        source="https://example.com/cribl-duo.crbl",
+        source="cribl-duo-1.0.0.crbl",
         allow_custom_functions=True,
         minor=True,
         spec="2.0.0",
@@ -881,12 +927,13 @@ async def test_update_pack_omits_unset_upgrade_options(mock_client: MagicMock) -
         mock_client,
         timeout_ms=1234,
         pack_id="cribl-duo",
-        request=packs.PackUpdateRequest(source="https://example.com/cribl-duo.crbl"),
+        request=packs.PackUpdateRequest(source="uploaded.crbl"),
     )
 
+    mock_client.packs.upload_async.assert_not_awaited()
     mock_client.packs.update_async.assert_awaited_once_with(
         id="cribl-duo",
-        source="https://example.com/cribl-duo.crbl",
+        source="uploaded.crbl",
         allow_custom_functions=False,
         timeout_ms=1234,
     )
@@ -943,20 +990,10 @@ async def test_resolve_pack_group_scope_rejects_blank_missing_and_idless_matches
         "cribl-duo-1.0.0.crbl",
         "uploaded.crbl",
         "pack_name-1.2.3+build1.crbl",
-        "https://example.com/packs/cribl-duo.crbl",
-        "git+https://github.com/criblpacks/cribl-duo-rest-io",
     ],
 )
-def test_validate_pack_source_allows_uploaded_ids_and_public_https_urls(
-    monkeypatch: pytest.MonkeyPatch,
-    source: str,
-) -> None:
-    """Safe uploaded Pack identifiers and public https/git+https URLs should pass validation."""
-    monkeypatch.setattr(
-        packs.socket,
-        "getaddrinfo",
-        lambda _host, port, **_kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))],
-    )
+def test_validate_pack_source_allows_uploaded_ids_without_allowlist(source: str) -> None:
+    """Safe uploaded Pack identifiers should pass validation without any remote host allowlist."""
     assert packs.validate_pack_source(source) == source
 
 
@@ -972,19 +1009,22 @@ def test_validate_pack_source_allows_uploaded_ids_and_public_https_urls(
         ("https://user:pass@example.com/pack.crbl", "embedded credentials"),
         ("git+https://token@github.com/org/repo", "embedded credentials"),
         ("https:///missing-host/pack.crbl", "hostname is required"),
+        ("https://example.com/packs/cribl-duo.crbl", "allowed_pack_source_hosts"),
+        ("git+https://github.com/criblpacks/cribl-duo-rest-io", "allowed_pack_source_hosts"),
+        ("https://rebind.example.test/redirect-to-internal.crbl", "allowed_pack_source_hosts"),
         ("https://localhost/pack.crbl", "not allowed"),
         ("https://sub.localhost/pack.crbl", "not allowed"),
-        ("https://127.0.0.1/pack.crbl", "disallowed non-public IP"),
-        ("https://[::1]/pack.crbl", "disallowed non-public IP"),
-        ("https://10.0.0.5/pack.crbl", "disallowed non-public IP"),
-        ("https://172.16.0.1/pack.crbl", "disallowed non-public IP"),
-        ("https://192.168.1.10/pack.crbl", "disallowed non-public IP"),
-        ("https://169.254.169.254/latest/meta-data/", "disallowed non-public IP"),
-        ("https://[fe80::1]/pack.crbl", "disallowed non-public IP"),
-        ("https://[::ffff:169.254.169.254]/pack.crbl", "disallowed non-public IP"),
-        ("https://224.0.0.1/pack.crbl", "disallowed non-public IP"),
-        ("https://0.0.0.0/pack.crbl", "disallowed non-public IP"),
-        ("https://100.64.0.1/pack.crbl", "disallowed non-public IP"),
+        ("https://127.0.0.1/pack.crbl", "not allowed"),
+        ("https://[::1]/pack.crbl", "not allowed"),
+        ("https://10.0.0.5/pack.crbl", "not allowed"),
+        ("https://172.16.0.1/pack.crbl", "not allowed"),
+        ("https://192.168.1.10/pack.crbl", "not allowed"),
+        ("https://169.254.169.254/latest/meta-data/", "not allowed"),
+        ("https://[fe80::1]/pack.crbl", "not allowed"),
+        ("https://[::ffff:169.254.169.254]/pack.crbl", "not allowed"),
+        ("https://224.0.0.1/pack.crbl", "not allowed"),
+        ("https://0.0.0.0/pack.crbl", "not allowed"),
+        ("https://100.64.0.1/pack.crbl", "not allowed"),
         ("../escape.crbl", "Invalid Pack source"),
         ("dir/pack.crbl", "Invalid Pack source"),
         (r"dir\pack.crbl", "Invalid Pack source"),
@@ -994,15 +1034,17 @@ def test_validate_pack_source_allows_uploaded_ids_and_public_https_urls(
     ],
 )
 def test_validate_pack_source_rejects_disallowed_sources(source: str, match: str) -> None:
-    """Disallowed schemes, credentials, non-public IPs, and path traversal must be rejected."""
+    """Disallowed schemes, credentials, unallowlisted remote URLs, and path traversal must be rejected."""
     with pytest.raises(ValueError, match=match):
         packs.validate_pack_source(source)
 
 
 def test_validate_pack_source_rejects_non_string_and_dns_failures(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Non-string sources, DNS resolution failures, and private DNS answers must fail cleanly."""
+    """Non-string sources, DNS resolution failures, and unallowlisted DNS answers must fail cleanly."""
     with pytest.raises(TypeError, match="must be a string"):
         packs.validate_pack_source(123)
+
+    cidr_policy = packs.PackSecurityPolicy(allowed_source_hosts=("10.20.0.0/16",))
 
     def _raise_gaierror(_host: str, _port: int, **_kwargs: object) -> list[tuple[object, ...]]:
         msg = "Name or service not known"
@@ -1010,23 +1052,26 @@ def test_validate_pack_source_rejects_non_string_and_dns_failures(monkeypatch: p
 
     monkeypatch.setattr(packs.socket, "getaddrinfo", _raise_gaierror)
     with pytest.raises(ValueError, match="Could not resolve Pack source host"):
-        packs.validate_pack_source("https://missing.example.invalid/pack.crbl")
+        packs.validate_pack_source("https://missing.example.invalid/pack.crbl", policy=cidr_policy)
 
     monkeypatch.setattr(packs.socket, "getaddrinfo", lambda _host, _port, **_kwargs: [])
     with pytest.raises(ValueError, match="did not resolve to any IP address"):
-        packs.validate_pack_source("https://empty.example.invalid/pack.crbl")
+        packs.validate_pack_source("https://empty.example.invalid/pack.crbl", policy=cidr_policy)
 
     monkeypatch.setattr(
         packs.socket,
         "getaddrinfo",
         lambda _host, port, **_kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", port))],
     )
-    with pytest.raises(ValueError, match="disallowed non-public IP"):
-        packs.validate_pack_source("https://rebind.example.com/pack.crbl")
+    with pytest.raises(ValueError, match="not in allowed_pack_source_hosts"):
+        packs.validate_pack_source("https://rebind.example.com/pack.crbl", policy=cidr_policy)
+
+    with pytest.raises(ValueError, match="not allowed"):
+        packs.validate_pack_source("https://localhost/pack.crbl", policy=cidr_policy)
 
 
 def test_validate_pack_source_respects_operator_allowlist(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Operator-configured allowed_source_hosts should permit explicit internal hosts and CIDRs."""
+    """Operator-configured allowed_source_hosts should permit explicit hosts and CIDRs and deny others."""
     policy = packs.PackSecurityPolicy(
         allowed_source_hosts=("artifacts.internal.local", "*.corp.internal", "10.20.0.0/16"),
     )
@@ -1038,6 +1083,7 @@ def test_validate_pack_source_respects_operator_allowlist(monkeypatch: pytest.Mo
         "git+https://packs.corp.internal/org/repo"
     )
     assert packs.validate_pack_source("https://10.20.1.5/pack.crbl", policy=policy) == "https://10.20.1.5/pack.crbl"
+    assert packs.validate_pack_source("git+https://10.20.1.5/org/repo", policy=policy) == "git+https://10.20.1.5/org/repo"
 
     monkeypatch.setattr(
         packs.socket,
@@ -1047,6 +1093,17 @@ def test_validate_pack_source_respects_operator_allowlist(monkeypatch: pytest.Mo
     assert packs.validate_pack_source("https://internal-alias.example/pack.crbl", policy=policy) == (
         "https://internal-alias.example/pack.crbl"
     )
+
+    # git+https must explicitly match an allowlisted host/IP rather than MCP-local DNS resolution.
+    with pytest.raises(ValueError, match="must explicitly match allowed_pack_source_hosts"):
+        packs.validate_pack_source("git+https://internal-alias.example/org/repo", policy=policy)
+
+    # Host-only allowlist rejects unallowlisted hosts without DNS resolution.
+    host_only_policy = packs.PackSecurityPolicy(allowed_source_hosts=("artifacts.internal.local",))
+    with pytest.raises(ValueError, match="not in allowed_pack_source_hosts"):
+        packs.validate_pack_source("https://other.example.com/pack.crbl", policy=host_only_policy)
+    with pytest.raises(ValueError, match="not in allowed_pack_source_hosts"):
+        packs.validate_pack_source("https://10.20.1.5/pack.crbl", policy=host_only_policy)
 
     with pytest.raises(ValueError, match="Unsupported Pack source URL scheme"):
         packs.validate_pack_source("http://artifacts.internal.local/pack.crbl", policy=policy)
@@ -1117,6 +1174,13 @@ async def test_update_pack_rejects_disallowed_source_and_custom_functions(mock_c
             pack_id="cribl-duo",
             request=packs.PackUpdateRequest(source="file:///tmp/inert-pack.crbl"),
         )
+    with pytest.raises(ValueError, match="allowed_pack_source_hosts"):
+        await packs.update_pack(
+            mock_client,
+            timeout_ms=1234,
+            pack_id="cribl-duo",
+            request=packs.PackUpdateRequest(source="https://rebind.example.test/redirect-to-internal.crbl"),
+        )
     with pytest.raises(ValueError, match="Custom JavaScript functions in Packs are disabled by default"):
         await packs.update_pack(
             mock_client,
@@ -1127,6 +1191,106 @@ async def test_update_pack_rejects_disallowed_source_and_custom_functions(mock_c
                 options=packs.PackUpgradeOptions(allow_custom_functions=True),
             ),
         )
+    mock_client.packs.update_async.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_remote_https_pack_blocks_redirects_size_overflow_and_empty_body(
+    mock_client: MagicMock,
+    httpx_mock: HTTPXMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MCP-side HTTPS Pack downloads must reject 30x redirects, oversized archives, and empty bodies."""
+    policy = packs.PackSecurityPolicy(allowed_source_hosts=("artifacts.internal.local",))
+
+    redirect_url = "https://artifacts.internal.local/redirect.crbl"
+    httpx_mock.add_response(
+        url=redirect_url,
+        status_code=302,
+        headers={"Location": "http://169.254.169.254/latest/meta-data/"},
+    )
+    with pytest.raises(ValueError, match="HTTP 302 redirect"):
+        await packs.install_pack(mock_client, timeout_ms=1234, request={"source": redirect_url}, policy=policy)
+
+    httpx_mock.add_response(
+        url=redirect_url,
+        status_code=301,
+        headers={"Location": "https://evil.example.test/pack.crbl"},
+    )
+    with pytest.raises(ValueError, match="HTTP 301 redirect"):
+        await packs.update_pack(
+            mock_client,
+            timeout_ms=1234,
+            pack_id="cribl-duo",
+            request=packs.PackUpdateRequest(source=redirect_url),
+            policy=policy,
+        )
+
+    monkeypatch.setattr(packs, "_MAX_REMOTE_PACK_BYTES", 8)
+    oversized_header_url = "https://artifacts.internal.local/huge-header.crbl"
+    httpx_mock.add_response(url=oversized_header_url, content=b"123456789", headers={"Content-Length": "9"})
+    with pytest.raises(ValueError, match="exceeds maximum allowed size"):
+        await packs.install_pack(mock_client, timeout_ms=1234, request={"source": oversized_header_url}, policy=policy)
+
+    oversized_stream_url = "https://artifacts.internal.local/huge-stream.crbl"
+    httpx_mock.add_response(url=oversized_stream_url, content=b"123456789", headers={"Content-Length": "invalid"})
+    with pytest.raises(ValueError, match="exceeds maximum allowed size"):
+        await packs.install_pack(mock_client, timeout_ms=1234, request={"source": oversized_stream_url}, policy=policy)
+
+    empty_url = "https://artifacts.internal.local/empty.crbl"
+    httpx_mock.add_response(url=empty_url, content=b"")
+    with pytest.raises(ValueError, match="empty response body"):
+        await packs.install_pack(mock_client, timeout_ms=1234, request={"source": empty_url}, policy=policy)
+
+    mock_client.packs.upload_async.assert_not_awaited()
+    mock_client.packs.install_async.assert_not_awaited()
+    mock_client.packs.update_async.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_remote_https_pack_handles_http_errors_and_upload_failures(
+    mock_client: MagicMock,
+    httpx_mock: HTTPXMock,
+) -> None:
+    """HTTP failures, upload failures, and malformed upload sources must abort before install/update."""
+    policy = packs.PackSecurityPolicy(allowed_source_hosts=("artifacts.internal.local",))
+
+    not_found_url = "https://artifacts.internal.local/missing.crbl"
+    httpx_mock.add_response(url=not_found_url, status_code=404, text="not found")
+    http_error = await packs.install_pack(mock_client, timeout_ms=1234, request={"source": not_found_url}, policy=policy)
+    assert http_error["status"] == "error"
+    assert http_error["status_code"] == 404
+    assert http_error["error_type"] == "HTTPStatusError"
+
+    fallback_name_url = "https://artifacts.internal.local/download?id=1"
+    httpx_mock.add_response(url=fallback_name_url, content=b"pack-bytes")
+    mock_client.packs.upload_async = AsyncMock(
+        side_effect=CriblControlPlaneError("upload failed", httpx.Response(500, text="boom"))
+    )
+    upload_error = await packs.update_pack(
+        mock_client,
+        timeout_ms=1234,
+        pack_id="cribl-duo",
+        request=packs.PackUpdateRequest(source=fallback_name_url),
+        policy=policy,
+    )
+    assert upload_error["status"] == "error"
+    assert upload_error["status_code"] == 500
+    assert mock_client.packs.upload_async.await_args is not None
+    assert mock_client.packs.upload_async.await_args.kwargs["filename"] == "pack.crbl"
+
+    httpx_mock.add_response(url=fallback_name_url, content=b"pack-bytes")
+    mock_client.packs.upload_async = AsyncMock(return_value=_single_response({"source": "https://evil.example/bad.crbl"}))
+    bad_source_error = await packs.install_pack(
+        mock_client,
+        timeout_ms=1234,
+        request={"source": fallback_name_url},
+        policy=policy,
+    )
+    assert bad_source_error["status"] == "error"
+    assert "valid uploaded source identifier" in bad_source_error["error"]
+
+    mock_client.packs.install_async.assert_not_awaited()
     mock_client.packs.update_async.assert_not_awaited()
 
 

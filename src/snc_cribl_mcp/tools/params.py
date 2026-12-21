@@ -283,9 +283,8 @@ type PasswordEnv = Annotated[
     Field(
         description=(
             "Name of an allowlisted environment variable on the MCP server host that holds the password "
-            "(must match SNC_CRIBL_MCP_*_PASSWORD, CRIBL_USER_*_PASSWORD, or one of the user's supported "
-            "candidate names such as <USERNAME>_PASSWORD). When set, the automatic fallback variable names "
-            "are not tried."
+            "(must match SNC_CRIBL_MCP_USER_*_PASSWORD or CRIBL_USER_*_PASSWORD). When set, the automatic "
+            "fallback variable names are not tried."
         ),
     ),
 ]
@@ -397,8 +396,9 @@ type PackInstallRequest = Annotated[
     dict[str, Any],
     Field(
         description=(
-            "Install body. Give id (creates an empty Pack) and/or source (a public https:// or git+https:// URL, "
-            "an operator-allowlisted host URL, or the uploaded source identifier returned by upload_pack). "
+            "Install body. Give id (creates an empty Pack) and/or source (an uploaded source identifier returned by "
+            "upload_pack — the default safe path — or an https:// / git+https:// URL explicitly allowlisted in "
+            "allowed_pack_source_hosts in config.toml; remote URLs are rejected by default). "
             "Optional: version, spec (semver range), force (replace a Pack with the same id), "
             "allowCustomFunctions (defaults to false; true requires allow_custom_pack_functions = true in "
             "config.toml), displayName, author, description, minLogStreamVersion, tags. Other keys are rejected."
@@ -417,8 +417,9 @@ type PackSource = Annotated[
     str,
     Field(
         description=(
-            "Upgrade source: the uploaded source identifier returned by upload_pack, or an https:// / git+https:// "
-            "URL pointing to a public host (or an operator-allowlisted host in config.toml)."
+            "Upgrade source: the uploaded source identifier returned by upload_pack (the default safe path), or an "
+            "https:// / git+https:// URL explicitly allowlisted in allowed_pack_source_hosts in config.toml "
+            "(remote URLs are rejected by default)."
         ),
     ),
 ]

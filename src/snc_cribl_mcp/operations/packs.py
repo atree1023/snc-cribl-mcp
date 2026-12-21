@@ -76,6 +76,10 @@ type PackSerializer = Callable[[object], dict[str, Any] | Awaitable[dict[str, An
 
 _DEFAULT_HTTPS_PORT = 443
 _ASCII_CONTROL_LIMIT = 32
+_HTTP_REDIRECT_MIN = 300
+_HTTP_REDIRECT_MAX = 400
+_MAX_REMOTE_PACK_BYTES = 50 * 1024 * 1024
+_DEFAULT_REMOTE_PACK_FILENAME = "pack.crbl"
 _ALLOWED_PACK_SOURCE_SCHEMES = frozenset({"https", "git+https"})
 _UPLOADED_PACK_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
 
@@ -770,26 +774,6 @@ def _metadata_failure_response(
     return response
 
 
-def _is_disallowed_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    """Return True when an IP address is non-public or targets a restricted range."""
-    if isinstance(ip, ipaddress.IPv6Address):
-        if ip.ipv4_mapped is not None:
-            return _is_disallowed_ip(ip.ipv4_mapped)
-        if ip.sixtofour is not None and _is_disallowed_ip(ip.sixtofour):
-            return True
-        if ip.teredo is not None and any(_is_disallowed_ip(addr) for addr in ip.teredo):
-            return True
-    return (
-        not ip.is_global
-        or ip.is_private
-        or ip.is_loopback
-        or ip.is_link_local
-        or ip.is_multicast
-        or ip.is_unspecified
-        or ip.is_reserved
-    )
-
-
 def _host_matches_allowlist(hostname: str, allowed_hosts: tuple[str, ...]) -> bool:
     """Return True when a normalized hostname matches an allowlisted host or *.domain pattern."""
     for entry in allowed_hosts:
@@ -814,6 +798,17 @@ def _ip_matches_allowlist(
             continue
         if ip.version == network.version and ip in network:
             return True
+    return False
+
+
+def _has_ip_allowlist_entries(allowed_hosts: tuple[str, ...]) -> bool:
+    """Return True when allowed_hosts contains at least one IP address or CIDR range."""
+    for entry in allowed_hosts:
+        try:
+            ipaddress.ip_network(entry, strict=False)
+        except ValueError:
+            continue
+        return True
     return False
 
 
@@ -851,8 +846,55 @@ def _resolve_host_ips(hostname: str, port: int) -> list[ipaddress.IPv4Address | 
     return ips
 
 
+def _validate_pack_source_allowlist(
+    *,
+    scheme: str,
+    normalized_host: str,
+    port: int,
+    allowed_hosts: tuple[str, ...],
+) -> None:
+    """Validate that a remote Pack source host or resolved IP matches allowed_hosts."""
+    if not allowed_hosts:
+        msg = (
+            f"Remote Pack source host '{normalized_host}' is not allowed. "
+            "Configure allowed_pack_source_hosts in config.toml or upload a local .crbl file with upload_pack."
+        )
+        raise ValueError(msg)
+
+    if _host_matches_allowlist(normalized_host, allowed_hosts):
+        return
+
+    ip_literal = _parse_ip_literal(normalized_host)
+    if ip_literal is not None:
+        if _ip_matches_allowlist(ip_literal, allowed_hosts):
+            return
+        msg = f"Remote Pack source host '{normalized_host}' is not in allowed_pack_source_hosts."
+        raise ValueError(msg)
+
+    if scheme == "git+https":
+        msg = (
+            f"Remote git+https Pack source host '{normalized_host}' must explicitly match "
+            "allowed_pack_source_hosts in config.toml."
+        )
+        raise ValueError(msg)
+
+    if normalized_host == "localhost" or normalized_host.endswith(".localhost"):
+        msg = f"Pack source host '{normalized_host}' is not allowed."
+        raise ValueError(msg)
+
+    if not _has_ip_allowlist_entries(allowed_hosts):
+        msg = f"Remote Pack source host '{normalized_host}' is not in allowed_pack_source_hosts."
+        raise ValueError(msg)
+
+    resolved_ips = _resolve_host_ips(normalized_host, port)
+    for ip in resolved_ips:
+        if not _ip_matches_allowlist(ip, allowed_hosts):
+            msg = f"Pack source host '{normalized_host}' resolves to an IP address ({ip}) not in allowed_pack_source_hosts."
+            raise ValueError(msg)
+
+
 def _validate_pack_source_url(source: str, *, policy: PackSecurityPolicy) -> str:
-    """Validate a remote https:// or git+https:// Pack source URL."""
+    """Validate a remote https:// or git+https:// Pack source URL against the allowlist."""
     parsed = urlsplit(source)
     scheme = parsed.scheme.lower()
     if scheme not in _ALLOWED_PACK_SOURCE_SCHEMES:
@@ -876,24 +918,26 @@ def _validate_pack_source_url(source: str, *, policy: PackSecurityPolicy) -> str
         msg = f"Invalid Pack source URL '{source}': hostname is required."
         raise ValueError(msg)
 
-    if _host_matches_allowlist(normalized_host, policy.allowed_source_hosts):
-        return source
-
-    if normalized_host == "localhost" or normalized_host.endswith(".localhost"):
-        msg = f"Pack source host '{normalized_host}' is not allowed."
-        raise ValueError(msg)
-
-    ip_literal = _parse_ip_literal(normalized_host)
-    resolved_ips = [ip_literal] if ip_literal is not None else _resolve_host_ips(normalized_host, port)
-    for ip in resolved_ips:
-        if _is_disallowed_ip(ip) and not _ip_matches_allowlist(ip, policy.allowed_source_hosts):
-            msg = f"Pack source host '{normalized_host}' resolves to a disallowed non-public IP address ({ip})."
-            raise ValueError(msg)
+    _validate_pack_source_allowlist(
+        scheme=scheme,
+        normalized_host=normalized_host,
+        port=port,
+        allowed_hosts=policy.allowed_source_hosts,
+    )
     return source
 
 
+def _is_valid_uploaded_pack_id(value: object) -> bool:
+    """Return True when value is a safe uploaded Pack identifier."""
+    if not isinstance(value, str) or not value:
+        return False
+    if "/" in value or "\\" in value or ".." in value:
+        return False
+    return _UPLOADED_PACK_ID_PATTERN.fullmatch(value) is not None
+
+
 def validate_pack_source(source: object, *, policy: PackSecurityPolicy | None = None) -> str:
-    """Validate a Pack source as a safe uploaded Pack identifier or public https/git+https URL."""
+    """Validate a Pack source as a safe uploaded Pack identifier or allowlisted https/git+https URL."""
     effective_policy = policy or PackSecurityPolicy()
     if not isinstance(source, str):
         msg = "Pack source must be a string."
@@ -908,7 +952,7 @@ def validate_pack_source(source: object, *, policy: PackSecurityPolicy | None = 
     if "://" in source or ":" in source or source.lower().startswith("git+"):
         return _validate_pack_source_url(source, policy=effective_policy)
 
-    if "/" in source or "\\" in source or ".." in source or not _UPLOADED_PACK_ID_PATTERN.fullmatch(source):
+    if not _is_valid_uploaded_pack_id(source):
         msg = f"Invalid Pack source '{source}'. Expected an uploaded Pack identifier or an 'https://' / 'git+https://' URL."
         raise ValueError(msg)
     return source
@@ -1318,6 +1362,111 @@ async def get_pack(  # ruff: ignore[too-many-return-statements]
     }
 
 
+def _is_remote_https_source(source: object) -> bool:
+    """Return True when source is an https:// URL that must be fetched on the MCP server."""
+    return isinstance(source, str) and urlsplit(source).scheme.lower() == "https"
+
+
+def _pack_filename_from_url(url: str) -> str:
+    """Derive a safe .crbl upload filename from an allowlisted HTTPS Pack URL."""
+    candidate = Path(urlsplit(url).path).name
+    if candidate and candidate.lower().endswith(".crbl") and _UPLOADED_PACK_ID_PATTERN.fullmatch(candidate):
+        return candidate
+    return _DEFAULT_REMOTE_PACK_FILENAME
+
+
+def _check_content_length_cap(headers: httpx.Headers, *, url: str, max_bytes: int) -> None:
+    """Reject responses whose Content-Length header exceeds the maximum download size."""
+    raw_length = headers.get("content-length")
+    if raw_length is None:
+        return
+    try:
+        declared_bytes = int(raw_length)
+    except ValueError:
+        return
+    if declared_bytes > max_bytes:
+        msg = f"Remote Pack archive '{url}' exceeds maximum allowed size of {max_bytes} bytes."
+        raise ValueError(msg)
+
+
+async def _download_remote_pack(
+    url: str,
+    *,
+    timeout_ms: int,
+    max_bytes: int | None = None,
+) -> tuple[str, bytes]:
+    """Download an allowlisted HTTPS Pack archive on the MCP host without following redirects."""
+    effective_max_bytes = _MAX_REMOTE_PACK_BYTES if max_bytes is None else max_bytes
+    timeout_seconds = max(timeout_ms / 1000.0, 0.001)
+    filename = _pack_filename_from_url(url)
+    payload = bytearray()
+
+    async with (
+        httpx.AsyncClient(follow_redirects=False, timeout=httpx.Timeout(timeout_seconds)) as http_client,
+        http_client.stream("GET", url) as response,
+    ):
+        if _HTTP_REDIRECT_MIN <= response.status_code < _HTTP_REDIRECT_MAX:
+            msg = f"Remote Pack source URL '{url}' returned an HTTP {response.status_code} redirect, which is not allowed."
+            raise ValueError(msg)
+        response.raise_for_status()
+        _check_content_length_cap(response.headers, url=url, max_bytes=effective_max_bytes)
+
+        async for chunk in response.aiter_bytes():
+            payload.extend(chunk)
+            if len(payload) > effective_max_bytes:
+                msg = f"Remote Pack archive '{url}' exceeds maximum allowed size of {effective_max_bytes} bytes."
+                raise ValueError(msg)
+
+    if not payload:
+        msg = f"Remote Pack archive '{url}' returned an empty response body."
+        raise ValueError(msg)
+
+    return filename, bytes(payload)
+
+
+async def _stage_remote_https_pack(
+    client: CriblControlPlane,
+    *,
+    source: str,
+    timeout_ms: int,
+    server_url: str | None,
+) -> tuple[str | None, dict[str, Any] | None]:
+    """Download an allowlisted HTTPS Pack archive on the MCP host and upload it to Cribl."""
+    try:
+        filename, pack_bytes = await _download_remote_pack(source, timeout_ms=timeout_ms)
+    except httpx.HTTPError as exc:
+        error_payload: dict[str, Any] = {
+            "status": "error",
+            "error": str(exc),
+            "error_type": type(exc).__name__,
+        }
+        if isinstance(exc, httpx.HTTPStatusError):
+            error_payload["status_code"] = exc.response.status_code
+        return None, error_payload
+
+    upload_result = await _run_pack_api_call(
+        lambda: client.packs.upload_async(
+            filename=filename,
+            request_body=pack_bytes,
+            **_pack_call_kwargs(timeout_ms=timeout_ms, server_url=server_url),
+        ),
+        serializer=_serialize_single_response,
+        resource_type="packs",
+        server_url=server_url,
+    )
+    if upload_result.get("status") != "ok":
+        return None, upload_result
+
+    uploaded_source = upload_result.get("source")
+    if not _is_valid_uploaded_pack_id(uploaded_source):
+        return None, {
+            "status": "error",
+            "error": "Cribl Pack upload response did not include a valid uploaded source identifier.",
+            "error_type": "ValueError",
+        }
+    return cast("str", uploaded_source), None
+
+
 async def install_pack(
     client: CriblControlPlane,
     *,
@@ -1328,6 +1477,18 @@ async def install_pack(
 ) -> dict[str, Any]:
     """Install a Pack from an ID/source request body."""
     validated_request = _validate_install_pack_request(request, policy=policy)
+    source = validated_request.get("source")
+    if _is_remote_https_source(source):
+        uploaded_source, error_payload = await _stage_remote_https_pack(
+            client,
+            source=cast("str", source),
+            timeout_ms=timeout_ms,
+            server_url=server_url,
+        )
+        if error_payload is not None:
+            return error_payload
+        validated_request["source"] = uploaded_source
+
     return await _run_pack_api_call(
         lambda: client.packs.install_async(
             request=cast("Any", validated_request),
@@ -1379,6 +1540,18 @@ async def update_pack(
         server_url=server_url,
         policy=policy,
     )
+    source = update_kwargs.get("source")
+    if _is_remote_https_source(source):
+        uploaded_source, error_payload = await _stage_remote_https_pack(
+            client,
+            source=cast("str", source),
+            timeout_ms=timeout_ms,
+            server_url=server_url,
+        )
+        if error_payload is not None:
+            return error_payload
+        update_kwargs["source"] = uploaded_source
+
     return await _run_pack_api_call(
         lambda: client.packs.update_async(**update_kwargs),
         serializer=_serialize_counted_response,

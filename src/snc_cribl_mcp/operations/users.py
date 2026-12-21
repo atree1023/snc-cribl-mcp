@@ -32,8 +32,8 @@ def _password_env_candidates(username: str, *, target_server: str | None = None)
         if server_fragment and user_fragment:
             candidates.extend(
                 [
-                    f"SNC_CRIBL_MCP_{server_fragment}_{user_fragment}_PASSWORD",
-                    f"CRIBL_{server_fragment}_{user_fragment}_PASSWORD",
+                    f"SNC_CRIBL_MCP_USER_{server_fragment}_{user_fragment}_PASSWORD",
+                    f"CRIBL_USER_{server_fragment}_{user_fragment}_PASSWORD",
                 ]
             )
     if user_fragment:
@@ -41,14 +41,12 @@ def _password_env_candidates(username: str, *, target_server: str | None = None)
             [
                 f"SNC_CRIBL_MCP_USER_{user_fragment}_PASSWORD",
                 f"CRIBL_USER_{user_fragment}_PASSWORD",
-                f"{user_fragment}_PASSWORD",
-                f"{user_fragment}_PASS",
             ]
         )
     return tuple(dict.fromkeys(candidates))
 
 
-_ALLOWED_PASSWORD_ENV_PATTERN = re.compile(r"(?:SNC_CRIBL_MCP|CRIBL_USER)_[A-Z0-9]+(?:_[A-Z0-9]+)*_PASSWORD")
+_ALLOWED_PASSWORD_ENV_PATTERN = re.compile(r"(?:SNC_CRIBL_MCP_USER|CRIBL_USER)_[A-Z0-9]+(?:_[A-Z0-9]+)*_PASSWORD")
 
 
 def _validate_password_env(
@@ -65,9 +63,7 @@ def _validate_password_env(
 
     msg = (
         "password_env must be an uppercase allowlisted password variable name matching "
-        "SNC_CRIBL_MCP_*_PASSWORD, CRIBL_USER_*_PASSWORD, or one of the user's supported "
-        "candidate names (<USERNAME>_PASSWORD, <USERNAME>_PASS, "
-        "CRIBL_<TARGET_SERVER>_<USERNAME>_PASSWORD)."
+        "SNC_CRIBL_MCP_USER_*_PASSWORD or CRIBL_USER_*_PASSWORD."
     )
     raise ValueError(msg)
 

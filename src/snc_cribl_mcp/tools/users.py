@@ -31,8 +31,8 @@ def register(app: FastMCP, *, impl: SyncUserFunc) -> None:
         description=(
             "Create or replicate a local Cribl user on a target leader. When source_server is provided, "
             "user profile fields and roles are copied from that leader. Passwords are not readable from "
-            "Cribl, so provide password or an allowlisted password_env (matching SNC_CRIBL_MCP_*_PASSWORD, "
-            "CRIBL_USER_*_PASSWORD, or the user's supported candidate variable names) when creating a "
+            "Cribl, so provide password or an allowlisted password_env (matching "
+            "SNC_CRIBL_MCP_USER_*_PASSWORD or CRIBL_USER_*_PASSWORD) when creating a "
             "missing target user."
         ),
         annotations={
