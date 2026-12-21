@@ -26,40 +26,44 @@ def _resolved(name: str, base_url: str, http_client: httpx.AsyncClient) -> Simpl
 
 def test_resolve_user_password_prefers_explicit_then_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """User password resolution should support prompt and env-driven workflows."""
-    monkeypatch.setenv("TEST_USER_PASSWORD", "env-secret")
+    monkeypatch.setenv("SNC_CRIBL_MCP_USER_TEST_USER_PASSWORD", "env-secret")
 
     assert users_module.resolve_user_password("test-user", password="prompt-secret") == ("prompt-secret", "prompt", [])
-    assert users_module.resolve_user_password("test-user", password_env="TEST_USER_PASSWORD") == (
+    assert users_module.resolve_user_password("test-user", password_env="SNC_CRIBL_MCP_USER_TEST_USER_PASSWORD") == (
         "env-secret",
-        "TEST_USER_PASSWORD",
-        ["TEST_USER_PASSWORD"],
+        "SNC_CRIBL_MCP_USER_TEST_USER_PASSWORD",
+        ["SNC_CRIBL_MCP_USER_TEST_USER_PASSWORD"],
     )
     resolved, source, checked = users_module.resolve_user_password("test-user", target_server="golden.oak.new")
 
     assert resolved == "env-secret"
-    assert source == "TEST_USER_PASSWORD"
-    assert "SNC_CRIBL_MCP_GOLDEN_OAK_NEW_TEST_USER_PASSWORD" in checked
+    assert source == "SNC_CRIBL_MCP_USER_TEST_USER_PASSWORD"
+    assert checked == [
+        "SNC_CRIBL_MCP_USER_GOLDEN_OAK_NEW_TEST_USER_PASSWORD",
+        "CRIBL_USER_GOLDEN_OAK_NEW_TEST_USER_PASSWORD",
+        "SNC_CRIBL_MCP_USER_TEST_USER_PASSWORD",
+    ]
 
 
 def test_resolve_user_password_accepts_allowlisted_password_env_names(monkeypatch: pytest.MonkeyPatch) -> None:
     """Allowlisted password_env names should be accepted and trimmed of outer whitespace."""
-    monkeypatch.setenv("TEST_USER_PASSWORD", "candidate-secret")
-    monkeypatch.setenv("SNC_CRIBL_MCP_SANDBOX_CANARYUSER_PASSWORD", "prefixed-secret")
+    monkeypatch.setenv("SNC_CRIBL_MCP_USER_TEST_USER_PASSWORD", "candidate-secret")
+    monkeypatch.setenv("SNC_CRIBL_MCP_USER_SANDBOX_CANARYUSER_PASSWORD", "prefixed-secret")
     monkeypatch.setenv("CRIBL_USER_SHARED_PASSWORD", "shared-secret")
 
-    assert users_module.resolve_user_password("test-user", password_env="  TEST_USER_PASSWORD  ") == (
+    assert users_module.resolve_user_password("test-user", password_env="  SNC_CRIBL_MCP_USER_TEST_USER_PASSWORD  ") == (
         "candidate-secret",
-        "TEST_USER_PASSWORD",
-        ["TEST_USER_PASSWORD"],
+        "SNC_CRIBL_MCP_USER_TEST_USER_PASSWORD",
+        ["SNC_CRIBL_MCP_USER_TEST_USER_PASSWORD"],
     )
     assert users_module.resolve_user_password(
         "canaryuser",
         target_server="sandbox",
-        password_env="SNC_CRIBL_MCP_SANDBOX_CANARYUSER_PASSWORD",
+        password_env="SNC_CRIBL_MCP_USER_SANDBOX_CANARYUSER_PASSWORD",
     ) == (
         "prefixed-secret",
-        "SNC_CRIBL_MCP_SANDBOX_CANARYUSER_PASSWORD",
-        ["SNC_CRIBL_MCP_SANDBOX_CANARYUSER_PASSWORD"],
+        "SNC_CRIBL_MCP_USER_SANDBOX_CANARYUSER_PASSWORD",
+        ["SNC_CRIBL_MCP_USER_SANDBOX_CANARYUSER_PASSWORD"],
     )
     assert users_module.resolve_user_password(
         "test-user",
@@ -71,6 +75,27 @@ def test_resolve_user_password_accepts_allowlisted_password_env_names(monkeypatc
     )
 
 
+def test_resolve_user_password_fallback_ignores_leader_and_host_service_vars(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Automatic password fallback must ignore bare host service and non-USER leader variables."""
+    monkeypatch.setenv("POSTGRES_PASSWORD", "inert-host-pw")
+    monkeypatch.setenv("POSTGRES_PASS", "inert-host-pass")
+    monkeypatch.setenv("SNC_CRIBL_MCP_DEV_POSTGRES_PASSWORD", "inert-legacy-snc")
+    monkeypatch.setenv("CRIBL_DEV_POSTGRES_PASSWORD", "inert-legacy-cribl")
+    monkeypatch.setenv("SNC_CRIBL_MCP_DEV_PASSWORD", "inert-leader-pw")
+    monkeypatch.setenv("CRIBL_DEV_PASSWORD", "inert-leader-cribl-pw")
+
+    resolved, source, checked = users_module.resolve_user_password("postgres", target_server="dev")
+
+    assert resolved is None
+    assert source is None
+    assert checked == [
+        "SNC_CRIBL_MCP_USER_DEV_POSTGRES_PASSWORD",
+        "CRIBL_USER_DEV_POSTGRES_PASSWORD",
+        "SNC_CRIBL_MCP_USER_POSTGRES_PASSWORD",
+        "CRIBL_USER_POSTGRES_PASSWORD",
+    ]
+
+
 @pytest.mark.parametrize(
     "bad_env",
     [
@@ -79,11 +104,21 @@ def test_resolve_user_password_accepts_allowlisted_password_env_names(monkeypatc
         "",
         "   ",
         "test_user_password",
-        "snc_cribl_mcp_sandbox_canaryuser_password",
+        "snc_cribl_mcp_user_sandbox_canaryuser_password",
         "SNC_CRIBL_MCP__PASSWORD",
         "SNC_CRIBL_MCP_PASSWORD",
+        "SNC_CRIBL_MCP_USER_PASSWORD",
+        "SNC_CRIBL_MCP_USER__PASSWORD",
         "CRIBL_USER_PASSWORD",
         "OTHER_USER_PASSWORD",
+        "SNC_CRIBL_MCP_PROD_PASSWORD",
+        "CRIBL_PROD_PASSWORD",
+        "SNC_CRIBL_MCP_SANDBOX_CANARYUSER_PASSWORD",
+        "CRIBL_SANDBOX_CANARYUSER_PASSWORD",
+        "TEST_USER_PASSWORD",
+        "TEST_USER_PASS",
+        "POSTGRES_PASSWORD",
+        "POSTGRES_PASS",
     ],
 )
 def test_resolve_user_password_rejects_disallowed_password_env_without_reading_env(
@@ -103,7 +138,7 @@ def test_resolve_user_password_rejects_disallowed_password_env_without_reading_e
 
     monkeypatch.setattr(users_module.os, "getenv", _forbid_getenv)
 
-    with pytest.raises(ValueError, match=r"SNC_CRIBL_MCP_\*_PASSWORD") as exc_info:
+    with pytest.raises(ValueError, match=r"SNC_CRIBL_MCP_USER_\*_PASSWORD") as exc_info:
         users_module.resolve_user_password("test-user", target_server="sandbox", password_env=bad_env)
 
     assert getenv_calls == []
@@ -111,11 +146,32 @@ def test_resolve_user_password_rejects_disallowed_password_env_without_reading_e
 
 
 @pytest.mark.asyncio
-async def test_sync_user_rejects_disallowed_password_env_before_api_calls(monkeypatch: pytest.MonkeyPatch) -> None:
-    """sync_user must reject arbitrary password_env names before connecting to a target leader."""
+@pytest.mark.parametrize(
+    ("bad_env", "overwrite"),
+    [
+        ("SNC_SECURITY_TEST_CANARY", True),
+        ("SNC_CRIBL_MCP_PROD_PASSWORD", True),
+        ("SNC_CRIBL_MCP_PROD_PASSWORD", False),
+        ("CRIBL_PROD_PASSWORD", True),
+        ("POSTGRES_PASSWORD", True),
+        ("POSTGRES_PASS", False),
+    ],
+)
+async def test_sync_user_rejects_disallowed_password_env_before_api_calls(
+    monkeypatch: pytest.MonkeyPatch,
+    bad_env: str,
+    *,
+    overwrite: bool,
+) -> None:
+    """sync_user must reject disallowed password_env names before reading env or connecting."""
     canary_value = "inert-canary-value-9f3a"
-    monkeypatch.setenv("SNC_SECURITY_TEST_CANARY", canary_value)
+    monkeypatch.setenv(bad_env, canary_value)
+    getenv_calls: list[str] = []
     connect_called = False
+
+    def _forbid_getenv(name: str, default: str | None = None) -> str | None:
+        getenv_calls.append(name)
+        return default
 
     @asynccontextmanager
     async def _forbid_connect(_target: str) -> AsyncGenerator[SimpleNamespace]:
@@ -125,16 +181,19 @@ async def test_sync_user_rejects_disallowed_password_env_before_api_calls(monkey
         raise AssertionError(msg)
         yield SimpleNamespace()  # pragma: no cover
 
+    monkeypatch.setattr(users_module.os, "getenv", _forbid_getenv)
     monkeypatch.setattr(users_module, "connect_to_server", _forbid_connect)
 
-    with pytest.raises(ValueError, match=r"SNC_CRIBL_MCP_\*_PASSWORD") as exc_info:
+    with pytest.raises(ValueError, match=r"SNC_CRIBL_MCP_USER_\*_PASSWORD") as exc_info:
         await users_module.sync_user(
             target_server="sandbox",
             username="canaryuser",
-            password_env="SNC_SECURITY_TEST_CANARY",
+            password_env=bad_env,
+            overwrite=overwrite,
             validate_after=False,
         )
 
+    assert getenv_calls == []
     assert connect_called is False
     assert canary_value not in str(exc_info.value)
 
@@ -271,7 +330,7 @@ def test_build_user_payload_applies_optional_overrides_and_strips_secrets() -> N
 @pytest.mark.asyncio
 async def test_sync_user_replicates_profile_and_uses_env_password(monkeypatch: pytest.MonkeyPatch) -> None:
     """Replicating a missing target user should fetch source metadata and supply a password."""
-    monkeypatch.setenv("TEST_USER_PASSWORD", "env-secret")
+    monkeypatch.setenv("SNC_CRIBL_MCP_USER_TEST_USER_PASSWORD", "env-secret")
     requests: list[httpx.Request] = []
 
     def _handler(request: httpx.Request) -> httpx.Response:
@@ -351,7 +410,7 @@ async def test_sync_user_replicates_profile_and_uses_env_password(monkeypatch: p
         )
 
     assert result["action"] == "created"
-    assert result["password_source"] == "TEST_USER_PASSWORD"
+    assert result["password_source"] == "SNC_CRIBL_MCP_USER_TEST_USER_PASSWORD"
     assert result["user"]["username"] == "test-user"
     assert result["validation"]["status"] == "in_sync"
     assert "password" not in result["user"]
