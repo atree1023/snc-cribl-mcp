@@ -236,7 +236,7 @@ def _merge_source_results(
         if group_id not in seen_group_ids:
             merged_groups.append(build_group_entry(group_id, items, reported_count=len(items)))
 
-    return build_success_result([], is_grouped=True, groups=merged_groups)
+    return build_success_result(merged_groups)
 
 
 __all__ = ["collect_product_sources"]

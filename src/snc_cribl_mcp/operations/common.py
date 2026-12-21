@@ -308,36 +308,23 @@ def build_unavailable_result(*, is_grouped: bool = True) -> ProductResult:
     return result
 
 
-def build_success_result(
-    items: list[dict[str, Any]],
-    *,
-    reported_count: int | None = None,
-    is_grouped: bool = True,
-    groups: list[GroupEntry] | None = None,
-) -> ProductResult:
-    """Build a standard success result response.
+def build_success_result(groups: list[GroupEntry]) -> ProductResult:
+    """Build a standard grouped success result response.
 
     Args:
-        items: List of serialized items (only used when is_grouped=False).
-        reported_count: The count reported by the API, if any.
-        is_grouped: Whether the result contains per-group items.
-        groups: List of group entries (only used when is_grouped=True).
+        groups: List of group entries with per-group items and counts.
 
     Returns:
-        Standard success result dictionary.
+        Standard grouped success result dictionary containing ``status``,
+        ``total_count``, and ``groups``.
 
     """
-    result: ProductResult = {"status": "ok"}
-    if is_grouped and groups is not None:
-        total = sum(g.get("count", 0) for g in groups)
-        result["total_count"] = total
-        result["groups"] = groups
-    else:
-        result["count"] = len(items)
-        result["items"] = items
-        if reported_count is not None:
-            result["reported_count"] = reported_count
-    return result
+    total = sum(g.get("count", 0) for g in groups)
+    return {
+        "status": "ok",
+        "total_count": total,
+        "groups": groups,
+    }
 
 
 def build_group_entry(
@@ -564,7 +551,7 @@ async def discover_product_group_ids(coll_ctx: CollectionContext) -> GroupDiscov
 
     group_ids = select_group_ids(groups, coll_ctx.group_id)
     if not group_ids:
-        return GroupDiscoveryResult(early_result=build_success_result([], is_grouped=True, groups=[]))
+        return GroupDiscoveryResult(early_result=build_success_result([]))
     return GroupDiscoveryResult(group_ids=group_ids)
 
 
@@ -601,7 +588,7 @@ async def collect_items_via_sdk(
     else:
         target_group_ids = list(group_ids)
         if not target_group_ids:
-            return build_success_result([], is_grouped=True, groups=[])
+            return build_success_result([])
 
     tasks = [
         _collect_group_items_sdk(
@@ -618,7 +605,7 @@ async def collect_items_via_sdk(
     except SDKValidationError as exc:
         return exc.error_response
 
-    return build_success_result([], is_grouped=True, groups=group_results)
+    return build_success_result(group_results)
 
 
 async def _collect_group_items_sdk(
@@ -755,7 +742,7 @@ async def collect_items_via_http(http_ctx: HttpCollectionContext) -> ProductResu
     ]
     group_results: list[GroupEntry] = list(await asyncio.gather(*tasks))
 
-    return build_success_result([], is_grouped=True, groups=group_results)
+    return build_success_result(group_results)
 
 
 async def _collect_group_items_http(
