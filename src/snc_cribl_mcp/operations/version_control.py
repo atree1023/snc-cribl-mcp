@@ -9,7 +9,7 @@ between review and execution.
 import asyncio
 import inspect
 import re
-from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol, cast
@@ -28,6 +28,7 @@ from .common import (
     counted_sdk_response_count,
     counted_sdk_response_items,
     encode_path_segment,
+    gather_bounded,
     validate_path_segment,
 )
 from .common import normalize_group_text as _optional_text
@@ -229,30 +230,6 @@ def _selected_products(scope: ProductScope) -> tuple[ProductsCore, ...]:
 def _group_server_url(base_url: str, group_id: str) -> str:
     """Return the Cribl group/fleet-scoped API base URL."""
     return f"{base_url.rstrip('/')}/m/{encode_path_segment(group_id, field_name='group_id')}"
-
-
-async def _bounded_call[R](semaphore: asyncio.Semaphore, coro: Awaitable[R]) -> R:
-    """Await one read operation while holding a concurrency semaphore permit."""
-    async with semaphore:
-        return await coro
-
-
-async def _bounded_map[T, R](
-    items: Sequence[T],
-    operation: Callable[[T], Awaitable[R]],
-    *,
-    concurrency: int = _DEFAULT_READ_CONCURRENCY,
-) -> list[R]:
-    """Run an async read operation over items with bounded concurrency, preserving order."""
-    if not items:
-        return []
-    semaphore = asyncio.Semaphore(max(1, concurrency))
-
-    async def _one(item: T) -> R:
-        async with semaphore:
-            return await operation(item)
-
-    return list(await asyncio.gather(*(_one(item) for item in items)))
 
 
 async def _list_product_targets(
@@ -876,16 +853,20 @@ async def _manifest_ancestor_preflight(
     ]
     unique_ancestors = _collect_external_edge_ancestors(external_targets, edge_targets=edge_targets)
 
-    read_semaphore = semaphore if semaphore is not None else asyncio.Semaphore(_DEFAULT_READ_CONCURRENCY)
-
     async def _fetch_ancestor_status(parent: GroupTarget) -> tuple[str, dict[str, Any] | Exception]:
         try:
-            status = await _bounded_call(read_semaphore, _group_status(resolved, parent))
+            status = await _group_status(resolved, parent)
         except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - return a reviewable blocked plan
             return parent.group_id, exc
         return parent.group_id, status
 
-    fetched_statuses = dict(await asyncio.gather(*(_fetch_ancestor_status(parent) for parent in unique_ancestors.values())))
+    fetched_statuses = dict(
+        await gather_bounded(
+            (_fetch_ancestor_status(parent) for parent in unique_ancestors.values()),
+            max_concurrency=_DEFAULT_READ_CONCURRENCY,
+            semaphore=semaphore,
+        )
+    )
 
     ancestors: dict[str, dict[str, Any]] = {}
     blocked_reasons: list[str] = []
@@ -1144,7 +1125,10 @@ async def collect_group_git_status(
                 return {"target": target.as_dict(), "status": "error", "error": build_bounded_error_payload(exc)}
             return {"target": _target_status_snapshot(target, status), "status": "ok", "git": status}
 
-        results = await _bounded_map(ordered_targets, _read_status)
+        results = await gather_bounded(
+            (_read_status(target) for target in ordered_targets),
+            max_concurrency=max(1, _DEFAULT_READ_CONCURRENCY),
+        )
 
         return {
             "server": resolved.server_name,
@@ -1938,9 +1922,9 @@ async def _build_all_plan(
     semaphore = asyncio.Semaphore(_DEFAULT_READ_CONCURRENCY)
 
     async def _read_target(target: GroupTarget) -> tuple[dict[str, Any], dict[str, Any]]:
-        git_status, pending = await asyncio.gather(
-            _bounded_call(semaphore, _group_status(resolved, target)),
-            _bounded_call(semaphore, _fetch_diff(resolved, target)),
+        git_status, pending = await gather_bounded(
+            (_group_status(resolved, target), _fetch_diff(resolved, target)),
+            semaphore=semaphore,
         )
         return git_status, pending
 
