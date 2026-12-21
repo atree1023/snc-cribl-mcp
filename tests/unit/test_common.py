@@ -23,6 +23,7 @@ from snc_cribl_mcp.operations.common import (
     HTTP_NOT_FOUND,
     CollectionContext,
     HttpCollectionContext,
+    as_dict,
     build_group_entry,
     build_success_result,
     build_unavailable_result,
@@ -30,13 +31,16 @@ from snc_cribl_mcp.operations.common import (
     collect_items_via_sdk,
     collect_paginated_sdk_response_items,
     extract_group_id,
+    extract_item_id,
     gather_bounded,
     get_auth_headers,
     get_group_url,
     handle_product_unavailable,
+    join_path,
     list_groups_minimal,
     match_groups,
     normalize_group_text,
+    require_security,
     select_group_ids,
     select_group_match,
     serialize_model,
@@ -1574,3 +1578,53 @@ class TestBoundedCollectionConcurrency:
         assert result["total_count"] == 30
         assert [entry["group_id"] for entry in result["groups"]] == group_ids
         assert 1 < peak_in_flight <= DEFAULT_MAX_CONCURRENCY
+
+
+class TestSharedOperationHelpers:
+    """Focused unit tests for as_dict, join_path, extract_item_id, and require_security."""
+
+    def test_as_dict_returns_dict_or_none(self) -> None:
+        """as_dict should narrow dict values and return None for non-dicts."""
+        payload = {"id": "item-1"}
+        assert as_dict(payload) is payload
+        assert as_dict({}) == {}
+        assert as_dict(None) is None
+        assert as_dict(["not", "a", "dict"]) is None
+        assert as_dict("string") is None
+
+    @pytest.mark.parametrize(
+        ("prefix", "suffix", "expected"),
+        [
+            ("", "length", "length"),
+            ("conf", "functions", "conf.functions"),
+            ("conf.functions[0]", "id", "conf.functions[0].id"),
+        ],
+    )
+    def test_join_path(self, prefix: str, suffix: str, expected: str) -> None:
+        """join_path should omit leading dots when prefix is empty."""
+        assert join_path(prefix, suffix) == expected
+
+    @pytest.mark.parametrize(
+        ("item", "expected"),
+        [
+            ({"id": "route-1"}, "route-1"),
+            ({"id": 123}, "123"),
+            ({"groupId": "fleet-a"}, "fleet-a"),
+            ({"id": "", "groupId": "fleet-a"}, "fleet-a"),
+            ({"id": None, "groupId": "fleet-a"}, "fleet-a"),
+            ({"id": 0, "groupId": "fleet-a"}, "fleet-a"),
+            ({"id": "", "groupId": None}, None),
+            ({}, None),
+        ],
+    )
+    def test_extract_item_id(self, item: dict[str, Any], expected: str | None) -> None:
+        """extract_item_id should prefer truthy id, fall back to groupId, and stringify non-None values."""
+        assert extract_item_id(item) == expected
+
+    def test_require_security_returns_security_or_raises_value_error(self) -> None:
+        """require_security should return the Security instance or raise ValueError with the exact message."""
+        security = Security(bearer_auth="token")
+        assert require_security(security, message="missing security") is security
+
+        with pytest.raises(ValueError, match=r"^custom security message$"):
+            require_security(None, message="custom security message")

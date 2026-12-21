@@ -318,9 +318,6 @@ def test_private_resource_helpers_reject_unsupported_shapes() -> None:
     with pytest.raises(ValueError, match="not backed by an SDK component"):
         resource_actions_module._component(client, "variables")
 
-    with pytest.raises(ValueError, match="requires direct HTTP security"):
-        resource_actions_module._require_security("variables", None)
-
     with pytest.raises(ValueError, match="not a direct HTTP resource"):
         resource_actions_module._require_http_spec("groups")
 
@@ -398,6 +395,22 @@ async def test_direct_http_resource_crud_for_variables() -> None:
     assert str(requests[0].url) == "https://cribl.example.com/api/v1/m/default/lib/vars"
     assert str(requests[1].url) == "https://cribl.example.com/api/v1/m/default/lib/vars/var1"
     assert requests[0].headers["authorization"] == "Bearer token"
+
+
+@pytest.mark.asyncio
+async def test_direct_http_resource_requires_security() -> None:
+    """Direct HTTP resources should fail clearly when bearer security is missing."""
+    client = MagicMock()
+    client.sdk_configuration = MagicMock(server_url="https://cribl.example.com/api/v1")
+
+    with pytest.raises(ValueError, match=r"Resource kind 'variables' requires direct HTTP security\."):
+        await list_resource(
+            client,
+            "variables",
+            timeout_ms=1000,
+            group_id="default",
+            security=None,
+        )
 
 
 @pytest.mark.asyncio

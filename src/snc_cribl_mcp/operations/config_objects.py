@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from typing import Any, Literal, cast
 
-from .common import coerce_cursor, coerce_limit, enabled_state, optional_str
+from .common import as_dict, coerce_cursor, coerce_limit, enabled_state, extract_item_id, optional_str
 
 type ConfigObjectKind = Literal[
     "breakers",
@@ -70,11 +70,6 @@ class _ConfigObjectRecord:
     item: dict[str, Any]
 
 
-def _item_id(item: dict[str, Any]) -> str | None:
-    value = item.get("id") or item.get("groupId")
-    return str(value) if value is not None else None
-
-
 def _selector_matches(item: dict[str, Any], selector: str | None) -> bool:
     if selector is None:
         return True
@@ -97,19 +92,13 @@ def _append_ref(refs: dict[str, set[str]], section: str, value: object) -> None:
         refs.setdefault(section, set()).add(value)
 
 
-def _as_dict(value: object) -> dict[str, Any] | None:
-    if isinstance(value, dict):
-        return cast("dict[str, Any]", value)
-    return None
-
-
 def _route_refs(item: dict[str, Any], refs: dict[str, set[str]]) -> None:
     routes_value = item.get("routes")
     if not isinstance(routes_value, list):
         return
     routes = cast("list[object]", routes_value)
     for route_value in routes:
-        route = _as_dict(route_value)
+        route = as_dict(route_value)
         if route is None:
             continue
         _append_ref(refs, "pipelines", route.get("pipeline") or route.get("pipelineId"))
@@ -133,7 +122,7 @@ def _source_refs(item: dict[str, Any], refs: dict[str, set[str]]) -> None:
 
 
 def _pipeline_refs(item: dict[str, Any], refs: dict[str, set[str]]) -> None:
-    conf = _as_dict(item.get("conf"))
+    conf = as_dict(item.get("conf"))
     if conf is None:
         return
     functions_value = conf.get("functions")
@@ -141,10 +130,10 @@ def _pipeline_refs(item: dict[str, Any], refs: dict[str, set[str]]) -> None:
         return
     functions = cast("list[object]", functions_value)
     for function_value in functions:
-        function = _as_dict(function_value)
+        function = as_dict(function_value)
         if function is None:
             continue
-        function_conf = _as_dict(function.get("conf"))
+        function_conf = as_dict(function.get("conf"))
         if function_conf is None:
             continue
         for key in ("lookup", "lookupName", "file", "fileName"):
@@ -174,7 +163,7 @@ def _summarize_record(
     summary: dict[str, Any] = {
         "product": record.product,
         "group_id": record.group_id,
-        "id": _item_id(item),
+        "id": extract_item_id(item),
         "name": optional_str(item.get("name")),
         "type": optional_str(item.get("type")),
         "enabled": enabled_state(item),
@@ -198,7 +187,7 @@ def _iter_product_records(
     if isinstance(groups_value, list):
         groups = cast("list[object]", groups_value)
         for group_value in groups:
-            group = _as_dict(group_value)
+            group = as_dict(group_value)
             if group is None:
                 continue
             group_id = optional_str(group.get("group_id"))
@@ -209,7 +198,7 @@ def _iter_product_records(
             records.extend(
                 _ConfigObjectRecord(product=product, group_id=group_id, item=cast("dict[str, Any]", item))
                 for item in items
-                if _as_dict(item) is not None
+                if as_dict(item) is not None
             )
         return records
 
@@ -219,7 +208,7 @@ def _iter_product_records(
         records.extend(
             _ConfigObjectRecord(product=product, group_id=None, item=cast("dict[str, Any]", item))
             for item in items
-            if _as_dict(item) is not None
+            if as_dict(item) is not None
         )
     return records
 
@@ -228,7 +217,7 @@ def _record_sort_key(record: _ConfigObjectRecord) -> tuple[str, str, str]:
     return (
         record.product,
         record.group_id or "",
-        _item_id(record.item) or "",
+        extract_item_id(record.item) or "",
     )
 
 

@@ -23,6 +23,7 @@ from ..config import CriblConfig
 from .common import (
     DEFAULT_MAX_CONCURRENCY,
     HTTP_NOT_FOUND,
+    as_dict,
     collect_paginated_sdk_response_items,
     counted_sdk_response_items,
     extract_group_id,
@@ -130,17 +131,10 @@ def _as_str(value: object) -> str | None:
 
 def _serialize_item(item: object) -> dict[str, Any]:
     """Serialize an SDK model or raw dict."""
-    raw_dict = _as_dict(item)
+    raw_dict = as_dict(item)
     if raw_dict is not None:
         return raw_dict
     return serialize_model(item)
-
-
-def _as_dict(value: object) -> dict[str, Any] | None:
-    """Return a string-keyed dictionary when the value is a JSON object."""
-    if isinstance(value, dict):
-        return cast("dict[str, Any]", value)
-    return None
 
 
 async def _cancel_tasks(*tasks: asyncio.Task[Any]) -> None:
@@ -258,7 +252,7 @@ def _counted_items_from_validation_body(body: str | None) -> tuple[list[dict[str
 
 def _compact_runtime_status(item: dict[str, Any]) -> dict[str, Any]:
     """Return a compact Source/Destination runtime status item."""
-    status_body = _as_dict(item.get("status")) or {}
+    status_body = as_dict(item.get("status")) or {}
 
     compact: dict[str, Any] = {}
     for key in ("id", "type"):
@@ -410,7 +404,7 @@ def _system_info_url(config: CriblConfig) -> str:
 
 def _first_counted_item(payload: object) -> dict[str, Any] | None:
     """Extract the first item from a counted Cribl API response."""
-    payload_dict = _as_dict(payload)
+    payload_dict = as_dict(payload)
     if payload_dict is None:
         return None
     items = payload_dict.get("items")
@@ -418,12 +412,12 @@ def _first_counted_item(payload: object) -> dict[str, Any] | None:
         return None
     typed_items = cast("list[object]", items)
     first = typed_items[0]
-    return _as_dict(first)
+    return as_dict(first)
 
 
 def _version_from_build(build: object) -> str | None:
     """Extract a version from system-info build metadata when present."""
-    build_dict = _as_dict(build)
+    build_dict = as_dict(build)
     if build_dict is None:
         return None
 
@@ -457,9 +451,9 @@ def _version_from_fields(data: dict[str, Any], *, source_prefix: str | None = No
 def _system_info_version(item: dict[str, Any]) -> tuple[str | None, str | None]:
     """Extract a Cribl software version from known leader system-info shapes."""
     candidates: list[tuple[dict[str, Any], str | None]] = [(item, None)]
-    info = _as_dict(item.get("info"))
+    info = as_dict(item.get("info"))
     if info is not None:
-        cribl = _as_dict(info.get("cribl"))
+        cribl = as_dict(info.get("cribl"))
         if cribl is not None:
             candidates.append((cribl, "info.cribl"))
         candidates.append((info, "info"))
@@ -485,13 +479,13 @@ def _compact_system_info(item: dict[str, Any]) -> dict[str, Any]:
         if build is not None:
             result["build"] = build
 
-    info = _as_dict(item.get("info"))
+    info = as_dict(item.get("info"))
     if info is not None:
         node_info = _compact_fields(info, SYSTEM_INFO_NODE_FIELDS)
         if node_info:
             result["node"] = node_info
 
-        cribl_info = _as_dict(info.get("cribl"))
+        cribl_info = as_dict(info.get("cribl"))
         if cribl_info is not None:
             compact_cribl = _compact_fields(cribl_info, SYSTEM_INFO_CRIBL_FIELDS)
             if compact_cribl:
@@ -583,10 +577,10 @@ async def _collect_product_summary(
 
 def _node_counts_from_summary(summary: dict[str, Any]) -> dict[str, int]:
     """Extract compact node counts from a product summary result."""
-    summary_item = _as_dict(summary.get("summary"))
+    summary_item = as_dict(summary.get("summary"))
     if summary_item is None:
         return {}
-    workers = _as_dict(summary_item.get("workers"))
+    workers = as_dict(summary_item.get("workers"))
     if workers is None:
         return {}
 
@@ -615,10 +609,10 @@ def _node_counts_from_summary(summary: dict[str, Any]) -> dict[str, int]:
 
 def _version_from_node(item: dict[str, Any]) -> str | None:
     """Extract a Cribl software version from a node inventory item."""
-    info = _as_dict(item.get("info"))
+    info = as_dict(item.get("info"))
     if info is None:
         return None
-    cribl = _as_dict(info.get("cribl"))
+    cribl = as_dict(info.get("cribl"))
     if cribl is None:
         return None
     return _as_str(cribl.get("version"))
@@ -631,8 +625,8 @@ def _group_from_node(item: dict[str, Any]) -> str | None:
         if value is not None:
             return value
 
-    info = _as_dict(item.get("info"))
-    cribl = _as_dict(info.get("cribl")) if info is not None else None
+    info = as_dict(item.get("info"))
+    cribl = as_dict(info.get("cribl")) if info is not None else None
     if cribl is not None:
         for key in ("group", "groupId", "group_id", "fleet", "fleetId", "fleet_id"):
             value = _as_str(cribl.get(key))
@@ -733,7 +727,7 @@ def _reported_group_node_count(group: dict[str, Any]) -> int:
         count = _as_int(group.get(key))
         if count is not None:
             return count
-    workers = _as_dict(group.get("workers"))
+    workers = as_dict(group.get("workers"))
     if workers is not None:
         count = _as_int(workers.get("count"))
         if count is not None:
@@ -744,7 +738,7 @@ def _reported_group_node_count(group: dict[str, Any]) -> int:
 def _active_group_count(group: dict[str, Any], node_inventory: dict[str, Any]) -> int:
     """Return the best available node count for a group/fleet."""
     group_id = extract_group_id(group)
-    by_group = _as_dict(node_inventory.get("by_group"))
+    by_group = as_dict(node_inventory.get("by_group"))
     if by_group is not None:
         selectors = {value.casefold() for value in (group_id, _as_str(group.get("name"))) if value is not None}
         for reported_group, raw_count in by_group.items():
