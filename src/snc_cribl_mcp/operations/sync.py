@@ -908,6 +908,21 @@ class _SyncScopeContext:
 
 
 @asynccontextmanager
+async def _server_pair_scope(
+    source_server: str,
+    target_server: str,
+    *,
+    server_pair: tuple[ResolvedControlPlane, ResolvedControlPlane] | None = None,
+) -> AsyncGenerator[tuple[ResolvedControlPlane, ResolvedControlPlane]]:
+    """Yield a pre-opened control plane pair or open a fresh pair for this call."""
+    if server_pair is not None:
+        yield server_pair
+        return
+    async with connect_server_pair(source_server, target_server) as pair:
+        yield pair
+
+
+@asynccontextmanager
 async def _open_sync_scope(
     kind: ResourceKind,
     source_server: str,
@@ -922,10 +937,18 @@ async def _open_sync_scope(
     exclude_item_pattern: str | None,
     exclude_item_regex: str | None,
     case_sensitive: bool,
+    server_pair: tuple[ResolvedControlPlane, ResolvedControlPlane] | None = None,
+    resolved_source_group: ResolvedGroupSelector | None = None,
+    resolved_target_group: ResolvedGroupSelector | None = None,
 ) -> AsyncGenerator[_SyncScopeContext]:
     """Resolve resource spec, item filters, server connections, and group selectors."""
     spec = get_resource_spec(kind)
-    effective_target_group = target_group_id or group_id
+    effective_source_group = (
+        group_id if group_id is not None else (resolved_source_group.selector if resolved_source_group is not None else None)
+    )
+    effective_target_group = target_group_id or (
+        resolved_target_group.selector if resolved_target_group is not None else effective_source_group
+    )
     item_filter, item_selection = _build_item_filter(
         item_id=item_id,
         item_pattern=item_pattern,
@@ -935,16 +958,26 @@ async def _open_sync_scope(
         case_sensitive=case_sensitive,
     )
 
-    async with connect_server_pair(source_server, target_server) as (source, target):
-        source_group = None
-        target_group = None
-        resolved_source_group_id = group_id
+    async with _server_pair_scope(source_server, target_server, server_pair=server_pair) as (source, target):
+        source_group: ResolvedGroupSelector | None = None
+        target_group: ResolvedGroupSelector | None = None
+        resolved_source_group_id = effective_source_group
         resolved_target_group_id = effective_target_group
         if spec.scope == "group":
-            source_group, target_group = await asyncio.gather(
-                _resolve_group_selector(source, selector=group_id, product=product),
-                _resolve_group_selector(target, selector=effective_target_group, product=product),
-            )
+            if resolved_source_group is not None and resolved_target_group is not None:
+                source_group = resolved_source_group
+                target_group = resolved_target_group
+            elif resolved_source_group is not None:
+                source_group = resolved_source_group
+                target_group = await _resolve_group_selector(target, selector=effective_target_group, product=product)
+            elif resolved_target_group is not None:
+                source_group = await _resolve_group_selector(source, selector=effective_source_group, product=product)
+                target_group = resolved_target_group
+            else:
+                source_group, target_group = await asyncio.gather(
+                    _resolve_group_selector(source, selector=effective_source_group, product=product),
+                    _resolve_group_selector(target, selector=effective_target_group, product=product),
+                )
             resolved_source_group_id = source_group.group_id
             resolved_target_group_id = target_group.group_id
 
@@ -954,7 +987,7 @@ async def _open_sync_scope(
             source=source,
             target=target,
             product=product,
-            source_group_selector=group_id,
+            source_group_selector=effective_source_group,
             target_group_selector=effective_target_group,
             resolved_source_group_id=resolved_source_group_id,
             resolved_target_group_id=resolved_target_group_id,
@@ -1011,6 +1044,9 @@ async def validate_resource_sync(
     exclude_item_regex: str | None = None,
     case_sensitive: bool = False,
     include_payloads: bool | Literal["different"] = False,
+    server_pair: tuple[ResolvedControlPlane, ResolvedControlPlane] | None = None,
+    resolved_source_group: ResolvedGroupSelector | None = None,
+    resolved_target_group: ResolvedGroupSelector | None = None,
 ) -> dict[str, Any]:
     """Validate whether two leaders are in sync for a resource scope."""
     async with _open_sync_scope(
@@ -1026,6 +1062,9 @@ async def validate_resource_sync(
         exclude_item_pattern=exclude_item_pattern,
         exclude_item_regex=exclude_item_regex,
         case_sensitive=case_sensitive,
+        server_pair=server_pair,
+        resolved_source_group=resolved_source_group,
+        resolved_target_group=resolved_target_group,
     ) as scope:
         if item_id is not None:
             source_item, target_item = await asyncio.gather(
@@ -1126,6 +1165,9 @@ async def copy_resource_config(  # ruff: ignore[complex-structure, too-many-bran
     append_routes: bool = False,
     dry_run: bool = False,
     expected_plan_sha256: str | None = None,
+    server_pair: tuple[ResolvedControlPlane, ResolvedControlPlane] | None = None,
+    resolved_source_group: ResolvedGroupSelector | None = None,
+    resolved_target_group: ResolvedGroupSelector | None = None,
 ) -> dict[str, Any]:
     """Copy one or more configs from a source leader to a target leader.
 
@@ -1146,6 +1188,9 @@ async def copy_resource_config(  # ruff: ignore[complex-structure, too-many-bran
         exclude_item_pattern=exclude_item_pattern,
         exclude_item_regex=exclude_item_regex,
         case_sensitive=case_sensitive,
+        server_pair=server_pair,
+        resolved_source_group=resolved_source_group,
+        resolved_target_group=resolved_target_group,
     ) as scope:
         target_items_by_id: dict[str, dict[str, Any]] = {}
         target_read_error: Exception | None = None

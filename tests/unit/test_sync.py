@@ -1829,3 +1829,156 @@ async def test_copy_resource_config_batch_target_list_failure_records_inspect_er
         },
     ]
     create_resource.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_validate_resource_sync_reuses_shared_server_pair_and_resolved_groups(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """validate_resource_sync should skip reconnects and group lookups when shared inputs are provided."""
+    source_resolved = cast("ResolvedControlPlane", _resolved("source"))
+    target_resolved = cast("ResolvedControlPlane", _resolved("target"))
+    resolved_source_group = sync_module.ResolvedGroupSelector(
+        selector="Default Worker Group",
+        group_id="default",
+        matched_by="name",
+        name="Default Worker Group",
+        description="Primary stream workers",
+    )
+    resolved_target_group = sync_module.ResolvedGroupSelector(
+        selector="Target Workers",
+        group_id="target_default",
+        matched_by="name",
+        name="Target Workers",
+        description="Secondary stream workers",
+    )
+
+    @asynccontextmanager
+    async def _fail_pair(_source: str, _target: str) -> AsyncGenerator[tuple[ResolvedControlPlane, ResolvedControlPlane]]:
+        msg = "connect_server_pair should not be called when server_pair is provided"
+        raise AssertionError(msg)
+        yield source_resolved, target_resolved
+
+    resolve_calls: list[tuple[str, str | None]] = []
+
+    async def _resolve_group(
+        resolved: ResolvedControlPlane,
+        *,
+        selector: str | None,
+        product: ProductsCore | None,
+    ) -> sync_module.ResolvedGroupSelector:
+        resolve_calls.append((resolved.server_name, selector))
+        if resolved is source_resolved:
+            return resolved_source_group
+        return resolved_target_group
+
+    list_resource = AsyncMock(return_value=[{"id": "pipe1", "conf": {"output": "default"}}])
+    monkeypatch.setattr(sync_module, "connect_server_pair", _fail_pair)
+    monkeypatch.setattr(sync_module, "_resolve_group_selector", _resolve_group)
+    monkeypatch.setattr(sync_module, "list_resource", list_resource)
+
+    result = await sync_module.validate_resource_sync(
+        "pipelines",
+        "source",
+        "target",
+        product=ProductsCore.STREAM,
+        group_id="Default Worker Group",
+        target_group_id="Target Workers",
+        server_pair=(source_resolved, target_resolved),
+        resolved_source_group=resolved_source_group,
+        resolved_target_group=resolved_target_group,
+    )
+
+    assert resolve_calls == []
+    assert result["in_sync"] is True
+    assert result["group_id"] == "default"
+    assert result["target_group_id"] == "target_default"
+    assert result["source_group"] == resolved_source_group.as_dict()
+    assert result["target_group"] == resolved_target_group.as_dict()
+
+    # Partial pre-resolution should only look up the missing side.
+    await sync_module.validate_resource_sync(
+        "pipelines",
+        "source",
+        "target",
+        product=ProductsCore.STREAM,
+        group_id="Default Worker Group",
+        target_group_id="Target Workers",
+        server_pair=(source_resolved, target_resolved),
+        resolved_source_group=resolved_source_group,
+    )
+    assert resolve_calls == [("target", "Target Workers")]
+
+    resolve_calls.clear()
+    await sync_module.validate_resource_sync(
+        "pipelines",
+        "source",
+        "target",
+        product=ProductsCore.STREAM,
+        group_id="Default Worker Group",
+        target_group_id="Target Workers",
+        server_pair=(source_resolved, target_resolved),
+        resolved_target_group=resolved_target_group,
+    )
+    assert resolve_calls == [("source", "Default Worker Group")]
+
+
+@pytest.mark.asyncio
+async def test_copy_resource_config_reuses_shared_server_pair_and_resolved_groups(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """copy_resource_config should reuse shared clients and pre-resolved group selectors."""
+    source_resolved = cast("ResolvedControlPlane", _resolved("source"))
+    target_resolved = cast("ResolvedControlPlane", _resolved("target"))
+    resolved_source_group = sync_module.ResolvedGroupSelector(
+        selector="default",
+        group_id="default",
+        matched_by="id",
+        name="Default Worker Group",
+    )
+    resolved_target_group = sync_module.ResolvedGroupSelector(
+        selector="target_default",
+        group_id="target_default",
+        matched_by="id",
+        name="Target Worker Group",
+    )
+
+    @asynccontextmanager
+    async def _fail_pair(_source: str, _target: str) -> AsyncGenerator[tuple[ResolvedControlPlane, ResolvedControlPlane]]:
+        msg = "connect_server_pair should not be called when server_pair is provided"
+        raise AssertionError(msg)
+        yield source_resolved, target_resolved
+
+    resolve_group = AsyncMock(side_effect=AssertionError("_resolve_group_selector should not be called"))
+
+    async def _list_resource(client: object, *_args: object, **_kwargs: object) -> list[dict[str, Any]]:
+        if client is source_resolved.client:
+            return [{"id": "pipe1", "conf": {"output": "default"}}]
+        return []
+
+    create_resource = AsyncMock()
+    monkeypatch.setattr(sync_module, "connect_server_pair", _fail_pair)
+    monkeypatch.setattr(sync_module, "_resolve_group_selector", resolve_group)
+    monkeypatch.setattr(sync_module, "list_resource", _list_resource)
+    monkeypatch.setattr(sync_module, "create_resource", create_resource)
+
+    result = await sync_module.copy_resource_config(
+        "pipelines",
+        "source",
+        "target",
+        product=ProductsCore.STREAM,
+        group_id="default",
+        target_group_id="target_default",
+        validate_after=False,
+        server_pair=(source_resolved, target_resolved),
+        resolved_source_group=resolved_source_group,
+        resolved_target_group=resolved_target_group,
+    )
+
+    assert result["copied_count"] == 1
+    assert result["group_id"] == "default"
+    assert result["target_group_id"] == "target_default"
+    assert result["source_group"] == resolved_source_group.as_dict()
+    assert result["target_group"] == resolved_target_group.as_dict()
+    resolve_group.assert_not_awaited()
+    create_resource.assert_awaited_once()
