@@ -16,6 +16,7 @@ A Model Context Protocol (MCP) server that provides tools for querying Cribl dep
 - [Features](#features)
 - [Installation](#installation)
 - [Configuration](#configuration)
+  - [Pack Security Policy](#pack-security-policy)
 - [Usage](#usage)
   - [Running the MCP Server](#running-the-mcp-server)
   - [Available MCP Tools](#available-mcp-tools)
@@ -46,7 +47,7 @@ The server handles authentication with bearer tokens, manages token refresh auto
   - Retrieve configured variables across all products and groups.
 - **Pack Management**:
   - List and inspect installed Packs.
-  - Install Packs from IDs, URLs, Git repositories, or previously uploaded Pack files.
+  - Install Packs from IDs, previously uploaded Pack files (`upload_pack`, the default safe path), or allowlisted `https://` / `git+https://` remote URLs.
   - Upload, upgrade, and uninstall Packs through the cribl-control-plane SDK.
 - **Cross-Leader Sync Workflows**:
   - Copy supported resources between configured leaders.
@@ -121,6 +122,13 @@ oauth_audience = "https://api.cribl.cloud"
 manifest_root = "manifests"
 # Optional for on-prem; defaults to snc-cribl-mcp:<server-name>.
 # keychain_name = "shared-cribl-login"
+# Pack install/upgrade security policy (can also be overridden per server).
+# Custom JavaScript functions in Packs are disabled by default.
+# allow_custom_pack_functions = false
+# Remote https:// and git+https:// Pack source URLs are denied by default; use
+# upload_pack as the default safe path. Configure allowed_pack_source_hosts with
+# explicit hostnames, *.domain wildcards, IPs, or CIDRs to permit remote sources.
+# allowed_pack_source_hosts = ["artifacts.internal.example", "10.20.0.0/16"]
 
 [golden.oak]
 url = "http://localhost:19000"
@@ -164,23 +172,36 @@ variables and may only be loaded from the configured root.
 
 **Configuration Options:**
 
-| Section      | Key               | Description                                                | Required |
-| :----------- | :---------------- | :--------------------------------------------------------- | :------- |
-| `[defaults]` | `verify_ssl`      | Verify SSL certificates                                    | No       |
-| `[defaults]` | `timeout_ms`      | API request timeout in milliseconds                        | No       |
-| `[defaults]` | `oauth_token_url` | OAuth token URL for Cribl.Cloud                            | No       |
-| `[defaults]` | `oauth_audience`  | OAuth audience for Cribl.Cloud                             | No       |
-| `[defaults]` | `keychain_name`   | Shared macOS Keychain service name for on-prem passwords   | No       |
-| `[defaults]` | `manifest_root`   | Safe root for YAML configuration manifests                 | No       |
-| `[server]`   | `url`             | Base URL of your Cribl deployment (auto-appends `/api/v1`) | Yes      |
-| `[server]`   | `username`        | On-prem username; defaults to local macOS user             | No\*     |
-| `[server]`   | `password`        | On-prem password; defaults to Keychain/env lookup          | No\*     |
-| `[server]`   | `keychain_name`   | Per-server macOS Keychain service name override            | No       |
-| `[server]`   | `client_id`       | Cribl.Cloud client ID                                      | Yes\*    |
-| `[server]`   | `client_secret`   | Cribl.Cloud client secret                                  | Yes\*    |
+| Section                   | Key                           | Description                                                                                                                               | Required |
+| :------------------------ | :---------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------- | :------- |
+| `[defaults]`              | `verify_ssl`                  | Verify SSL certificates                                                                                                                   | No       |
+| `[defaults]`              | `timeout_ms`                  | API request timeout in milliseconds                                                                                                       | No       |
+| `[defaults]`              | `oauth_token_url`             | OAuth token URL for Cribl.Cloud                                                                                                           | No       |
+| `[defaults]`              | `oauth_audience`              | OAuth audience for Cribl.Cloud                                                                                                            | No       |
+| `[defaults]`              | `keychain_name`               | Shared macOS Keychain service name for on-prem passwords                                                                                  | No       |
+| `[defaults]`              | `manifest_root`               | Safe root for YAML configuration manifests                                                                                                | No       |
+| `[defaults]` / `[server]` | `allow_custom_pack_functions` | Allow Packs to install or upgrade custom JavaScript functions (default: `false`; can be overridden per server)                            | No       |
+| `[defaults]` / `[server]` | `allowed_pack_source_hosts`   | Allowlist of remote Pack source hostnames, `*.domain` wildcards, IPs, or CIDRs (default: `[]`, denies remote URLs; overridable per server) | No       |
+| `[server]`                | `url`                         | Base URL of your Cribl deployment (auto-appends `/api/v1`)                                                                                | Yes      |
+| `[server]`                | `username`                    | On-prem username; defaults to local macOS user                                                                                            | No\*     |
+| `[server]`                | `password`                    | On-prem password; defaults to Keychain/env lookup                                                                                         | No\*     |
+| `[server]`                | `keychain_name`               | Per-server macOS Keychain service name override                                                                                           | No       |
+| `[server]`                | `client_id`                   | Cribl.Cloud client ID                                                                                                                     | Yes\*    |
+| `[server]`                | `client_secret`               | Cribl.Cloud client secret                                                                                                                 | Yes\*    |
 
 \*Cribl.Cloud URLs (ending in `.cribl.cloud`) require `client_id`/`client_secret`. On-prem URLs ultimately require a
 resolved username/password pair, but the password can come from macOS Keychain or a per-server environment fallback.
+
+### Pack Security Policy
+
+Pack installation (`install_pack`) and upgrades (`update_pack`) enforce a default-deny security policy that can be configured in `[defaults]` and overridden per `[server]` section in `config.toml`:
+
+- **Default-deny remote URLs:** When `allowed_pack_source_hosts` is empty (the default), all remote Pack URLs are rejected. Use `upload_pack` to upload a local `.crbl` file as the default safe path.
+- **Allowlist entries and validation:** `allowed_pack_source_hosts` accepts a list of exact hostnames, `*.domain` wildcards, IP addresses, or CIDR ranges. Entries are normalized (trimmed, lowercased, trailing `.` removed, deduplicated); blank entries and entries containing schemes (`://`), whitespace, or `@` are rejected.
+- **Allowed schemes and credential ban:** Only `https://` and `git+https://` remote URLs (or safe uploaded Pack identifiers) are allowed. Any URL with embedded credentials (such as `user:pass@` or `@` in the authority) is rejected.
+- **`localhost` block and `git+https://` matching:** `localhost` and `*.localhost` are blocked, and `git+https://` sources require an explicit hostname or `*.domain` wildcard (or IP literal) match in `allowed_pack_source_hosts` rather than DNS-to-IP/CIDR matching. For `https://` hostnames matched via IP/CIDR allowlist entries, every resolved IP must be allowlisted.
+- **MCP-side fetch for `https://` archives:** Allowlisted `https://` Pack archives are downloaded on the MCP server host with redirects disabled (`follow_redirects=False`; HTTP 3xx responses are rejected) and a 50 MiB size cap before being uploaded to Cribl.
+- **Custom JavaScript functions opt-in:** Custom JavaScript functions in Packs are disabled by default (`allowCustomFunctions` / `allow_custom_functions` defaults to `false`). Passing `true` is rejected unless `allow_custom_pack_functions = true` is configured in `[defaults]` or the target server section.
 
 ## Usage
 
@@ -272,21 +293,21 @@ Gets one installed Pack by Pack ID. By default, this returns the Pack metadata p
 
 #### `install_pack`
 
-Installs a Pack using the SDK Pack request body. The request can create an empty Pack by ID, install from a URL, install from a `git+` repository URL, or install from an uploaded Pack source returned by `upload_pack`.
+Installs a Pack using the SDK Pack request body as JSON: an `id` for an empty Pack, an uploaded source identifier returned by `upload_pack` (the default safe path), or an `https://` / `git+https://` remote URL whose host is allowlisted in `allowed_pack_source_hosts`. Remote URLs are rejected by default unless allowlisted; allowlisted `https://` archives are fetched on the MCP server host without following redirects (up to 50 MiB) and uploaded before install, while disallowed schemes and embedded credentials are rejected. `allowCustomFunctions` defaults to `false`, and `true` is rejected unless `allow_custom_pack_functions = true` is configured in `config.toml`. See [Pack Security Policy](#pack-security-policy) for full rules.
 
 - **Returns:** JSON containing installed Pack metadata and any warnings returned by Cribl.
 - **Distributed scope:** Supports the same optional `product` and `group` arguments as `list_packs`.
 
 #### `upload_pack`
 
-Uploads a local `.crbl` Pack file.
+Uploads a local `.crbl` Pack file and returns the uploaded `source` value to pass to `install_pack` or `update_pack`. This is the default safe path when remote Pack URLs are not allowlisted. `file_path` is resolved on the MCP server host. See [Pack Security Policy](#pack-security-policy).
 
-- **Returns:** JSON containing the uploaded `source` value to pass to `install_pack`.
+- **Returns:** JSON containing the uploaded `source` value to pass to `install_pack` or `update_pack`.
 - **Distributed scope:** Supports the same optional `product` and `group` arguments as `list_packs`.
 
 #### `update_pack`
 
-Upgrades an installed Pack from a source URL or uploaded source ID.
+Upgrades an installed Pack from an uploaded source identifier returned by `upload_pack` (the default safe path), or an `https://` / `git+https://` remote URL whose host is allowlisted in `allowed_pack_source_hosts`. Remote URLs are rejected by default unless allowlisted; allowlisted `https://` archives are fetched on the MCP server host without following redirects (up to 50 MiB) and uploaded before upgrade, while disallowed schemes and embedded credentials are rejected. `allow_custom_functions` defaults to `false`, and `true` is rejected unless `allow_custom_pack_functions = true` is configured in `config.toml`. See [Pack Security Policy](#pack-security-policy) for full rules.
 
 - **Returns:** JSON containing the upgraded Pack metadata.
 - **Distributed scope:** Supports the same optional `product` and `group` arguments as `list_packs`.
