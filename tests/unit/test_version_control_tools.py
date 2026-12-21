@@ -449,3 +449,21 @@ async def test_mcp_version_control_tools_reject_unsafe_git_paths(
         with pytest.raises(ToolError):
             await client.call_tool(tool_name, arguments)
     connect_mock.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_get_config_deployment_job_schema_guides_configured_leader_target() -> None:
+    """MCP tool and target parameter descriptions must guide callers to use the configured Leader name."""
+    async with Client(mcp_app) as client:
+        tools = await client.list_tools()
+
+    job_tool = next(tool for tool in tools if tool.name == "get_config_deployment_job")
+    tool_description = job_tool.description or ""
+    target_schema = job_tool.input_schema["properties"]["target"]
+    target_description = str(target_schema.get("description", ""))
+
+    for text in (tool_description, target_description):
+        assert "'default'" not in text
+        assert "configured Leader" in text
+        assert "'edge:<fleet-id>'" in text
+        assert "'stream:<group-id>'" in text

@@ -618,8 +618,8 @@ type JobTarget = Annotated[
     str | None,
     Field(
         description=(
-            "Requires job_id. A Leader name ('default' when the job was started without server), or "
-            "'edge:<fleet-id>' / 'stream:<group-id>' for fleet detail."
+            "Requires job_id. Configured Leader name returned at submission (first configured Leader when server was "
+            "omitted), or 'edge:<fleet-id>' / 'stream:<group-id>' for fleet detail."
         ),
     ),
 ]
