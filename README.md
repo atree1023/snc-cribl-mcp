@@ -116,9 +116,11 @@ Create a `config.toml` file in the project root with your Cribl server definitio
 [defaults]
 verify_ssl = true
 timeout_ms = 10_000
+# Optional; default long-poll interval for get_config_deployment_job (0-300 seconds).
+job_poll_interval_seconds = 60
 oauth_token_url = "https://login.cribl.cloud/oauth/token"
 oauth_audience = "https://api.cribl.cloud"
-# Optional; defaults to the manifests/ directory in this checkout.
+# Optional; unset defaults to <config dir>/manifests. Relative paths resolve against the working directory.
 manifest_root = "manifests"
 # Optional for on-prem; defaults to snc-cribl-mcp:<server-name>.
 # keychain_name = "shared-cribl-login"
@@ -167,8 +169,9 @@ When a tool call omits a server name, the first non-`[defaults]` section in `con
 
 Logging is still controlled via the `LOG_LEVEL` environment variable (default: `INFO`).
 Manifest job state defaults to `.snc-cribl-mcp/state.sqlite3`; set `SNC_CRIBL_STATE_DATABASE` to use another durable
-SQLite path. Set `SNC_CRIBL_MANIFEST_ROOT` to override `[defaults].manifest_root`. Manifests never expand environment
-variables and may only be loaded from the configured root.
+SQLite path. Set `SNC_CRIBL_MANIFEST_ROOT` to override `[defaults].manifest_root`, and set
+`SNC_CRIBL_JOB_POLL_INTERVAL_SECONDS` to override `[defaults].job_poll_interval_seconds`. Manifests never expand
+environment variables and may only be loaded from the configured root.
 
 **Configuration Options:**
 
@@ -176,6 +179,7 @@ variables and may only be loaded from the configured root.
 | :------------------------ | :---------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------- | :------- |
 | `[defaults]`              | `verify_ssl`                  | Verify SSL certificates                                                                                                                   | No       |
 | `[defaults]`              | `timeout_ms`                  | API request timeout in milliseconds                                                                                                       | No       |
+| `[defaults]`              | `job_poll_interval_seconds`   | Default long-poll interval in seconds for `get_config_deployment_job` (default: `60`, range: `0`–`300`)                                   | No       |
 | `[defaults]`              | `oauth_token_url`             | OAuth token URL for Cribl.Cloud                                                                                                           | No       |
 | `[defaults]`              | `oauth_audience`              | OAuth audience for Cribl.Cloud                                                                                                            | No       |
 | `[defaults]`              | `keychain_name`               | Shared macOS Keychain service name for on-prem passwords                                                                                  | No       |

@@ -11,8 +11,9 @@ oauth_token_url = "https://login.cribl.cloud/oauth/token"
 oauth_audience = "https://api.cribl.cloud"
 # Optional shared macOS Keychain service name for on-prem passwords.
 # keychain_name = "shared-cribl-login"
-# Safe root for strict multi-leader YAML manifests. Relative paths are resolved
-# from the repository root. SNC_CRIBL_MANIFEST_ROOT can override this value.
+# Safe root for strict multi-leader YAML manifests. Configured relative paths
+# resolve against the process working directory; if unset, defaults to
+# <config dir>/manifests. SNC_CRIBL_MANIFEST_ROOT overrides this setting.
 manifest_root = "manifests"
 # Pack install/upgrade security policy (can also be overridden per server).
 # Custom JavaScript functions in Packs are disabled by default.
