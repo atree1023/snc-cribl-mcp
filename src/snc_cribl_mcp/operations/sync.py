@@ -701,7 +701,6 @@ async def _list_scope_items(
     *,
     product: ProductsCore | None = None,
     group_id: str | None = None,
-    hydrate_lookup_content: bool = False,
 ) -> list[dict[str, Any]]:
     """List items for one resolved control plane using fresh security."""
     return await list_resource(
@@ -711,7 +710,6 @@ async def _list_scope_items(
         product=product,
         group_id=group_id,
         security=await resolve_optional_security(resolved),
-        hydrate_lookup_content=hydrate_lookup_content,
     )
 
 
@@ -774,7 +772,6 @@ async def _list_target_items_for_plan(
             kind,
             product=product,
             group_id=group_id,
-            hydrate_lookup_content=False,
         )
     except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - include target read failures in the reviewed plan
         return None, exc

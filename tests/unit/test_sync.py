@@ -1426,7 +1426,7 @@ async def test_copy_resource_config_batch_snapshot_and_bounded_parallel_writes(
     groups_tracker = _InFlightTracker()
     plan_lists_tracker = _InFlightTracker()
     writes_tracker = _InFlightTracker()
-    target_plan_hydrate_flags: list[bool] = []
+    target_plan_listed = False
 
     async def _list_resource(
         client: object,
@@ -1436,16 +1436,16 @@ async def test_copy_resource_config_batch_snapshot_and_bounded_parallel_writes(
         product: ProductsCore | None = None,
         group_id: str | None = None,
         security: Security | None = None,
-        hydrate_lookup_content: bool = False,
     ) -> list[dict[str, Any]]:
+        nonlocal target_plan_listed
         if kind == "groups":
             async with groups_tracker.track():
                 await asyncio.sleep(delay_seconds)
                 return [{"id": "src-group" if client is source_resolved.client else "dst-group", "description": "Group"}]
 
         if client is target_resolved.client:
-            if not target_plan_hydrate_flags:
-                target_plan_hydrate_flags.append(hydrate_lookup_content)
+            if not target_plan_listed:
+                target_plan_listed = True
                 async with plan_lists_tracker.track():
                     await asyncio.sleep(delay_seconds)
                     return []
@@ -1490,7 +1490,7 @@ async def test_copy_resource_config_batch_snapshot_and_bounded_parallel_writes(
     elapsed = time.perf_counter() - started
 
     maybe_get_item.assert_not_awaited()
-    assert target_plan_hydrate_flags == [False]
+    assert target_plan_listed
     assert groups_tracker.peak == 2
     assert plan_lists_tracker.peak == 2
     assert 1 < writes_tracker.peak <= sync_module._DEFAULT_COPY_CONCURRENCY
@@ -1528,7 +1528,7 @@ async def test_copy_resource_config_batch_lookups_overlaps_upload_and_write(
     source_lookups = [
         {"id": f"lookup-{index:02d}.csv", "_content": f"k,v\n{index},val\n", "_content_type": "text/csv"} for index in range(10)
     ]
-    list_calls: list[tuple[str, bool]] = []
+    list_calls: list[str] = []
     uploads_tracker = _InFlightTracker()
     writes_tracker = _InFlightTracker()
     events: list[tuple[str, str]] = []
@@ -1541,10 +1541,9 @@ async def test_copy_resource_config_batch_lookups_overlaps_upload_and_write(
         product: ProductsCore | None = None,
         group_id: str | None = None,
         security: Security | None = None,
-        hydrate_lookup_content: bool = False,
     ) -> list[dict[str, Any]]:
         role = "source" if client is source_resolved.client else "target"
-        list_calls.append((role, hydrate_lookup_content))
+        list_calls.append(role)
         return list(source_lookups) if role == "source" else []
 
     async def _upload_lookup_content(
@@ -1602,8 +1601,8 @@ async def test_copy_resource_config_batch_lookups_overlaps_upload_and_write(
     )
 
     maybe_get_item.assert_not_awaited()
-    assert ("source", False) in list_calls
-    assert ("target", False) in list_calls
+    assert "source" in list_calls
+    assert "target" in list_calls
     assert 1 < uploads_tracker.peak <= sync_module._DEFAULT_COPY_CONCURRENCY
     assert 1 < writes_tracker.peak <= sync_module._DEFAULT_COPY_CONCURRENCY
     assert result["created_count"] == 10
@@ -1640,7 +1639,6 @@ async def test_validate_resource_sync_parallelizes_group_resolution_and_reads(
         product: ProductsCore | None = None,
         group_id: str | None = None,
         security: Security | None = None,
-        hydrate_lookup_content: bool = False,
     ) -> list[dict[str, Any]]:
         nonlocal in_flight_groups, peak_groups, in_flight_lists, peak_lists
         if kind == "groups":

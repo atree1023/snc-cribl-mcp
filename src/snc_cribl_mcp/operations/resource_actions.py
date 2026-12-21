@@ -25,7 +25,6 @@ from .common import (
     collect_paginated_sdk_response_items,
     counted_sdk_response_items,
     encode_path_segment,
-    gather_bounded,
     get_auth_headers,
     get_group_url,
     serialize_model,
@@ -483,7 +482,6 @@ async def _direct_list_resource(
     timeout_ms: int,
     security: Security,
     group_id: str | None,
-    hydrate_lookup_content: bool,
 ) -> list[dict[str, Any]]:
     """List a direct-HTTP resource in a group scope."""
     spec = _require_http_spec(kind)
@@ -502,19 +500,7 @@ async def _direct_list_resource(
         security=security,
         timeout_ms=timeout_ms,
     )
-    items = _response_items(payload)
-    if kind == "lookups" and hydrate_lookup_content:
-        return await gather_bounded(
-            _hydrate_lookup_content(
-                client,
-                group_id=group_id,
-                item=item,
-                security=security,
-                timeout_ms=timeout_ms,
-            )
-            for item in items
-        )
-    return items
+    return _response_items(payload)
 
 
 async def _direct_get_resource(
@@ -668,7 +654,6 @@ async def list_resource(
     product: ProductsCore | None = None,
     group_id: str | None = None,
     security: Security | None = None,
-    hydrate_lookup_content: bool = False,
 ) -> list[dict[str, Any]]:
     """List resource items within the requested scope."""
     spec = get_resource_spec(kind)
@@ -682,7 +667,6 @@ async def list_resource(
             timeout_ms=timeout_ms,
             security=_require_security(kind, security, client),
             group_id=group_id,
-            hydrate_lookup_content=hydrate_lookup_content,
         )
 
     component = _component(client, kind)
