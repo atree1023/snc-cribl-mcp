@@ -911,6 +911,166 @@ class TestFormatValidationErrorResponse:
         # actual_value should not be present when object_index is None
         assert "actual_value" not in error_entry
 
+    def test_parses_body_at_most_once_for_multiple_errors(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Parses the response body only once across many validation errors."""
+        loads_spy = MagicMock(wraps=json.loads)
+        monkeypatch.setattr("snc_cribl_mcp.operations.validation_errors.json.loads", loads_spy)
+
+        validation_errors = [
+            ValidationErrorDetails(
+                object_index=0,
+                object_type="tcpjson",
+                field_path="tcpjson.connections.0.output",
+                error_type="missing",
+                error_message="Field required",
+                raw_location=("body", "items", 0, "tcpjson", "connections", 0, "output"),
+            ),
+            ValidationErrorDetails(
+                object_index=1,
+                object_type="syslog",
+                field_path="syslog.port",
+                error_type="int_type",
+                error_message="Input should be a valid integer",
+                raw_location=("body", "items", 1, "syslog", "port"),
+            ),
+            ValidationErrorDetails(
+                object_index=2,
+                object_type="http",
+                field_path="http.host",
+                error_type="missing",
+                error_message="Field required",
+                raw_location=("body", "items", 2, "http", "host"),
+            ),
+        ]
+        body = json.dumps(
+            {
+                "items": [
+                    {
+                        "id": "src-0",
+                        "type": "tcpjson",
+                        "tcpjson": {"connections": [{"host": "localhost", "apiKey": "secret-val"}]},
+                    },
+                    {"name": "src-1", "type": "syslog", "syslog": {"port": "bad-port"}},
+                    {"_id": "src-2", "type": "http", "http": {"port": 8080}},
+                ]
+            }
+        )
+
+        result = format_validation_error_response(
+            resource_type="sources",
+            product="stream",
+            group_id="default",
+            body=body,
+            validation_errors=validation_errors,
+        )
+
+        assert loads_spy.call_count == 1
+        assert result["error_count"] == 3
+        assert result["unique_error_count"] == 3
+        assert [entry["object_id"] for entry in result["errors"]] == ["src-0", "src-1", "src-2"]
+        assert [entry["object_type"] for entry in result["errors"]] == ["tcpjson", "syslog", "http"]
+        assert "[REDACTED]" in result["errors"][0]["actual_value"]
+        assert "secret-val" not in result["errors"][0]["actual_value"]
+        assert '"port": "bad-port"' in result["errors"][1]["actual_value"]
+        assert '"port": 8080' in result["errors"][2]["actual_value"]
+
+    def test_does_not_parse_body_when_none_or_no_errors(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Avoids calling json.loads when body is None/empty or validation_errors is empty."""
+        loads_spy = MagicMock(wraps=json.loads)
+        monkeypatch.setattr("snc_cribl_mcp.operations.validation_errors.json.loads", loads_spy)
+
+        sample_error = ValidationErrorDetails(
+            object_index=0,
+            object_type="syslog",
+            field_path="syslog.host",
+            error_type="missing",
+            error_message="Field required",
+            raw_location=("body", "items", 0, "syslog", "host"),
+        )
+
+        format_validation_error_response(
+            resource_type="sources",
+            product="stream",
+            group_id="default",
+            body=None,
+            validation_errors=[sample_error],
+        )
+        format_validation_error_response(
+            resource_type="sources",
+            product="stream",
+            group_id="default",
+            body="",
+            validation_errors=[sample_error],
+        )
+        format_validation_error_response(
+            resource_type="sources",
+            product="stream",
+            group_id="default",
+            body='{"items": [{"id": "src-0"}]}',
+            validation_errors=[],
+        )
+
+        assert loads_spy.call_count == 0
+
+    @pytest.mark.parametrize(
+        ("body", "object_index"),
+        [
+            ("not valid json", 0),
+            ("[]", 0),
+            ('{"other": [{"id": "src-0"}]}', 0),
+            ('{"items": "not-a-list"}', 0),
+            ('{"items": [{"id": "src-0"}]}', 5),
+            ('{"items": [{"id": "src-0"}]}', -1),
+            ('{"items": [123]}', 0),
+        ],
+    )
+    def test_handles_malformed_or_unmatched_bodies_with_single_parse(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        body: str,
+        object_index: int,
+    ) -> None:
+        """Handles invalid/malformed bodies and invalid indices gracefully with a single parse."""
+        loads_spy = MagicMock(wraps=json.loads)
+        monkeypatch.setattr("snc_cribl_mcp.operations.validation_errors.json.loads", loads_spy)
+
+        validation_errors = [
+            ValidationErrorDetails(
+                object_index=object_index,
+                object_type="syslog",
+                field_path="syslog.host",
+                error_type="missing",
+                error_message="Field required",
+                raw_location=("body", "items", object_index, "syslog", "host"),
+            ),
+            ValidationErrorDetails(
+                object_index=object_index,
+                object_type="syslog",
+                field_path="syslog.port",
+                error_type="int_type",
+                error_message="Input should be a valid integer",
+                raw_location=("body", "items", object_index, "syslog", "port"),
+            ),
+        ]
+
+        result = format_validation_error_response(
+            resource_type="sources",
+            product="stream",
+            group_id="default",
+            body=body,
+            validation_errors=validation_errors,
+        )
+
+        assert loads_spy.call_count == 1
+        assert result["status"] == "validation_error"
+        assert result["error_count"] == 2
+        assert result["unique_error_count"] == 2
+        for entry in result["errors"]:
+            assert entry["object_id"] is None
+            assert entry["object_type"] is None
+            assert "actual_value" not in entry
+            assert "help" not in entry
+
 
 class _StrictGroupItem(BaseModel):
     """Strict model used to trigger a real Pydantic ValidationError with sensitive input values."""
