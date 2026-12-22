@@ -3,6 +3,7 @@
 from pathlib import Path
 
 import pytest
+import yaml
 from pydantic import ValidationError
 
 import snc_cribl_mcp.models.config_manifest as manifest_module
@@ -196,3 +197,279 @@ targets: [golden.oak.new]
     deleted = delete_config_manifest("cleanup.yaml", expected_file_sha256=loaded.file_sha256)
     assert deleted.relative_path == "cleanup.yaml"
     assert not loaded.path.exists()
+
+
+@pytest.mark.parametrize(
+    ("content", "match"),
+    [
+        (
+            """
+schema: 1
+wave: dup-items
+source: {server: golden.oak, product: stream}
+content:
+  - group: default
+    kind: pipelines
+    items: [item-b, item-a, " item-b ", item-a]
+targets: [golden.oak.new]
+""",
+            r"items contains duplicate values: item-a, item-b\.",
+        ),
+        (
+            """
+schema: 1
+wave: dup-targets
+source: {server: golden.oak, product: stream}
+content: [{group: default, kind: pipelines, items: [one]}]
+targets: [golden.oak.new, " golden.oak.new "]
+""",
+            r"targets contains duplicate values: golden\.oak\.new\.",
+        ),
+        (
+            """
+schema: 1
+wave: dup-mappings
+source: {server: golden.oak, product: edge}
+fleet_mappings: [map-b, map-a, map-b, map-a]
+targets: [golden.oak.new]
+""",
+            r"fleet_mappings contains duplicate values: map-a, map-b\.",
+        ),
+        (
+            """
+schema: 1
+wave: dup-sections
+source: {server: golden.oak, product: stream}
+content:
+  - {group: default, kind: sources, items: [one]}
+  - {group: alpha, kind: pipelines, items: [p1]}
+  - {group: default, kind: sources, items: [two]}
+  - {group: alpha, kind: pipelines, items: [p2]}
+targets: [golden.oak.new]
+""",
+            r"Manifest contains duplicate group/kind sections: alpha/pipelines, default/sources\.",
+        ),
+    ],
+)
+def test_manifest_rejects_duplicate_items_targets_fleet_mappings_and_sections(
+    manifest_root: Path,
+    content: str,
+    match: str,
+) -> None:
+    """Duplicate string lists and group/kind sections must report sorted duplicates."""
+    path = _write_manifest(manifest_root, content.strip())
+    with pytest.raises(ValidationError, match=match):
+        load_config_manifest(path.name)
+
+
+@pytest.mark.parametrize(
+    ("content", "match"),
+    [
+        (
+            """
+schema: 1
+wave: &wave_name test
+source: {server: golden.oak, product: edge}
+content: [{group: default, kind: sources, items: [*wave_name]}]
+targets: [golden.oak.new]
+""",
+            "aliases are not allowed",
+        ),
+        (
+            """
+schema: 1
+wave: test
+source: &src {server: golden.oak, product: edge}
+content: [{group: default, kind: sources, items: [one]}]
+targets: [golden.oak.new]
+extra: *src
+""",
+            "aliases are not allowed",
+        ),
+        (
+            """
+schema: 1
+wave: test
+source: {server: golden.oak, product: edge}
+content:
+  - group: default
+    kind: sources
+    items: &shared_items [one]
+  - group: default
+    kind: destinations
+    items: *shared_items
+targets: [golden.oak.new]
+""",
+            "aliases are not allowed",
+        ),
+        (
+            """
+schema: 1
+wave: test
+defaults: &empty_map {}
+source: {server: golden.oak, product: edge}
+content: [{group: default, kind: sources, items: [one]}]
+targets: [golden.oak.new]
+options:
+  <<: *empty_map
+  overwrite: true
+""",
+            "Invalid YAML manifest",
+        ),
+        (
+            """
+schema: 1
+wave: test
+defaults: &base_opts {overwrite: true}
+source: {server: golden.oak, product: edge}
+content: [{group: default, kind: sources, items: [one]}]
+targets: [golden.oak.new]
+options:
+  <<: *base_opts
+  concurrency: 2
+""",
+            "Invalid YAML manifest",
+        ),
+        (
+            """
+schema: 1
+wave: test
+source: {server: golden.oak, product: edge}
+content: [{group: default, kind: sources, items: [one]}]
+targets: [golden.oak.new]
+loop: &self_map
+  nested: *self_map
+""",
+            "aliases are not allowed",
+        ),
+        (
+            """
+schema: 1
+wave: test
+source: {server: golden.oak, product: edge}
+content: [{group: default, kind: sources, items: [one]}]
+targets: [golden.oak.new]
+loop: &self_seq
+  - *self_seq
+""",
+            "aliases are not allowed",
+        ),
+    ],
+)
+def test_loader_rejects_all_yaml_alias_and_merge_forms(
+    manifest_root: Path,
+    content: str,
+    match: str,
+) -> None:
+    """Scalar, mapping, sequence, merge-key, and recursive aliases must be rejected."""
+    path = _write_manifest(manifest_root, content.strip())
+    with pytest.raises(ValueError, match=match):
+        load_config_manifest(path.name)
+
+
+def test_loader_allows_unused_yaml_anchors(manifest_root: Path) -> None:
+    """Unused YAML anchors without alias references should continue to load normally."""
+    plain = _write_manifest(
+        manifest_root,
+        """
+schema: 1
+wave: anchor-test
+source: {server: golden.oak, product: edge}
+content: [{group: default, kind: sources, items: [one]}]
+targets: [golden.oak.new]
+""".strip(),
+        name="plain.yaml",
+    )
+    anchored = _write_manifest(
+        manifest_root,
+        """
+schema: 1
+wave: &wave_anchor anchor-test
+source: &source_anchor {server: golden.oak, product: edge}
+content: [{group: default, kind: sources, items: &items_anchor [one]}]
+targets: [golden.oak.new]
+""".strip(),
+        name="anchored.yaml",
+    )
+    plain_loaded = load_config_manifest(plain.name)
+    anchored_loaded = load_config_manifest(anchored.name)
+    assert anchored_loaded.manifest_sha256 == plain_loaded.manifest_sha256
+
+
+def test_safeloader_fallback_enforces_unique_keys_and_no_aliases(
+    manifest_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pure-Python SafeLoader fallback must match CSafeLoader safety guarantees."""
+    if hasattr(yaml, "CSafeLoader"):
+        assert issubclass(manifest_module._UniqueKeyLoader, yaml.CSafeLoader)
+
+    class _FallbackUniqueKeyLoader(manifest_module._NoAliasLoaderMixin, yaml.SafeLoader):
+        """Pure-Python SafeLoader fallback matching _UniqueKeyLoader."""
+
+    _FallbackUniqueKeyLoader.add_constructor(
+        yaml.SafeLoader.DEFAULT_MAPPING_TAG,
+        manifest_module._construct_unique_mapping,
+    )
+    monkeypatch.setattr(manifest_module, "_UniqueKeyLoader", _FallbackUniqueKeyLoader)
+
+    valid = _write_manifest(
+        manifest_root,
+        """
+schema: 1
+wave: &unused fallback
+source: {server: golden.oak, product: edge}
+content: [{group: default, kind: sources, items: [one]}]
+targets: [golden.oak.new]
+""".strip(),
+        name="valid.yaml",
+    )
+    loaded = load_config_manifest(valid.name)
+    assert loaded.manifest.wave == "fallback"
+
+    dup_key = _write_manifest(
+        manifest_root,
+        """
+schema: 1
+schema: 1
+wave: dup
+source: {server: golden.oak, product: edge}
+content: [{group: default, kind: sources, items: [one]}]
+targets: [golden.oak.new]
+""".strip(),
+        name="dup_key.yaml",
+    )
+    with pytest.raises(ValueError, match="Duplicate YAML mapping key"):
+        load_config_manifest(dup_key.name)
+
+    aliased = _write_manifest(
+        manifest_root,
+        """
+schema: 1
+wave: &w fallback
+source: {server: golden.oak, product: edge}
+content: [{group: default, kind: sources, items: [*w]}]
+targets: [golden.oak.new]
+""".strip(),
+        name="aliased.yaml",
+    )
+    with pytest.raises(ValueError, match="aliases are not allowed"):
+        load_config_manifest(aliased.name)
+
+    merge_empty = _write_manifest(
+        manifest_root,
+        """
+schema: 1
+wave: fallback
+defaults: &empty {}
+source: {server: golden.oak, product: edge}
+content: [{group: default, kind: sources, items: [one]}]
+targets: [golden.oak.new]
+options:
+  <<: *empty
+  overwrite: true
+""".strip(),
+        name="merge_empty.yaml",
+    )
+    with pytest.raises(ValueError, match="Invalid YAML manifest"):
+        load_config_manifest(merge_empty.name)
