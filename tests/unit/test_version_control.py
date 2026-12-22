@@ -2,7 +2,7 @@
 
 import asyncio
 import json
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -2773,3 +2773,227 @@ async def test_push_config_git_emits_canonical_leader_blocked_reason_order(
         "No remote Git repository is configured for this Cribl Leader.",
         "The Leader branch is behind its remote; reconcile it before pushing.",
     ]
+
+
+async def test_commit_and_deploy_all_skips_commit_loop_rereads_for_noop_targets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Noop targets without a committed Edge ancestor must trigger zero commit-loop re-reads."""
+    harness = _Harness(
+        (ProductsCore.STREAM, _group_payload("stream-changed", product=ProductsCore.STREAM, local_changes=1)),
+        (
+            ProductsCore.STREAM,
+            _group_payload("stream-noop-a", product=ProductsCore.STREAM, local_changes=0, deployed="commit-1"),
+        ),
+        (
+            ProductsCore.STREAM,
+            _group_payload("stream-noop-b", product=ProductsCore.STREAM, local_changes=0, deployed="commit-1"),
+        ),
+        (ProductsCore.EDGE, _group_payload("edge-noop", product=ProductsCore.EDGE, local_changes=0, deployed="commit-1")),
+    )
+    _install_harness(monkeypatch, harness)
+
+    planned = await vc.commit_and_deploy_all("test", message="Skip noop rereads", push=False)
+    progress: list[dict[str, Any]] = []
+
+    async def _progress(item: dict[str, Any]) -> None:
+        progress.append(item)
+
+    harness.client.groups.get_async.reset_mock()
+    harness.client.versions.statuses.get_async.reset_mock()
+    harness.client.versions.commits.diff_async.reset_mock()
+
+    result = await vc.commit_and_deploy_all(
+        "test",
+        message="Skip noop rereads",
+        push=False,
+        dry_run=False,
+        expected_plan_sha256=planned["plan"]["plan_sha256"],
+        progress_callback=_progress,
+    )
+
+    assert result["status"] == "completed"
+    # groups.get_async is called only for stream-changed (commit loop + post-deploy verify), never for noop targets.
+    get_ids = [call.kwargs["id"] for call in harness.client.groups.get_async.await_args_list]
+    assert get_ids == ["stream-changed", "stream-changed"]
+    # Scoped status and diff calls run once per target in _build_all_plan, and again only for stream-changed.
+    status_groups = [
+        harness._scope_group(call.kwargs.get("server_url"))
+        for call in harness.client.versions.statuses.get_async.await_args_list
+        if call.kwargs.get("server_url") is not None
+    ]
+    diff_groups = [
+        harness._scope_group(call.kwargs.get("server_url"))
+        for call in harness.client.versions.commits.diff_async.await_args_list
+        if call.kwargs.get("server_url") is not None
+    ]
+    for noop_id in ("stream-noop-a", "stream-noop-b", "edge-noop"):
+        assert status_groups.count(noop_id) == 1
+        assert diff_groups.count(noop_id) == 1
+    assert status_groups.count("stream-changed") == 2
+    assert diff_groups.count("stream-changed") == 2
+
+    commit_by_id = {item["target"]["id"]: item for item in result["commit_results"]}
+    assert commit_by_id["stream-noop-a"]["status"] == "noop"
+    assert commit_by_id["stream-noop-a"]["version"] == "commit-1"
+    assert commit_by_id["stream-noop-a"]["commit"] is None
+    assert commit_by_id["stream-noop-a"]["changes"] == {
+        "changed_count": 0,
+        "file_count": 0,
+        "added_lines": 0,
+        "deleted_lines": 0,
+        "binary_file_count": 0,
+        "too_big_file_count": 0,
+        "changed_after_parent_commit": False,
+    }
+    assert [(item["group"], item["phase"], item["status"]) for item in progress] == [
+        ("stream-noop-a", "commit", "noop"),
+        ("stream-noop-b", "commit", "noop"),
+        ("edge-noop", "commit", "noop"),
+        ("stream-changed", "deploy", "deployed"),
+    ]
+
+
+async def test_commit_and_deploy_all_rereads_edge_descendants_and_gathers_status_concurrently(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Edge descendants must re-read after a parent commit, and status must run concurrently with refresh and diff."""
+    parent = _group_payload("parent", product=ProductsCore.EDGE, local_changes=1)
+    child = _group_payload("child", product=ProductsCore.EDGE, local_changes=0, deployed="commit-1", inherits="parent")
+    harness = _Harness((ProductsCore.EDGE, child), (ProductsCore.EDGE, parent))
+    harness.inherit_versions_on_commit = {"parent": ["child"]}
+    _install_harness(monkeypatch, harness)
+
+    planned = await vc.commit_and_deploy_all("test", message="Edge gather", product="edge", push=False)
+    in_flight: dict[str, set[str]] = {"parent": set(), "child": set()}
+    peak_overlap: dict[str, int] = {"parent": 0, "child": 0}
+    orig_get, orig_diff, orig_status = harness._get_group, harness._diff, harness._status
+
+    async def _track(gid: str | None, kind: str, call: Callable[[], Awaitable[_Counted]]) -> _Counted:
+        if gid in in_flight:
+            in_flight[gid].add(kind)
+            peak_overlap[gid] = max(peak_overlap[gid], len(in_flight[gid]))
+        try:
+            await asyncio.sleep(0.01)
+            return await call()
+        finally:
+            if gid in in_flight:
+                in_flight[gid].discard(kind)
+
+    async def _tracked_get(*, product: ProductsCore, **kwargs: object) -> _Counted:
+        group_id = str(kwargs["id"])
+        return await _track(group_id, "get", lambda: orig_get(product=product, id=group_id))
+
+    async def _tracked_diff(
+        *,
+        commit: str | None = None,
+        filename: str | None = None,
+        diff_line_limit: int | None = None,
+        server_url: str | None = None,
+        **_: object,
+    ) -> _Counted:
+        return await _track(
+            harness._scope_group(server_url),
+            "diff",
+            lambda: orig_diff(
+                commit=commit,
+                filename=filename,
+                diff_line_limit=diff_line_limit,
+                server_url=server_url,
+            ),
+        )
+
+    async def _tracked_status(*, server_url: str | None = None, **_: object) -> _Counted:
+        return await _track(
+            harness._scope_group(server_url),
+            "status",
+            lambda: orig_status(server_url=server_url),
+        )
+
+    harness.client.groups.get_async = AsyncMock(side_effect=_tracked_get)
+    harness.client.versions.commits.diff_async = AsyncMock(side_effect=_tracked_diff)
+    harness.client.versions.statuses.get_async = AsyncMock(side_effect=_tracked_status)
+
+    result = await vc.commit_and_deploy_all(
+        "test",
+        message="Edge gather",
+        product="edge",
+        push=False,
+        dry_run=False,
+        expected_plan_sha256=planned["plan"]["plan_sha256"],
+    )
+
+    assert result["status"] == "completed"
+    assert harness.commit_order == ["parent"]
+    assert harness.deploy_order == ["parent", "child"]
+    assert peak_overlap["parent"] == 3
+    assert peak_overlap["child"] == 3
+    commit_by_id = {item["target"]["id"]: item for item in result["commit_results"]}
+    assert commit_by_id["child"]["changes"]["changed_after_parent_commit"] is True
+
+
+async def test_commit_and_deploy_all_batches_post_deploy_verification_with_bounded_concurrency_and_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Post-deploy verification must run concurrently up to _DEFAULT_READ_CONCURRENCY while preserving callback order."""
+    target_ids = [f"stream-{i:02d}" for i in range(10)]
+    harness = _Harness(*[(ProductsCore.STREAM, _group_payload(gid, product=ProductsCore.STREAM)) for gid in target_ids])
+    _install_harness(monkeypatch, harness)
+
+    planned = await vc.commit_and_deploy_all("test", message="Batch verify", product="stream", push=False)
+    active = 0
+    max_conc = 0
+    orig_get = harness._get_group
+
+    async def _tracked_get(*, product: ProductsCore, **kwargs: object) -> _Counted:
+        nonlocal active, max_conc
+        group_id = str(kwargs["id"])
+        if len(harness.deploy_order) == len(target_ids):
+            active += 1
+            max_conc = max(max_conc, active)
+            try:
+                idx = int(group_id.rsplit("-", maxsplit=1)[-1])
+                await asyncio.sleep(0.002 * (len(target_ids) - idx))
+                if group_id == "stream-03":
+                    msg = "verify read failed"
+                    raise RuntimeError(msg)
+                return await orig_get(product=product, id=group_id)
+            finally:
+                active -= 1
+        return await orig_get(product=product, id=group_id)
+
+    harness.client.groups.get_async = AsyncMock(side_effect=_tracked_get)
+    progress: list[dict[str, Any]] = []
+
+    async def _progress(item: dict[str, Any]) -> None:
+        progress.append(item)
+
+    result = await vc.commit_and_deploy_all(
+        "test",
+        message="Batch verify",
+        product="stream",
+        push=False,
+        dry_run=False,
+        expected_plan_sha256=planned["plan"]["plan_sha256"],
+        progress_callback=_progress,
+    )
+
+    assert 1 < max_conc <= vc._DEFAULT_READ_CONCURRENCY
+    assert harness.deploy_order == target_ids
+    assert [item["target"]["id"] for item in result["deploy_results"]] == target_ids
+    assert [item["group"] for item in progress] == target_ids
+    assert result["status"] == "partial_failure"
+    assert len(result["errors"]) == 1
+    assert result["errors"][0]["phase"] == "verify"
+    assert result["errors"][0]["target"]["id"] == "stream-03"
+    deploy_by_id = {item["target"]["id"]: item for item in result["deploy_results"]}
+    assert deploy_by_id["stream-03"]["control_plane_version_confirmed"] is None
+    assert "verify read failed" in deploy_by_id["stream-03"]["verification_error"]["message"]
+    assert all(deploy_by_id[gid]["control_plane_version_confirmed"] is True for gid in target_ids if gid != "stream-03")
+    progress_by_id = {item["group"]: item for item in progress}
+    assert (progress_by_id["stream-03"]["phase"], progress_by_id["stream-03"]["status"]) == ("verify", "failed")
+    assert all(
+        (progress_by_id[gid]["phase"], progress_by_id[gid]["status"]) == ("deploy", "deployed")
+        for gid in target_ids
+        if gid != "stream-03"
+    )
