@@ -373,6 +373,172 @@ async def test_durable_job_manager_close_fallback_and_reopen(tmp_path: Path) -> 
     reopened = await manager.get(job_id=str(accepted["job_id"]))
     assert reopened["status"] == "completed"
     assert manager._sqlite.connection is not None
+    sync_row = manager._sqlite.connection.execute("PRAGMA synchronous").fetchone()
+    assert sync_row is not None
+    assert int(sync_row[0]) == 1  # NORMAL
     recent = await manager.get()
     assert recent["count"] == 1
+    manager.close()
+
+
+async def test_restore_jobs_uses_two_select_queries_and_one_interrupted_commit(tmp_path: Path) -> None:
+    """Restoring multiple retained jobs must avoid N+1 SELECTs and batch interrupted updates."""
+    database = tmp_path / "restore.sqlite3"
+    seed = VersionControlJobManager(database_path=database)
+
+    async def _runner(context: JobContext) -> dict[str, Any]:
+        context.record_snapshot(
+            progress={"total": 3, "completed": 3, "failed": 0, "running": 0},
+            target_details={
+                "edge:f1": {"status": "deployed"},
+                "edge:f2": {"status": "deployed"},
+                "edge:f3": {"status": "deployed"},
+            },
+        )
+        return {"status": "completed"}
+
+    job_ids: list[str] = []
+    for idx in range(5):
+        accepted = await seed.submit_aggregate(
+            operation=f"op-{idx}",
+            servers=("prod",),
+            expected_plan_sha256=None,
+            runner=_runner,
+        )
+        job_id = str(accepted["job_id"])
+        await _wait_for_terminal(seed, job_id)
+        job_ids.append(job_id)
+    seed.close()
+
+    with closing(sqlite3.connect(database)) as raw, raw:
+        raw.executemany(
+            "UPDATE config_jobs SET status = 'running', completed_at = NULL WHERE job_id = ?",
+            [(job_id,) for job_id in job_ids[:3]],
+        )
+
+    restored = VersionControlJobManager(database_path=database)
+    statements: list[str] = []
+    with closing(sqlite3.connect(database, check_same_thread=False)) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.set_trace_callback(statements.append)
+        restored._restore_jobs(conn)
+        conn.set_trace_callback(None)
+
+    selects = [stmt for stmt in statements if stmt.lstrip().upper().startswith("SELECT")]
+    commits = [stmt for stmt in statements if stmt.strip().upper() == "COMMIT"]
+    assert len(selects) <= 2
+    assert len(commits) == 1
+    for job_id in job_ids[:3]:
+        assert restored._jobs[job_id].status == "interrupted"
+        assert len(restored._jobs[job_id].target_details) == 3
+    for job_id in job_ids[3:]:
+        assert restored._jobs[job_id].status == "completed"
+        assert len(restored._jobs[job_id].target_details) == 3
+    restored.close()
+
+
+async def test_state_lock_is_not_held_across_sqlite_commits(tmp_path: Path) -> None:
+    """SQLite commits must run without holding _state_lock so readers never stall on disk I/O."""
+    database = tmp_path / "lock_order.sqlite3"
+    manager = VersionControlJobManager(database_path=database)
+    await manager.get()
+    conn = manager._sqlite.connection
+    assert conn is not None
+
+    commit_count = 0
+    state_lock_blocked_on_commit = False
+
+    def _probe_state_lock_from_other_thread() -> bool:
+        acquired = manager._state_lock.acquire(blocking=False)
+        if acquired:
+            manager._state_lock.release()
+        return acquired
+
+    def _trace(sql: str) -> None:
+        nonlocal commit_count, state_lock_blocked_on_commit
+        if sql.strip().upper() != "COMMIT":
+            return
+        commit_count += 1
+        result: list[bool] = []
+
+        def _worker() -> None:
+            result.append(_probe_state_lock_from_other_thread())
+
+        probe = threading.Thread(target=_worker)
+        probe.start()
+        probe.join(timeout=2)
+        if not result or not result[0]:
+            state_lock_blocked_on_commit = True
+
+    conn.set_trace_callback(_trace)
+    try:
+
+        async def _runner(context: JobContext) -> dict[str, Any]:
+            context.record_snapshot(
+                progress={"total": 2, "completed": 1, "running": 1},
+                target_details={"prod": {"status": "running"}, "edge:a": {"status": "committed"}},
+            )
+            context.update_progress({"total": 2, "completed": 2, "running": 0})
+            context.set_target_detail("edge:a", {"status": "deployed"})
+            return {"status": "completed"}
+
+        accepted = await manager.submit_aggregate(
+            operation="lock-probe",
+            servers=("prod",),
+            expected_plan_sha256=None,
+            runner=_runner,
+        )
+        completed = await _wait_for_terminal(manager, str(accepted["job_id"]))
+        assert completed["status"] == "completed"
+    finally:
+        conn.set_trace_callback(None)
+        manager.close()
+
+    assert commit_count >= 5
+    assert not state_lock_blocked_on_commit
+
+
+async def test_record_snapshot_updates_progress_in_place_and_batches_prune(tmp_path: Path) -> None:
+    """record_snapshot commits once with UPDATE progress_json, and pruning batches deletions."""
+    database = tmp_path / "batched.sqlite3"
+    manager = VersionControlJobManager(max_retained_jobs=2, database_path=database)
+    await manager.get()
+    conn = manager._sqlite.connection
+    assert conn is not None
+
+    statements: list[str] = []
+
+    async def _runner(context: JobContext) -> dict[str, Any]:
+        statements.clear()
+        conn.set_trace_callback(statements.append)
+        try:
+            context.record_snapshot(
+                progress={"total": 2, "completed": 2, "running": 0},
+                target_details={"edge:a": {"status": "deployed"}, "edge:b": {"status": "deployed"}},
+            )
+        finally:
+            conn.set_trace_callback(None)
+        return {"status": "completed"}
+
+    first = await manager.submit_aggregate(operation="op-1", servers=("prod",), expected_plan_sha256=None, runner=_runner)
+    await _wait_for_terminal(manager, str(first["job_id"]))
+    commits = [stmt for stmt in statements if stmt.strip().upper() == "COMMIT"]
+    updates = [stmt for stmt in statements if "UPDATE config_jobs SET progress_json" in stmt]
+    assert len(commits) == 1
+    assert len(updates) == 1
+
+    second = await manager.submit_aggregate(operation="op-2", servers=("prod",), expected_plan_sha256=None, runner=_runner)
+    await _wait_for_terminal(manager, str(second["job_id"]))
+
+    # Lower retention limit to force pruning multiple completed jobs in one call.
+    manager._max_retained_jobs = 1
+    prune_statements: list[str] = []
+    conn.set_trace_callback(prune_statements.append)
+    try:
+        manager._prune_completed_jobs()
+    finally:
+        conn.set_trace_callback(None)
+    prune_commits = [stmt for stmt in prune_statements if stmt.strip().upper() == "COMMIT"]
+    assert len(prune_commits) == 1
+    assert len(manager._jobs) == 0
     manager.close()
