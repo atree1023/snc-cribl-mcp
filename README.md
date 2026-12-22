@@ -173,6 +173,23 @@ SQLite path. Set `SNC_CRIBL_MANIFEST_ROOT` to override `[defaults].manifest_root
 `SNC_CRIBL_JOB_POLL_INTERVAL_SECONDS` to override `[defaults].job_poll_interval_seconds`. Manifests never expand
 environment variables and may only be loaded from the configured root.
 
+### Local State Permissions, Redaction, and Retention
+
+- **Owner-only permissions:** On POSIX hosts (Linux and macOS), `.snc-cribl-mcp` is created and enforced at mode `0o700`, and `state.sqlite3` together with its `-wal` and `-shm` sidecar files are restricted to mode `0o600`.
+- **Persisted error redaction:** Upstream error payloads (bearer tokens, authorization headers, secret/password/token key-value pairs, embedded URL credentials, and raw HTTP response bodies) are redacted before writing to `manifest_plans`, `manifest_receipts`, `config_jobs`, and `config_job_target_details`, and are also sanitized on reload when restoring legacy rows across restarts.
+- **Retention and optional purge controls:** Terminal deployment jobs (`config_jobs` and `config_job_target_details`) are automatically pruned once the bounded history limit (100 jobs) is exceeded. Manifest plans (`manifest_plans`) and apply receipts (`manifest_receipts`) remain on disk to support drift verification and commit/deploy workflows. To purge older rows or reclaim disk space, stop the MCP server and either delete `.snc-cribl-mcp/state.sqlite3*` for a clean reset or prune by timestamp:
+
+```bash
+sqlite3 .snc-cribl-mcp/state.sqlite3 "
+  DELETE FROM manifest_plans WHERE created_at < datetime('now', '-30 days');
+  DELETE FROM manifest_receipts WHERE created_at < datetime('now', '-30 days');
+  DELETE FROM config_job_target_details
+    WHERE job_id IN (SELECT job_id FROM config_jobs WHERE submitted_at < datetime('now', '-30 days'));
+  DELETE FROM config_jobs WHERE submitted_at < datetime('now', '-30 days');
+  VACUUM;
+"
+```
+
 **Configuration Options:**
 
 | Section                   | Key                           | Description                                                                                                                               | Required |

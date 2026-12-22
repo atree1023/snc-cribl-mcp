@@ -31,8 +31,11 @@ from cribl_control_plane.errors import CriblControlPlaneError, ResponseValidatio
 from cribl_control_plane.models.productscore import ProductsCore
 from cribl_control_plane.models.security import Security
 from fastmcp import Context
+from pydantic import ValidationError
 
 from ..client.cribl_client import ResolvedControlPlane, resolve_security, sdk_http_client
+from .redaction import redact_sensitive_text
+from .redaction import sanitize_exception_message as sanitize_persisted_exception_message
 from .validation_errors import (
     SDKValidationError,
     report_response_validation_error,
@@ -158,9 +161,12 @@ def exception_detail(exc: BaseException) -> str:
 
 def build_bounded_error_payload(exc: Exception) -> dict[str, Any]:
     """Return a bounded, sanitized structured error payload with optional status code."""
-    # Request 4 extra characters so the ellipsis added by sanitize_exception_message
-    # falls past MAX_ERROR_MESSAGE_CHARS when slicing the bounded message.
-    sanitized = sanitize_exception_message(exc, max_length=MAX_ERROR_MESSAGE_CHARS + 4)
+    if isinstance(exc, (ResponseValidationError, ValidationError)):
+        # Request 4 extra characters so the ellipsis added by sanitize_exception_message
+        # falls past MAX_ERROR_MESSAGE_CHARS when slicing the bounded message.
+        sanitized = redact_sensitive_text(sanitize_exception_message(exc, max_length=MAX_ERROR_MESSAGE_CHARS + 4))
+    else:
+        sanitized = sanitize_persisted_exception_message(exc)
     truncated = len(sanitized) > MAX_ERROR_MESSAGE_CHARS
     message = sanitized[:MAX_ERROR_MESSAGE_CHARS] if truncated else sanitized
     payload: dict[str, Any] = {
@@ -169,11 +175,14 @@ def build_bounded_error_payload(exc: Exception) -> dict[str, Any]:
     }
     if truncated:
         payload["message_truncated"] = True
-    status_code = getattr(exc, "status_code", None)
-    if isinstance(status_code, int):
-        payload["status_code"] = status_code
-    elif isinstance(exc, httpx.HTTPStatusError):
-        payload["status_code"] = exc.response.status_code
+    for status_code in (
+        getattr(exc, "status_code", None),
+        getattr(getattr(exc, "raw_response", None), "status_code", None),
+        getattr(getattr(exc, "response", None), "status_code", None),
+    ):
+        if isinstance(status_code, int) and not isinstance(status_code, bool):
+            payload["status_code"] = status_code
+            break
     return payload
 
 

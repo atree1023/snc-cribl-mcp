@@ -1,12 +1,20 @@
 """Shared SQLite connection lifecycle and canonical JSON encoding for state stores."""
 
 import json
+import logging
+import os
 import sqlite3
+import stat
 import threading
 import weakref
 from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
+
+_STATE_DIR_MODE = 0o700
+_STATE_FILE_MODE = 0o600
 
 
 def canonical_json(value: object) -> str:
@@ -14,8 +22,40 @@ def canonical_json(value: object) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
+def _chmod_if_needed(path: Path, mode: int) -> None:
+    """Enforce a POSIX mode on an existing path, tolerating unsupported filesystems."""
+    if os.name != "posix":
+        return
+    try:
+        current_mode = stat.S_IMODE(path.stat().st_mode)
+        if current_mode != mode:
+            path.chmod(mode)
+    except (OSError, NotImplementedError) as exc:
+        logger.warning("Could not enforce mode %o on %s: %s", mode, path, type(exc).__name__)
+
+
+def _ensure_private_file(path: Path) -> None:
+    """Create the SQLite database file with mode 0o600 when absent and tighten existing permissions."""
+    if os.name != "posix":
+        return
+    if not path.exists():
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_RDWR, _STATE_FILE_MODE)
+            os.close(fd)
+        except (OSError, NotImplementedError) as exc:
+            logger.warning("Could not pre-create %s with mode %o: %s", path, _STATE_FILE_MODE, type(exc).__name__)
+            return
+    _chmod_if_needed(path, _STATE_FILE_MODE)
+
+
+def _sqlite_sidecar_paths(database_path: Path) -> tuple[Path, Path, Path]:
+    """Return the main SQLite database file and its WAL/SHM sidecar paths."""
+    base = str(database_path)
+    return (database_path, Path(f"{base}-wal"), Path(f"{base}-shm"))
+
+
 class SqliteConnectionLifecycle:
-    """Manage lazy SQLite setup, WAL mode, and finalizer-backed cleanup."""
+    """Manage lazy SQLite setup, WAL mode, owner-only permissions, and finalizer-backed cleanup."""
 
     def __init__(
         self,
@@ -38,6 +78,15 @@ class SqliteConnectionLifecycle:
         """Currently open SQLite connection, or None if unopened or closed."""
         return self._connection
 
+    def enforce_permissions(self) -> None:
+        """Restrict the state directory to 0o700 and SQLite DB/WAL/SHM files to 0o600."""
+        if self._database_path is None or os.name != "posix":
+            return
+        _chmod_if_needed(self._database_path.parent, _STATE_DIR_MODE)
+        for path in _sqlite_sidecar_paths(self._database_path):
+            if path.exists():
+                _chmod_if_needed(path, _STATE_FILE_MODE)
+
     def ensure(self) -> sqlite3.Connection | None:
         """Open and initialize the SQLite connection on first use, or return None when disabled."""
         if self._database_path is None and not self._memory_if_none:
@@ -48,7 +97,9 @@ class SqliteConnectionLifecycle:
             if self._database_path is None:
                 connection = sqlite3.connect(":memory:", check_same_thread=False)
             else:
-                self._database_path.parent.mkdir(parents=True, exist_ok=True)
+                self._database_path.parent.mkdir(parents=True, exist_ok=True, mode=_STATE_DIR_MODE)
+                _chmod_if_needed(self._database_path.parent, _STATE_DIR_MODE)
+                _ensure_private_file(self._database_path)
                 connection = sqlite3.connect(self._database_path, check_same_thread=False)
             connection.row_factory = sqlite3.Row
             self._connection = connection
@@ -57,6 +108,7 @@ class SqliteConnectionLifecycle:
                 with connection:
                     connection.execute("PRAGMA journal_mode=WAL")
                 self._on_open(connection)
+                self.enforce_permissions()
             except Exception:
                 self.close()
                 raise

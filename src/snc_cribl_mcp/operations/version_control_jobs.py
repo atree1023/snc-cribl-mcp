@@ -17,6 +17,7 @@ from uuid import uuid4
 from ..client.http_pool import aclose_http_clients
 from ..config import MAX_JOB_POLL_INTERVAL_SECONDS, resolve_server_name
 from .common import build_bounded_error_payload
+from .redaction import sanitize_persisted_payload
 from .sqlite_state import SqliteConnectionLifecycle, canonical_json
 
 type JobRunner = Callable[[], Awaitable[dict[str, Any]]]
@@ -252,7 +253,7 @@ class VersionControlJobManager:
         if not isinstance(value, str):
             return None
         decoded = json.loads(value)
-        return cast("dict[str, Any]", decoded) if isinstance(decoded, dict) else None
+        return sanitize_persisted_payload(cast("dict[str, Any]", decoded)) if isinstance(decoded, dict) else None
 
     @staticmethod
     def _snapshot_row(record: _JobRecord) -> _JobRow:
@@ -340,7 +341,7 @@ class VersionControlJobManager:
                 if target_map is None:
                     target_map = {}
                     details_by_job[job_id] = target_map
-                target_map[str(raw_target)] = cast("dict[str, Any]", loads(str(raw_detail)))
+                target_map[str(raw_target)] = sanitize_persisted_payload(cast("dict[str, Any]", loads(str(raw_detail))))
             for row in rows:
                 status = cast("JobStatus", row["status"])
                 completed_at = cast("str | None", row["completed_at"])
@@ -398,6 +399,10 @@ class VersionControlJobManager:
 
     def _persist_row(self, row: _JobRow) -> None:
         """Persist one complete job snapshot without holding _state_lock."""
+        sanitized_result = sanitize_persisted_payload(row.result) if row.result is not None else None
+        sanitized_error = sanitize_persisted_payload(row.error) if row.error is not None else None
+        sanitized_progress = sanitize_persisted_payload(row.progress) if row.progress is not None else None
+        sanitized_request = sanitize_persisted_payload(row.request) if row.request is not None else None
         params = (
             row.job_id,
             row.operation,
@@ -408,10 +413,10 @@ class VersionControlJobManager:
             row.submitted_at,
             row.started_at,
             row.completed_at,
-            self._json(row.result),
-            self._json(row.error),
-            self._json(row.progress),
-            self._json(row.request),
+            self._json(sanitized_result),
+            self._json(sanitized_error),
+            self._json(sanitized_progress),
+            self._json(sanitized_request),
             row.resume_of,
         )
         with self._db_lock:
@@ -429,6 +434,7 @@ class VersionControlJobManager:
                     """,
                     params,
                 )
+            self._sqlite.enforce_permissions()
 
     def _persist(self, record: _JobRecord) -> None:
         """Snapshot and persist one complete job record."""
@@ -667,7 +673,7 @@ class VersionControlJobManager:
             if not cleaned:
                 msg = "Target detail key must not be blank."
                 raise ValueError(msg)
-            normalized.append((cleaned, dict(detail)))
+            normalized.append((cleaned, sanitize_persisted_payload(dict(detail))))
         return normalized
 
     def _record_snapshot(
@@ -681,7 +687,7 @@ class VersionControlJobManager:
         normalized_details = self._normalize_target_details(target_details)
         if progress is None and not normalized_details:
             return
-        progress_copy = dict(progress) if progress is not None else None
+        progress_copy = sanitize_persisted_payload(dict(progress)) if progress is not None else None
         resolved_details: list[tuple[str, dict[str, Any]]] = []
         with self._state_lock:
             record = self._require_record(job_id)
@@ -713,6 +719,7 @@ class VersionControlJobManager:
                         """,
                         detail_rows,
                     )
+            self._sqlite.enforce_permissions()
 
     def _update_progress(self, job_id: str, progress: dict[str, Any]) -> None:
         """Replace and persist one aggregate progress snapshot."""

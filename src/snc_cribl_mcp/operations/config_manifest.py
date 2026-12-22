@@ -14,6 +14,7 @@ from ..models.json_types import canonical_json_digest
 from . import edge_provisioning as edge
 from .common import build_bounded_error_payload, gather_bounded
 from .manifest_state import ManifestStateStore
+from .redaction import sanitize_exception_message
 from .resource_actions import (
     ResourceKind,
     append_resource,
@@ -505,7 +506,7 @@ async def _plan_snapshot_item(
                 "source_sha256": snapshot_item["source_sha256"],
                 "error": build_bounded_error_payload(exc),
             },
-            f"Could not inspect {group_id}/{kind}/{item_id}: {exc}",
+            f"Could not inspect {group_id}/{kind}/{item_id}: {sanitize_exception_message(exc)}",
         )
     else:
         return plan_item, reason
