@@ -75,7 +75,8 @@ async def collect_for_products(
     """Collect data concurrently across all products using the given collector function.
 
     Args:
-        deps: Dependencies namespace with config, products, token_manager, create_cp.
+        deps: Resolved dependencies namespace with the FastMCP context attached,
+            containing config, products, token_manager, create_cp, and ctx.
         collector: Async function to call for each product.
         requires_security: Whether the collector requires a security parameter.
         collector_kwargs: Extra keyword arguments forwarded to the collector.

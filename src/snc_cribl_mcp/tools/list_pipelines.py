@@ -18,8 +18,8 @@ def register(app: FastMCP, *, deps: SimpleNamespace) -> None:
 
     Args:
         app: The FastMCP application instance to add the tool to.
-        deps: Dependencies namespace with config, products, token_manager, create_cp,
-              and collect_product_pipelines.
+        deps: Dependencies namespace containing resolve_config, get_token_manager,
+            products, create_cp, and collect_product_pipelines.
 
     """
     tool_config = ToolConfig(
