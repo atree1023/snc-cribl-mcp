@@ -2,11 +2,13 @@
 
 import hashlib
 from collections import Counter
+from collections.abc import Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Self, cast
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from yaml.events import MappingEndEvent, MappingStartEvent, SequenceEndEvent, SequenceStartEvent
 from yaml.nodes import MappingNode, Node
 
 from ..config import config_manifest_root, configured_server_names
@@ -289,6 +291,19 @@ def _resolve_manifest_path(manifest_path: str) -> tuple[Path, str]:
     return candidate, relative.as_posix()
 
 
+def _check_yaml_stream_depth(text: str) -> None:
+    """Reject overly nested YAML during iterative event streaming before recursive loading."""
+    depth = 0
+    for event in cast("Iterable[object]", yaml.parse(text, Loader=_UniqueKeyLoader)):
+        if isinstance(event, MappingStartEvent | SequenceStartEvent):
+            depth += 1
+            if depth > _MAX_YAML_DEPTH:
+                msg = f"Manifest nesting exceeds the maximum depth of {_MAX_YAML_DEPTH}."
+                raise ValueError(msg)
+        elif isinstance(event, MappingEndEvent | SequenceEndEvent):
+            depth -= 1
+
+
 def _parse_manifest_bytes(raw: bytes) -> ConfigManifest:
     """Strictly parse and validate UTF-8 manifest bytes."""
     if len(raw) > _MAX_MANIFEST_BYTES:
@@ -300,9 +315,13 @@ def _parse_manifest_bytes(raw: bytes) -> ConfigManifest:
         msg = "Manifest must be UTF-8 encoded."
         raise ValueError(msg) from exc
     try:
+        _check_yaml_stream_depth(text)
         parsed = cast("object", yaml.load(text, Loader=_UniqueKeyLoader))  # ruff: ignore[unsafe-yaml-load] - custom SafeLoader subclass
     except yaml.YAMLError as exc:
         msg = f"Invalid YAML manifest: {exc}."
+        raise ValueError(msg) from exc
+    except RecursionError as exc:
+        msg = f"Manifest nesting exceeds the maximum depth of {_MAX_YAML_DEPTH}."
         raise ValueError(msg) from exc
     if not isinstance(parsed, dict):
         msg = "Manifest root must be a YAML mapping."
