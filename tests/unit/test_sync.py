@@ -14,11 +14,13 @@ import pytest
 from cribl_control_plane.errors import CriblControlPlaneError
 from cribl_control_plane.models.productscore import ProductsCore
 from cribl_control_plane.models.security import Security
+from pydantic import TypeAdapter, ValidationError
 
 import snc_cribl_mcp.operations.resource_actions as resource_actions_module
 import snc_cribl_mcp.operations.sync as sync_module
 from snc_cribl_mcp.client.cribl_client import ResolvedControlPlane, resolve_optional_security
 from snc_cribl_mcp.operations.common import match_groups, normalize_group_text, select_group_match
+from snc_cribl_mcp.tools.params import ExcludeItemRegex, ItemRegex
 
 
 def _resolved(name: str) -> SimpleNamespace:
@@ -1934,3 +1936,128 @@ async def test_copy_resource_config_batch_target_list_failure_records_inspect_er
         },
     ]
     create_resource.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("pattern", "matching_id", "non_matching_id", "case_sensitive"),
+    [
+        (r"^oodp-[a-z0-9_-]+$", "oodp-stream_01", "other-stream_01", True),
+        (r"^(prod|prod-edge|stage)-(stream|edge)-[0-9]{1,3}$", "prod-edge-stream-12", "dev-stream-12", True),
+        (r"^(prod-)?[a-z0-9_-]+$", "prod-app_1", "PROD-APP_1", True),
+        (r"^(foo|bar)+$", "foobarfoo", "foobaz", True),
+        (r"^(?:[a-z]x|[0-9]y)+$", "ax9y", "9x", True),
+        (r"^(?:\da|\sb)+$", "1a b", "ab", True),
+        (r"^(?i:oodp)-[a-z]+$", "OODP-main", "other-main", True),
+        (r"^(?-i:(foo|FOO))+$", "fooFOO", "Foo", False),
+        (r"^a{2}$", "aa", "aaa", True),
+        (
+            r"^" + ("a" * (sync_module.MAX_ITEM_REGEX_LENGTH - 2)) + r"$",
+            "a" * (sync_module.MAX_ITEM_REGEX_LENGTH - 2),
+            "b",
+            True,
+        ),
+    ],
+)
+def test_regex_predicate_allows_safe_cribl_item_patterns(
+    pattern: str,
+    matching_id: str,
+    non_matching_id: str,
+    *,
+    case_sensitive: bool,
+) -> None:
+    """Standard anchored, alternation, optional, and character-class regexes should continue working."""
+    predicate = sync_module._regex_predicate(pattern, case_sensitive=case_sensitive, field_name="item_regex")
+
+    assert predicate(matching_id)
+    assert not predicate(non_matching_id)
+
+
+@pytest.mark.parametrize(
+    ("pattern", "expected_error", "case_sensitive"),
+    [
+        ("a" * (sync_module.MAX_ITEM_REGEX_LENGTH + 1), "at most 256 characters", True),
+        (r"(a+)+$", "nested quantifiers", True),
+        (r"(a*)*$", "nested quantifiers", True),
+        (r"(a+){2,}$", "nested quantifiers", True),
+        (r"([a-z]+)+$", "nested quantifiers", True),
+        (r"(a?a)+$", "nested quantifiers", True),
+        (r"(a{2,3})+$", "nested quantifiers", True),
+        (r"(?>a+)+$", "nested quantifiers", True),
+        (r"(a|a)+$", "empty or nullable alternation branches", True),
+        (r"(a|aa)+$", "empty or nullable alternation branches", True),
+        (r"(a|b|ab)+$", "overlapping alternation branches", True),
+        (r"(.|a)+$", "overlapping alternation branches", True),
+        (r"(foo|FOO)+$", "overlapping alternation branches", False),
+        (r"([a-c]x|[b-d]y)+$", "overlapping alternation branches", True),
+        (r"([A-C]x|[b-d]y)+$", "overlapping alternation branches", False),
+        (r"([^x]a|ba)+$", "overlapping alternation branches", True),
+        (r"(\da|5b)+$", "overlapping alternation branches", True),
+        (r"(\Da|xb)+$", "overlapping alternation branches", True),
+        (r"(^foo|foo)+$", "overlapping alternation branches", True),
+        (r"((foo|bar)|baz)+$", "overlapping alternation branches", True),
+        (r"(?i:(foo|FOO))+$", "overlapping alternation branches", True),
+        (r"(a)\1", "backreferences", True),
+        (r"(?P<x>a)(?P=x)", "backreferences", True),
+        (r"(a)(?(1)b|c)", "backreferences", True),
+        (r"(?=a)b", "lookaround assertions", True),
+        (r"(?!a)b", "lookaround assertions", True),
+        (r"(?<=a)b", "lookaround assertions", True),
+        (r"(?<!a)b", "lookaround assertions", True),
+    ],
+)
+def test_regex_predicate_rejects_backtracking_and_oversized_patterns(
+    pattern: str,
+    expected_error: str,
+    *,
+    case_sensitive: bool,
+) -> None:
+    """Oversized patterns and backtracking constructs should fail fast with guidance."""
+    with pytest.raises(ValueError, match=expected_error) as exc_info:
+        sync_module._regex_predicate(pattern, case_sensitive=case_sensitive, field_name="item_regex")
+
+    assert "item_pattern" in str(exc_info.value)
+
+
+def test_regex_tool_param_types_enforce_max_length() -> None:
+    """ItemRegex and ExcludeItemRegex should enforce MAX_ITEM_REGEX_LENGTH and safety at schema validation."""
+    max_len = sync_module.MAX_ITEM_REGEX_LENGTH
+    for param_type in (ItemRegex, ExcludeItemRegex):
+        adapter = TypeAdapter(param_type)
+        assert adapter.validate_python(None) is None
+        assert adapter.validate_python("a" * max_len) == "a" * max_len
+        with pytest.raises(ValidationError, match="at most 256 characters"):
+            adapter.validate_python("a" * (max_len + 1))
+        with pytest.raises(ValidationError, match="must not be blank"):
+            adapter.validate_python("   ")
+        with pytest.raises(ValidationError, match="nested quantifiers"):
+            adapter.validate_python("(a+)+$")
+
+
+@pytest.mark.parametrize(
+    ("item_regex", "exclude_item_regex"),
+    [
+        (r"(a+)+$", None),
+        (None, r"(a+)+$"),
+    ],
+)
+async def test_validate_resource_sync_rejects_backtracking_regex_without_stalling(
+    monkeypatch: pytest.MonkeyPatch,
+    item_regex: str | None,
+    exclude_item_regex: str | None,
+) -> None:
+    """validate_resource_sync should fail fast on nested-quantifier regex filters before connecting."""
+    connect_mock = AsyncMock(side_effect=AssertionError("connect_server_pair should not be called"))
+    monkeypatch.setattr(sync_module, "connect_server_pair", connect_mock)
+
+    started = time.perf_counter()
+    with pytest.raises(ValueError, match="nested quantifiers"):
+        await sync_module.validate_resource_sync(
+            "groups",
+            "leader_a",
+            "leader_b",
+            item_regex=item_regex,
+            exclude_item_regex=exclude_item_regex,
+        )
+    elapsed = time.perf_counter() - started
+
+    assert elapsed < 0.2
