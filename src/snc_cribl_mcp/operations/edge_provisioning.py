@@ -15,13 +15,13 @@ from .resource_actions import create_resource, get_resource
 from .version_control import (
     _GROUP_GIT_FIELDS,
     GroupTarget,
+    _collect_leader_git_diff,
     _compact_git_status,
     _deployment_order,
     _global_status,
     _group_status,
     _serialize_paginated_counted_response,
     _validate_execution_plan,
-    collect_leader_git_diff,
 )
 
 LEADER_KINDS = frozenset({"fleets", "fleet_mappings"})
@@ -36,11 +36,11 @@ def leader_files(*, fleets: bool, mappings: bool) -> list[str]:
     return ([FLEET_FILE] if fleets else []) + ([MAPPING_FILE] if mappings else [])
 
 
-async def leader_file_snapshot(server: str | None, files: list[str]) -> dict[str, Any]:
-    """Capture complete diff hashes without persisting config bodies in receipts."""
+async def _leader_file_snapshot_resolved(resolved: ResolvedControlPlane, files: list[str]) -> dict[str, Any]:
+    """Capture complete Leader file diff hashes on an active Leader session."""
     result: dict[str, Any] = {}
     for filename in files:
-        diff = await collect_leader_git_diff(server, filename=filename, diff_line_limit=1)
+        diff = await _collect_leader_git_diff(resolved, filename=filename, diff_line_limit=1)
         summary = diff["summary"]
         if (
             summary["too_big_file_count"]
@@ -51,6 +51,21 @@ async def leader_file_snapshot(server: str | None, files: list[str]) -> dict[str
             raise ValueError(msg)
         result[filename] = {"diff_sha256": diff["diff_sha256"], "file_count": summary["file_count"]}
     return result
+
+
+async def leader_file_snapshot(
+    server: str | None,
+    files: list[str],
+    *,
+    resolved: ResolvedControlPlane | None = None,
+) -> dict[str, Any]:
+    """Capture complete diff hashes without persisting config bodies in receipts."""
+    if not files:
+        return {}
+    if resolved is None:
+        async with connect_to_server(server) as active:
+            return await _leader_file_snapshot_resolved(active, files)
+    return await _leader_file_snapshot_resolved(resolved, files)
 
 
 async def fleet_inventory(resolved: ResolvedControlPlane) -> list[dict[str, Any]]:
