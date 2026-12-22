@@ -24,6 +24,7 @@ from .common import (
     HTTP_NOT_FOUND,
     collect_paginated_sdk_response_items,
     counted_sdk_response_items,
+    direct_request_json,
     encode_path_segment,
     get_auth_headers,
     get_group_url,
@@ -407,28 +408,6 @@ def _response_items(payload: object) -> list[dict[str, Any]]:
     return []
 
 
-async def _direct_request_json(
-    client: CriblControlPlane,
-    *,
-    method: str,
-    url: str,
-    security: Security,
-    timeout_ms: int,
-    json_body: dict[str, Any] | list[dict[str, Any]] | None = None,
-) -> dict[str, Any]:
-    """Perform a direct JSON request through the SDK-owned HTTP client."""
-    response = await sdk_http_client(client).request(
-        method,
-        url,
-        headers={**get_auth_headers(security), "Content-Type": "application/json"},
-        json=json_body,
-        timeout=timeout_ms / 1000,
-    )
-    response.raise_for_status()
-    payload = response.json()
-    return cast("dict[str, Any]", payload) if isinstance(payload, dict) else {}
-
-
 async def _hydrate_lookup_content(
     client: CriblControlPlane,
     *,
@@ -482,7 +461,7 @@ async def _direct_list_resource(
             security=security,
         )
         return _serialize_items(response)
-    payload = await _direct_request_json(
+    payload = await direct_request_json(
         client,
         method="GET",
         url=_direct_collection_url(client, spec, group_id),
@@ -514,7 +493,7 @@ async def _direct_get_resource(
         )
         items = _serialize_items(response)
     else:
-        payload = await _direct_request_json(
+        payload = await direct_request_json(
             client,
             method="GET",
             url=_direct_item_url(client, spec, group_id, item_id),
@@ -624,7 +603,7 @@ async def _direct_write_resource(
         url = _direct_item_url(client, spec, group_id, resolved_item_id)
         method = "PATCH"
 
-    payload = await _direct_request_json(
+    payload = await direct_request_json(
         client,
         method=method,
         url=url,
@@ -797,7 +776,7 @@ async def append_resource(
 
     http_spec = _require_http_spec(kind)
     clean_item = cast("dict[str, Any]", _strip_none_and_copy(item))
-    payload = await _direct_request_json(
+    payload = await direct_request_json(
         client,
         method="POST",
         url=f"{_direct_item_url(client, http_spec, group_id, item_id)}/append",

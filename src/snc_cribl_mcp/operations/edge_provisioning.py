@@ -10,8 +10,8 @@ from cribl_control_plane.models.productscore import ProductsCore
 from ..client.cribl_client import ResolvedControlPlane, connect_to_server
 from ..models.edge_fleet import EdgeFleet, ordered_fleets
 from ..models.json_types import canonical_json_digest
-from .common import HTTP_NOT_FOUND, encode_path_segment
-from .resource_actions import _direct_request_json, create_resource
+from .common import HTTP_NOT_FOUND, encode_path_segment, request_resolved_json
+from .resource_actions import create_resource
 from .version_control import (
     _GROUP_GIT_FIELDS,
     GroupTarget,
@@ -70,15 +70,13 @@ async def read_mapping(resolved: ResolvedControlPlane, ruleset_id: str) -> dict[
         msg = "ruleset_id must contain only letters, digits, underscores, or hyphens (1-256 characters)."
         raise ValueError(msg)
     try:
-        payload = await _direct_request_json(
-            resolved.client,
+        payload = await request_resolved_json(
+            resolved,
             method="GET",
             url=(
                 f"{resolved.config.base_url_str.rstrip('/')}{_MAPPING_PATH}"
                 f"/{encode_path_segment(ruleset_id, field_name='ruleset_id')}"
             ),
-            security=await resolved.get_security(),
-            timeout_ms=resolved.config.timeout_ms,
         )
     except httpx.HTTPStatusError as exc:
         if exc.response.status_code == HTTP_NOT_FOUND:
@@ -286,16 +284,14 @@ async def write_leader_item(resolved: ResolvedControlPlane, kind: str, item: dic
         if leader_item_matches(kind, item, target):
             return "noop"
         desired = desired_mapping(item, target)
-        await _direct_request_json(
-            resolved.client,
+        await request_resolved_json(
+            resolved,
             method="POST" if target is None else "PATCH",
             url=(
                 f"{resolved.config.base_url_str.rstrip('/')}{_MAPPING_PATH}"
                 + (f"/{encode_path_segment(str(item['id']), field_name='ruleset_id')}" if target is not None else "")
             ),
             json_body=desired,
-            security=await resolved.get_security(),
-            timeout_ms=resolved.config.timeout_ms,
         )
         persisted = await read_mapping(resolved, str(item["id"]))
         if persisted is not None and persisted.get("active") != desired["active"]:

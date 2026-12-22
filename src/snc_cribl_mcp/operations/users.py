@@ -10,11 +10,9 @@ from ..client.cribl_client import (
     ResolvedControlPlane,
     connect_server_pair,
     connect_to_server,
-    resolve_security,
-    sdk_http_client,
 )
 from ..config import server_env_fragment
-from .common import HTTP_NOT_FOUND, encode_path_segment, get_auth_headers, validate_path_segment
+from .common import HTTP_NOT_FOUND, encode_path_segment, request_resolved_json, validate_path_segment
 from .sync import _compare_items, _serialize_copy_error
 from .validation_errors import is_sensitive_field_name
 
@@ -105,28 +103,6 @@ def _users_url(resolved: ResolvedControlPlane, username: str | None = None) -> s
     return f"{base_url}/system/users/{encode_path_segment(username, field_name='username')}"
 
 
-async def _request_user_json(
-    resolved: ResolvedControlPlane,
-    *,
-    method: str,
-    url: str,
-    body: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Perform a direct local-user JSON API request."""
-    http_client = sdk_http_client(resolved.client)
-    security = await resolve_security(resolved)
-    response = await http_client.request(
-        method,
-        url,
-        headers={**get_auth_headers(security), "Content-Type": "application/json"},
-        json=body,
-        timeout=resolved.config.timeout_ms / 1000,
-    )
-    response.raise_for_status()
-    payload = cast("object", response.json())
-    return cast("dict[str, Any]", payload) if isinstance(payload, dict) else {}
-
-
 def _extract_single_user(payload: dict[str, Any]) -> dict[str, Any] | None:
     """Extract a single user from Cribl's counted response shape."""
     items = cast("object", payload.get("items", []))
@@ -141,7 +117,7 @@ async def _get_user(resolved: ResolvedControlPlane, username: str) -> dict[str, 
     """Fetch a local user or return None when it is absent."""
     try:
         return _extract_single_user(
-            await _request_user_json(
+            await request_resolved_json(
                 resolved,
                 method="GET",
                 url=_users_url(resolved, username),
@@ -315,11 +291,11 @@ async def _sync_user_to_target(
     if target_user is None:
         action = "created"
         written = _extract_single_user(
-            await _request_user_json(
+            await request_resolved_json(
                 target,
                 method="POST",
                 url=_users_url(target),
-                body=payload,
+                json_body=payload,
             )
         )
     elif not overwrite:
@@ -336,11 +312,11 @@ async def _sync_user_to_target(
     else:
         action = "updated"
         written = _extract_single_user(
-            await _request_user_json(
+            await request_resolved_json(
                 target,
                 method="PATCH",
                 url=_users_url(target, username),
-                body=payload,
+                json_body=payload,
             )
         )
 
