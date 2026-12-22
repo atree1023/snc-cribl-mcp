@@ -48,6 +48,7 @@ from .common import (
 )
 from .config_objects import ConfigObjectKind, extract_config_object_refs
 from .pipeline_api import request_pipelines
+from .redaction import redact_sensitive_values
 from .validation_errors import format_response_validation_error
 
 type PackObjectDetail = Literal["summary", "refs", "full"]
@@ -365,7 +366,7 @@ def _summarize_pack_item(
         _include_if_present(summary, key, item, key)
 
     if detail == "full":
-        summary["payload"] = item
+        summary["payload"] = redact_sensitive_values(item)
     return {key: value for key, value in summary.items() if value is not None}
 
 

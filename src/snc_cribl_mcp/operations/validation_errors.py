@@ -17,25 +17,9 @@ from fastmcp import Context
 from pydantic import ValidationError
 
 from ..models.json_types import JsonValue
+from .redaction import redact_sensitive_values as _redact_sensitive_values
 
 MAX_JSON_VALUE_LENGTH = 500
-REDACTED_VALUE = "[REDACTED]"
-
-_SENSITIVE_FIELD_SUFFIXES = (
-    "apikey",
-    "bearer",
-    "cookie",
-    "credential",
-    "passwd",
-    "password",
-    "passwordhash",
-    "passphrase",
-    "privatekey",
-    "secret",
-    "sessionid",
-    "token",
-)
-_SENSITIVE_FIELD_NAMES = {"auth", "authorization", "key"}
 
 
 class SDKValidationError(Exception):
@@ -278,34 +262,6 @@ def _format_json_value(value: object, max_length: int = MAX_JSON_VALUE_LENGTH) -
         if len(formatted) > max_length:
             return formatted[: max_length - 3] + "..."
         return formatted
-
-
-def _normalize_field_name(name: str) -> str:
-    """Normalize config field names for secret-key matching."""
-    return "".join(char for char in name.casefold() if char.isalnum())
-
-
-def is_sensitive_field_name(name: str) -> bool:
-    """Return true for common Cribl config or user secret fields, not generic PII."""
-    normalized = _normalize_field_name(name)
-    singular = normalized.removesuffix("s")
-    return (
-        normalized in _SENSITIVE_FIELD_NAMES
-        or singular in _SENSITIVE_FIELD_NAMES
-        or any(normalized.endswith(suffix) or singular.endswith(suffix) for suffix in _SENSITIVE_FIELD_SUFFIXES)
-    )
-
-
-def _redact_sensitive_values(value: JsonValue) -> JsonValue:
-    """Recursively redact sensitive config values before including them in responses."""
-    if isinstance(value, dict):
-        return {
-            key: REDACTED_VALUE if is_sensitive_field_name(str(key)) else _redact_sensitive_values(child)
-            for key, child in value.items()
-        }
-    if isinstance(value, list):
-        return [_redact_sensitive_values(item) for item in value]
-    return value
 
 
 @dataclass(frozen=True, slots=True)
@@ -640,7 +596,6 @@ __all__ = [
     "format_response_validation_error",
     "format_validation_error_log_message",
     "format_validation_error_response",
-    "is_sensitive_field_name",
     "parse_validation_error",
     "report_response_validation_error",
 ]

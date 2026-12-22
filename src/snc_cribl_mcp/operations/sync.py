@@ -26,6 +26,7 @@ from .common import (
     select_group_match,
 )
 from .common import GroupMatchField as CommonGroupMatchField
+from .redaction import redact_sensitive_values
 from .resource_actions import (
     ResourceKind,
     ResourceSpec,
@@ -743,8 +744,8 @@ def _compare_items(
         "differing_paths": differing_paths,
     }
     if include_payloads is True or (include_payloads == "different" and differing_paths):
-        result["source"] = source_payload
-        result["target"] = target_payload
+        result["source"] = redact_sensitive_values(source_payload)
+        result["target"] = redact_sensitive_values(target_payload)
     return result
 
 

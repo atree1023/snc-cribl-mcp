@@ -16,6 +16,7 @@ from cribl_control_plane.models.security import Security
 from fastmcp import Context
 
 from ..operations.common import CollectorFunc, ProductResult
+from ..operations.redaction import redact_sensitive_values
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,7 +137,7 @@ def build_tool_response(
     return {
         "retrieved_at": datetime.now(UTC).isoformat(),
         "base_url": deps.config.base_url_str,
-        section_name: data,
+        section_name: redact_sensitive_values(data),
     }
 
 
