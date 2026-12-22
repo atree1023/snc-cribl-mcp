@@ -1559,7 +1559,7 @@ async def test_copy_resource_config_batch_lookups_overlaps_upload_and_write(
 
     monkeypatch.setattr(sync_module, "_hydrate_lookup_content", _hydrate)
     monkeypatch.setattr(resource_actions_module, "_upload_lookup_content", _upload_lookup_content)
-    monkeypatch.setattr(resource_actions_module, "_direct_request_json", _direct_request_json)
+    monkeypatch.setattr(resource_actions_module, "direct_request_json", _direct_request_json)
     monkeypatch.setattr(
         resource_actions_module,
         "_direct_collection_url",

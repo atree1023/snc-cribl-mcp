@@ -5,8 +5,10 @@ and shared HTTP/SDK collection logic.
 """
 
 import asyncio
+import json
 import warnings
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
@@ -18,6 +20,7 @@ from cribl_control_plane.models.productscore import ProductsCore
 from fastmcp import Context
 from pydantic import BaseModel, ValidationError
 
+from snc_cribl_mcp.client.cribl_client import ResolvedControlPlane
 from snc_cribl_mcp.operations.common import (
     DEFAULT_MAX_CONCURRENCY,
     HTTP_NOT_FOUND,
@@ -30,6 +33,7 @@ from snc_cribl_mcp.operations.common import (
     collect_items_via_http,
     collect_items_via_sdk,
     collect_paginated_sdk_response_items,
+    direct_request_json,
     extract_group_id,
     extract_item_id,
     gather_bounded,
@@ -40,6 +44,7 @@ from snc_cribl_mcp.operations.common import (
     list_groups_minimal,
     match_groups,
     normalize_group_text,
+    request_resolved_json,
     require_security,
     select_group_ids,
     select_group_match,
@@ -1628,3 +1633,155 @@ class TestSharedOperationHelpers:
 
         with pytest.raises(ValueError, match=r"^custom security message$"):
             require_security(None, message="custom security message")
+
+
+class TestDirectJsonHttpHelpers:
+    """Unit tests for direct_request_json and request_resolved_json."""
+
+    async def test_direct_request_json_sends_headers_and_returns_dict(self) -> None:
+        """direct_request_json sends auth/JSON headers and returns dict payloads."""
+        captured: list[httpx.Request] = []
+
+        def _handler(request: httpx.Request) -> httpx.Response:
+            captured.append(request)
+            return httpx.Response(200, json={"items": [{"id": "item-1"}], "count": 1})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as http_client:
+            client = cast(
+                "CriblControlPlane",
+                SimpleNamespace(sdk_configuration=SimpleNamespace(async_client=http_client)),
+            )
+            result = await direct_request_json(
+                client,
+                method="POST",
+                url="https://cribl.example/api/v1/system/users",
+                security=Security(bearer_auth="token-123"),
+                timeout_ms=2500,
+                json_body={"id": "user-1"},
+            )
+
+        assert result == {"items": [{"id": "item-1"}], "count": 1}
+        assert len(captured) == 1
+        assert captured[0].method == "POST"
+        assert str(captured[0].url) == "https://cribl.example/api/v1/system/users"
+        assert captured[0].headers["Authorization"] == "Bearer token-123"
+        assert captured[0].headers["Content-Type"] == "application/json"
+        assert json.loads(captured[0].content) == {"id": "user-1"}
+
+    @pytest.mark.parametrize("response_json", [["a", "b"], "plain-string", 42, None])
+    async def test_direct_request_json_coerces_non_dict_json_to_empty_dict(self, response_json: object) -> None:
+        """Non-dict JSON responses should coerce to an empty dict."""
+        body = json.dumps(response_json)
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _request: httpx.Response(200, content=body, headers={"Content-Type": "application/json"})
+            )
+        ) as http_client:
+            client = cast(
+                "CriblControlPlane",
+                SimpleNamespace(sdk_configuration=SimpleNamespace(async_client=http_client)),
+            )
+            result = await direct_request_json(
+                client,
+                method="GET",
+                url="https://cribl.example/api/v1/system/settings/conf",
+                security=Security(bearer_auth="token-123"),
+                timeout_ms=1000,
+            )
+
+        assert result == {}
+
+    async def test_direct_request_json_propagates_http_status_error(self) -> None:
+        """Non-2xx responses should raise httpx.HTTPStatusError."""
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _request: httpx.Response(403, text="forbidden"))
+        ) as http_client:
+            client = cast(
+                "CriblControlPlane",
+                SimpleNamespace(sdk_configuration=SimpleNamespace(async_client=http_client)),
+            )
+            with pytest.raises(httpx.HTTPStatusError) as exc_info:
+                await direct_request_json(
+                    client,
+                    method="GET",
+                    url="https://cribl.example/api/v1/fleet-mappings/default",
+                    security=Security(bearer_auth="token-123"),
+                    timeout_ms=1000,
+                )
+
+        assert exc_info.value.response.status_code == 403
+
+    async def test_direct_request_json_accepts_list_request_body(self) -> None:
+        """direct_request_json should accept list[dict[str, Any]] request bodies (e.g. route append)."""
+        captured: list[httpx.Request] = []
+
+        def _handler(request: httpx.Request) -> httpx.Response:
+            captured.append(request)
+            return httpx.Response(200, json={"items": [{"id": "default"}]})
+
+        body: list[dict[str, Any]] = [{"id": "r1", "filter": "true"}, {"id": "r2", "filter": "false"}]
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as http_client:
+            client = cast(
+                "CriblControlPlane",
+                SimpleNamespace(sdk_configuration=SimpleNamespace(async_client=http_client)),
+            )
+            result = await direct_request_json(
+                client,
+                method="POST",
+                url="https://cribl.example/api/v1/m/default/routes/default/append",
+                security=Security(bearer_auth="token-123"),
+                timeout_ms=1500,
+                json_body=body,
+            )
+
+        assert result == {"items": [{"id": "default"}]}
+        assert json.loads(captured[0].content) == body
+
+    async def test_request_resolved_json_validates_client_before_resolving_security(self) -> None:
+        """Invalid SDK clients should raise TypeError without triggering a token refresh."""
+        get_security = AsyncMock(return_value=Security(bearer_auth="should-not-be-fetched"))
+        bad_resolved = SimpleNamespace(
+            config=SimpleNamespace(timeout_ms=1000),
+            client=SimpleNamespace(sdk_configuration=SimpleNamespace(async_client=object())),
+            security=Security(bearer_auth="stale"),
+            get_security=get_security,
+        )
+
+        with pytest.raises(TypeError, match=r"does not expose an httpx\.AsyncClient"):
+            await request_resolved_json(
+                cast("ResolvedControlPlane", bad_resolved),
+                method="GET",
+                url="https://cribl.example/api/v1/system/users/alice",
+            )
+
+        get_security.assert_not_awaited()
+
+    async def test_request_resolved_json_uses_fresh_security_and_forwards_body(self) -> None:
+        """request_resolved_json should resolve fresh security and forward method, URL, and body."""
+        captured: list[httpx.Request] = []
+
+        def _handler(request: httpx.Request) -> httpx.Response:
+            captured.append(request)
+            return httpx.Response(200, json={"items": [{"updated": True}]})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as http_client:
+            get_security = AsyncMock(return_value=Security(bearer_auth="fresh-token"))
+            resolved = SimpleNamespace(
+                config=SimpleNamespace(timeout_ms=3000),
+                client=SimpleNamespace(sdk_configuration=SimpleNamespace(async_client=http_client)),
+                security=Security(bearer_auth="stale-token"),
+                get_security=get_security,
+            )
+            result = await request_resolved_json(
+                cast("ResolvedControlPlane", resolved),
+                method="PATCH",
+                url="https://cribl.example/api/v1/system/settings/conf",
+                json_body={"api": {"ssl": {"disabled": True}}},
+            )
+
+        assert result == {"items": [{"updated": True}]}
+        get_security.assert_awaited_once()
+        assert captured[0].method == "PATCH"
+        assert captured[0].headers["Authorization"] == "Bearer fresh-token"
+        assert captured[0].headers["Content-Type"] == "application/json"
+        assert json.loads(captured[0].content) == {"api": {"ssl": {"disabled": True}}}

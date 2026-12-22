@@ -2,34 +2,14 @@
 
 from typing import Any, cast
 
-from ..client.cribl_client import ResolvedControlPlane, connect_server_pair, resolve_security, sdk_http_client
-from .common import get_auth_headers
+from ..client.cribl_client import ResolvedControlPlane, connect_server_pair
+from .common import request_resolved_json
 from .sync import _apply_validate_response_limit, _compare_items, _serialize_copy_error
 
 
 def _settings_url(resolved: ResolvedControlPlane) -> str:
     """Return the direct global system settings API URL."""
     return f"{resolved.config.base_url_str.rstrip('/')}/system/settings/conf"
-
-
-async def _request_settings_json(
-    resolved: ResolvedControlPlane,
-    *,
-    method: str,
-    body: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Call the direct system-settings endpoint and return JSON."""
-    security = await resolve_security(resolved)
-    response = await sdk_http_client(resolved.client).request(
-        method,
-        _settings_url(resolved),
-        headers={**get_auth_headers(security), "Content-Type": "application/json"},
-        json=body,
-        timeout=resolved.config.timeout_ms / 1000,
-    )
-    response.raise_for_status()
-    payload = cast("object", response.json())
-    return cast("dict[str, Any]", payload) if isinstance(payload, dict) else {}
 
 
 def _first_settings_item(payload: dict[str, Any]) -> dict[str, Any]:
@@ -52,12 +32,12 @@ async def _get_system_settings(resolved: ResolvedControlPlane) -> dict[str, Any]
     fields are omitted while SSL is disabled, so this workflow intentionally
     keeps the raw API shape.
     """
-    return _first_settings_item(await _request_settings_json(resolved, method="GET"))
+    return _first_settings_item(await request_resolved_json(resolved, method="GET", url=_settings_url(resolved)))
 
 
 async def _patch_system_settings(resolved: ResolvedControlPlane, settings: dict[str, Any]) -> None:
     """Patch global system settings through direct HTTP."""
-    await _request_settings_json(resolved, method="PATCH", body=settings)
+    await request_resolved_json(resolved, method="PATCH", url=_settings_url(resolved), json_body=settings)
 
 
 def _compare_system_settings(

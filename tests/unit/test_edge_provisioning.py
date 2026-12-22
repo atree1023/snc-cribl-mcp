@@ -745,7 +745,7 @@ async def test_mapping_absence_and_http_errors(
         response.raise_for_status()
         return response.json()
 
-    monkeypatch.setattr(edge, "_direct_request_json", _request)
+    monkeypatch.setattr(edge, "request_resolved_json", _request)
     async with edge.connect_to_server("source") as resolved:
         if response_status == 200:
             assert await edge.read_mapping(resolved, "absent") is None

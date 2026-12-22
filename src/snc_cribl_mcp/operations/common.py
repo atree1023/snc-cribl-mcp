@@ -32,6 +32,7 @@ from cribl_control_plane.models.productscore import ProductsCore
 from cribl_control_plane.models.security import Security
 from fastmcp import Context
 
+from ..client.cribl_client import ResolvedControlPlane, resolve_security, sdk_http_client
 from .validation_errors import SDKValidationError, report_response_validation_error
 
 logger = logging.getLogger("snc_cribl_mcp.operations.common")
@@ -637,6 +638,48 @@ def get_auth_headers(security: Security) -> dict[str, str]:
     return headers
 
 
+async def direct_request_json(
+    client: CriblControlPlane,
+    *,
+    method: str,
+    url: str,
+    security: Security,
+    timeout_ms: int,
+    json_body: dict[str, Any] | list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Perform a direct JSON request through the SDK-owned HTTP client."""
+    response = await sdk_http_client(client).request(
+        method,
+        url,
+        headers={**get_auth_headers(security), "Content-Type": "application/json"},
+        json=json_body,
+        timeout=timeout_ms / 1000,
+    )
+    response.raise_for_status()
+    payload = cast("object", response.json())
+    return cast("dict[str, Any]", payload) if isinstance(payload, dict) else {}
+
+
+async def request_resolved_json(
+    resolved: ResolvedControlPlane,
+    *,
+    method: str,
+    url: str,
+    json_body: dict[str, Any] | list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Perform a direct JSON request using a resolved control plane client."""
+    sdk_http_client(resolved.client)
+    security = await resolve_security(resolved)
+    return await direct_request_json(
+        resolved.client,
+        method=method,
+        url=url,
+        security=security,
+        timeout_ms=resolved.config.timeout_ms,
+        json_body=json_body,
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class GroupDiscoveryResult:
     """Result of discovering target group IDs for a product."""
@@ -990,6 +1033,7 @@ __all__ = [
     "collect_paginated_sdk_response_items",
     "counted_sdk_response_count",
     "counted_sdk_response_items",
+    "direct_request_json",
     "discover_product_group_ids",
     "enabled_state",
     "encode_path_segment",
@@ -1004,6 +1048,7 @@ __all__ = [
     "join_path",
     "list_groups_minimal",
     "optional_str",
+    "request_resolved_json",
     "require_security",
     "select_group_ids",
     "serialize_model",

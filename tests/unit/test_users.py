@@ -261,7 +261,7 @@ async def test_user_request_json_requires_httpx_client_and_uses_fresh_security()
         security=Security(bearer_auth="old-token"),
     )
     with pytest.raises(TypeError, match=r"does not expose an httpx\.AsyncClient"):
-        await users_module._request_user_json(
+        await users_module.request_resolved_json(
             cast("users_module.ResolvedControlPlane", bad_resolved),
             method="GET",
             url="https://target.example/api/v1/system/users/test-user",
@@ -277,7 +277,7 @@ async def test_user_request_json_requires_httpx_client_and_uses_fresh_security()
         resolved = _resolved("target", "https://target.example/api/v1", http_client)
         resolved.get_security = AsyncMock(return_value=Security(bearer_auth="fresh-token"))
 
-        result = await users_module._request_user_json(
+        result = await users_module.request_resolved_json(
             cast("users_module.ResolvedControlPlane", resolved),
             method="GET",
             url="https://target.example/api/v1/system/users/test-user",
@@ -688,7 +688,7 @@ async def test_sync_user_to_target_can_skip_post_write_validation(monkeypatch: p
     get_user = AsyncMock(return_value=None)
     request_user_json = AsyncMock(return_value={"items": [{"username": "test-user", "id": "test-user"}]})
     monkeypatch.setattr(users_module, "_get_user", get_user)
-    monkeypatch.setattr(users_module, "_request_user_json", request_user_json)
+    monkeypatch.setattr(users_module, "request_resolved_json", request_user_json)
 
     result = await users_module._sync_user_to_target(
         target=cast("users_module.ResolvedControlPlane", target),
@@ -721,7 +721,7 @@ async def test_sync_user_to_target_preserves_write_when_validation_fails(monkeyp
     get_user = AsyncMock(side_effect=[None, RuntimeError("validation unavailable")])
     request_user_json = AsyncMock(return_value={"items": [{"username": "test-user", "id": "test-user"}]})
     monkeypatch.setattr(users_module, "_get_user", get_user)
-    monkeypatch.setattr(users_module, "_request_user_json", request_user_json)
+    monkeypatch.setattr(users_module, "request_resolved_json", request_user_json)
 
     result = await users_module._sync_user_to_target(
         target=cast("users_module.ResolvedControlPlane", target),
