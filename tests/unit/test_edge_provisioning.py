@@ -684,14 +684,19 @@ async def test_manifest_provisioning_failure_stops_dependencies(
     else:
         original_snapshot = edge.leader_file_snapshot
 
-        async def _snapshot(server: str | None, files: list[str]) -> dict[str, Any]:
+        async def _snapshot(
+            server: str | None,
+            files: list[str],
+            *,
+            resolved: ResolvedControlPlane | None = None,
+        ) -> dict[str, Any]:
             if target.mapping_dirty and failure == "untracked_mapping":
                 # The API accepted the write but the expected file never appeared.
                 target.mapping_dirty = False
             if target.mapping_dirty:
                 msg = "receipt unavailable"
                 raise RuntimeError(msg)
-            return await original_snapshot(server, files)
+            return await original_snapshot(server, files, resolved=resolved)
 
         monkeypatch.setattr(edge, "leader_file_snapshot", _snapshot)
     context = _JobContext()

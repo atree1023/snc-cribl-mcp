@@ -378,26 +378,36 @@ async def test_commit_deploy_plan_and_execution_are_receipt_gated(monkeypatch: p
         return loaded
 
     monkeypatch.setattr(operations, "load_config_manifest", _load)
+    monkeypatch.setattr(operations, "connect_to_server", _stub_connect)
     monkeypatch.setattr(operations, "_receipt_drift", AsyncMock(return_value=[]))
 
-    async def _commit(server: str, *, dry_run: bool, **_kwargs: object) -> dict[str, Any]:
-        if dry_run:
-            return {
-                "status": "planned",
-                "plan": {
-                    "plan_sha256": f"inner-{server}",
-                    "blocked_reasons": [],
-                    "push_action": "noop",
-                    "workflow": _WORKFLOW,
-                    "leader_commit": {"scope": "leader_level_files", "action": "commit", "file_count": 0, "files": []},
-                    "targets": [
-                        {
-                            "action": "commit_and_deploy",
-                            "target": {"product": "edge", "id": "fleet"},
-                        }
-                    ],
-                },
-            }
+    async def _prepare(resolved: Any, **_kwargs: object) -> operations.PreparedAllPlan:  # ruff: ignore[any-type]
+        server = str(resolved.server_name)
+        return operations.PreparedAllPlan(
+            plan={
+                "plan_sha256": f"inner-{server}",
+                "blocked_reasons": [],
+                "push_action": "noop",
+                "workflow": _WORKFLOW,
+                "leader_commit": {"scope": "leader_level_files", "action": "commit", "file_count": 0, "files": []},
+                "targets": [
+                    {
+                        "action": "commit_and_deploy",
+                        "target": {"product": "edge", "id": "fleet"},
+                    }
+                ],
+            },
+            targets=[],
+            reviewed_leader_files={},
+            message="wave test",
+            effective=True,
+            push=False,
+            stop_on_error=True,
+            pending_diff_digests={},
+        )
+
+    async def _execute_prepared(resolved: Any, _prepared: object, **_kwargs: object) -> dict[str, Any]:  # ruff: ignore[any-type]
+        server = str(resolved.server_name)
         progress_callback = _kwargs.get("progress_callback")
         if progress_callback is not None:
             await cast("Callable[[dict[str, Any]], Awaitable[None]]", progress_callback)(
@@ -411,7 +421,8 @@ async def test_commit_deploy_plan_and_execution_are_receipt_gated(monkeypatch: p
             "errors": [],
         }
 
-    monkeypatch.setattr(operations, "commit_and_deploy_all", _commit)
+    monkeypatch.setattr(operations, "prepare_commit_and_deploy_all", _prepare)
+    monkeypatch.setattr(operations, "execute_prepared_commit_and_deploy_all", _execute_prepared)
     plan = await operations.plan_manifest_commit_deploy(
         "wave.yaml",
         apply_job_id="apply-job",
@@ -479,16 +490,13 @@ async def test_commit_deploy_honors_skip_for_leader_level_blockers(monkeypatch: 
         return loaded
 
     monkeypatch.setattr(operations, "load_config_manifest", _load)
+    monkeypatch.setattr(operations, "connect_to_server", _stub_connect)
     monkeypatch.setattr(operations, "_receipt_drift", AsyncMock(return_value=[]))
     execution_calls = 0
 
-    async def _commit(_server: str, *, dry_run: bool, **_kwargs: object) -> dict[str, Any]:
-        nonlocal execution_calls
-        if not dry_run:
-            execution_calls += 1
-        return {
-            "status": "planned",
-            "plan": {
+    async def _prepare(_resolved: object, **_kwargs: object) -> operations.PreparedAllPlan:
+        return operations.PreparedAllPlan(
+            plan={
                 "plan_sha256": "blocked-inner",
                 "push_action": "noop",
                 "workflow": _WORKFLOW,
@@ -506,9 +514,22 @@ async def test_commit_deploy_honors_skip_for_leader_level_blockers(monkeypatch: 
                     }
                 ],
             },
-        }
+            targets=[],
+            reviewed_leader_files={},
+            message="blocked rollout",
+            effective=True,
+            push=False,
+            stop_on_error=True,
+            pending_diff_digests={},
+        )
 
-    monkeypatch.setattr(operations, "commit_and_deploy_all", _commit)
+    async def _execute_prepared(_resolved: object, _prepared: object, **_kwargs: object) -> dict[str, Any]:
+        nonlocal execution_calls
+        execution_calls += 1
+        return {}
+
+    monkeypatch.setattr(operations, "prepare_commit_and_deploy_all", _prepare)
+    monkeypatch.setattr(operations, "execute_prepared_commit_and_deploy_all", _execute_prepared)
     plan = await operations.plan_manifest_commit_deploy(
         "wave.yaml",
         apply_job_id="apply-job",
@@ -746,10 +767,9 @@ def _save_commit_deploy_receipt(state: ManifestStateStore, targets: list[str]) -
     return receipt
 
 
-def _inner_commit_plan(plan_sha256: str, *, blocked_reasons: list[str] | None = None) -> dict[str, Any]:
-    return {
-        "status": "planned",
-        "plan": {
+def _inner_commit_plan(plan_sha256: str, *, blocked_reasons: list[str] | None = None) -> operations.PreparedAllPlan:
+    return operations.PreparedAllPlan(
+        plan={
             "plan_sha256": plan_sha256,
             "blocked_reasons": blocked_reasons or [],
             "push_action": "noop",
@@ -757,7 +777,14 @@ def _inner_commit_plan(plan_sha256: str, *, blocked_reasons: list[str] | None = 
             "leader_commit": {"scope": "leader_level_files", "action": "commit", "file_count": 0, "files": []},
             "targets": [{"action": "commit_and_deploy", "target": {"product": "edge", "id": "fleet"}}],
         },
-    }
+        targets=[],
+        reviewed_leader_files={},
+        message="test",
+        effective=True,
+        push=False,
+        stop_on_error=True,
+        pending_diff_digests={},
+    )
 
 
 async def test_commit_deploy_abort_preflight_blocks_all_targets_without_mutating(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -766,6 +793,7 @@ async def test_commit_deploy_abort_preflight_blocks_all_targets_without_mutating
     state = ManifestStateStore()
     _save_commit_deploy_receipt(state, ["leader-a", "leader-b"])
     monkeypatch.setattr(operations, "load_config_manifest", lambda _path: loaded)
+    monkeypatch.setattr(operations, "connect_to_server", _stub_connect)
     drift_reasons: dict[str, list[str]] = {"leader-a": [], "leader-b": []}
 
     async def _drift(target_server: str, **_kwargs: object) -> list[str]:
@@ -776,13 +804,17 @@ async def test_commit_deploy_abort_preflight_blocks_all_targets_without_mutating
     inner_reasons: dict[str, list[str]] = {"leader-a": [], "leader-b": []}
     execution_calls = 0
 
-    async def _commit(server: str, *, dry_run: bool, **_kwargs: object) -> dict[str, Any]:
-        nonlocal execution_calls
-        if not dry_run:
-            execution_calls += 1
+    async def _prepare(resolved: Any, **_kwargs: object) -> operations.PreparedAllPlan:  # ruff: ignore[any-type]
+        server = str(resolved.server_name)
         return _inner_commit_plan(plan_hashes[server], blocked_reasons=inner_reasons[server])
 
-    monkeypatch.setattr(operations, "commit_and_deploy_all", _commit)
+    async def _execute_prepared(_resolved: object, _prepared: object, **_kwargs: object) -> dict[str, Any]:
+        nonlocal execution_calls
+        execution_calls += 1
+        return {}
+
+    monkeypatch.setattr(operations, "prepare_commit_and_deploy_all", _prepare)
+    monkeypatch.setattr(operations, "execute_prepared_commit_and_deploy_all", _execute_prepared)
     plan = await operations.plan_manifest_commit_deploy(
         "wave.yaml",
         apply_job_id="apply-job",
@@ -837,16 +869,20 @@ async def test_commit_deploy_blocks_malformed_or_missing_inner_plan_sha256(
     state = ManifestStateStore()
     _save_commit_deploy_receipt(state, ["leader-a", "leader-b"])
     monkeypatch.setattr(operations, "load_config_manifest", lambda _path: loaded)
+    monkeypatch.setattr(operations, "connect_to_server", _stub_connect)
     monkeypatch.setattr(operations, "_receipt_drift", AsyncMock(return_value=[]))
     execution_calls = 0
 
-    async def _commit(server: str, *, dry_run: bool, **_kwargs: object) -> dict[str, Any]:
-        nonlocal execution_calls
-        if not dry_run:
-            execution_calls += 1
-        return _inner_commit_plan(f"inner-{server}")
+    async def _prepare(resolved: Any, **_kwargs: object) -> operations.PreparedAllPlan:  # ruff: ignore[any-type]
+        return _inner_commit_plan(f"inner-{resolved.server_name}")
 
-    monkeypatch.setattr(operations, "commit_and_deploy_all", _commit)
+    async def _execute_prepared(_resolved: object, _prepared: object, **_kwargs: object) -> dict[str, Any]:
+        nonlocal execution_calls
+        execution_calls += 1
+        return {}
+
+    monkeypatch.setattr(operations, "prepare_commit_and_deploy_all", _prepare)
+    monkeypatch.setattr(operations, "execute_prepared_commit_and_deploy_all", _execute_prepared)
     stored_plan = {
         "operation": "commit_and_deploy_manifest",
         "manifest_path": "wave.yaml",
@@ -895,6 +931,7 @@ async def test_commit_deploy_planning_skips_hash_check_and_deduplicates_reasons_
     state = ManifestStateStore()
     _save_commit_deploy_receipt(state, ["leader-a"])
     monkeypatch.setattr(operations, "load_config_manifest", lambda _path: loaded)
+    monkeypatch.setattr(operations, "connect_to_server", _stub_connect)
     monkeypatch.setattr(
         operations,
         "_receipt_drift",
@@ -902,32 +939,30 @@ async def test_commit_deploy_planning_skips_hash_check_and_deduplicates_reasons_
     )
     captured_calls: list[dict[str, object]] = []
 
-    async def _commit(
-        server: str,
+    async def _prepare(
+        resolved: Any,  # ruff: ignore[any-type]
         *,
         message: str,
         product: str,
         effective: bool,
         push: bool,
         stop_on_error: bool,
-        dry_run: bool,
         groups: list[str],
-    ) -> dict[str, Any]:
+    ) -> operations.PreparedAllPlan:
         captured_calls.append(
             {
-                "server": server,
+                "server": resolved.server_name,
                 "message": message,
                 "product": product,
                 "effective": effective,
                 "push": push,
                 "stop_on_error": stop_on_error,
-                "dry_run": dry_run,
                 "groups": groups,
             }
         )
         return _inner_commit_plan("inner-a", blocked_reasons=["inner-reason", "shared-reason", "inner-reason"])
 
-    monkeypatch.setattr(operations, "commit_and_deploy_all", _commit)
+    monkeypatch.setattr(operations, "prepare_commit_and_deploy_all", _prepare)
     plan = await operations.plan_manifest_commit_deploy(
         "wave.yaml",
         apply_job_id="apply-job",
@@ -945,7 +980,6 @@ async def test_commit_deploy_planning_skips_hash_check_and_deduplicates_reasons_
             "effective": True,
             "push": True,
             "stop_on_error": True,
-            "dry_run": True,
             "groups": ["fleet"],
         }
     ]
@@ -1059,8 +1093,10 @@ async def test_write_target_skips_readback_for_noop_and_skipped_existing_only(
     monkeypatch.setattr(operations, "append_resource", _append)
     monkeypatch.setattr(
         operations,
-        "collect_group_git_diff",
-        AsyncMock(return_value={"pending_diff_sha256": "diff", "summary": {"paths_sha256": "paths", "file_count": 1}}),
+        "collect_group_pending_diffs",
+        AsyncMock(
+            return_value={"fleet": {"pending_diff_sha256": "diff", "summary": {"paths_sha256": "paths", "file_count": 1}}}
+        ),
     )
 
     detail = await operations._write_target("leader-a", loaded=loaded, source_snapshot=snapshot)
@@ -1233,20 +1269,27 @@ async def test_git_snapshot_and_manifest_status_bound_concurrency_in_order(monke
 
 async def test_receipt_diff_and_drift_reads_bound_concurrency_in_order(monkeypatch: pytest.MonkeyPatch) -> None:
     """Post-write receipt diff collection and receipt drift checks bound concurrent reads while preserving order."""
+    from snc_cribl_mcp.operations import version_control as vc  # ruff: ignore[import-outside-top-level]
+
     cap = operations._DEFAULT_READ_CONCURRENCY
     loaded, item_ids, group_ids, mapping_ids = _bounded_fixture_manifest()
     monkeypatch.setattr(operations, "connect_to_server", _stub_connect)
+    inventory = [vc.GroupTarget(product=vc.ProductsCore.EDGE, group_id=group_id, name=group_id) for group_id in group_ids]
+    monkeypatch.setattr(vc, "_list_targets", AsyncMock(return_value=inventory))
 
     diff_stats, diff_enter = _concurrency_tracker()
 
-    async def _collect_diff(_server: str, *, group: str, **_kwargs: object) -> dict[str, Any]:
-        await diff_enter(int(group.split("-")[1]))
+    async def _fetch_diff(_resolved: object, target: vc.GroupTarget, **_kwargs: object) -> dict[str, Any]:
+        await diff_enter(int(target.group_id.split("-")[1]))
         try:
-            return {"pending_diff_sha256": f"diff-{group}", "summary": {"paths_sha256": f"paths-{group}", "file_count": 0}}
+            return {
+                "sha256": f"diff-{target.group_id}",
+                "summary": {"paths_sha256": f"paths-{target.group_id}", "file_count": 0},
+            }
         finally:
             diff_stats["active"] -= 1
 
-    monkeypatch.setattr(operations, "collect_group_git_diff", _collect_diff)
+    monkeypatch.setattr(vc, "_fetch_diff", _fetch_diff)
     monkeypatch.setattr(
         operations,
         "_maybe_get_item",
@@ -1297,3 +1340,508 @@ async def test_receipt_diff_and_drift_reads_bound_concurrency_in_order(monkeypat
     drift_reasons = await operations._receipt_drift("leader-a", loaded=loaded, receipt_target=receipt_target)
     assert 1 < diff_stats["peak"] <= cap
     assert drift_reasons == [f"Group/fleet '{group_id}' changed after manifest replication." for group_id in group_ids]
+
+
+async def test_write_target_reuses_single_session_and_captures_per_group_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_write_target keeps one session open through receipt capture and isolates per-group diff failures."""
+    from snc_cribl_mcp.operations import version_control as vc  # ruff: ignore[import-outside-top-level]
+
+    manifest = ConfigManifest.model_construct(
+        schema_=1,
+        wave="receipt-errors",
+        source=ManifestSource.model_construct(server="golden.oak", product="edge"),
+        content=[
+            ManifestContent.model_construct(group="fleet-a", kind="destinations", items=["dest-a"]),
+            ManifestContent.model_construct(group="fleet-b", kind="destinations", items=["dest-b"]),
+            ManifestContent.model_construct(group="fleet-missing", kind="destinations", items=["dest-m"]),
+        ],
+        targets=["leader-a"],
+        options=ManifestOptions.model_construct(overwrite=True, append_routes=False, concurrency=2, on_drift="skip"),
+    )
+    loaded = LoadedConfigManifest.model_construct(
+        manifest=manifest,
+        path=Path("/safe/receipt-errors.yaml"),
+        relative_path="receipt-errors.yaml",
+        file_sha256="file",
+        manifest_sha256="manifest",
+    )
+    connect_calls = 0
+
+    @asynccontextmanager
+    async def _counted_connect(server: str) -> AsyncGenerator[SimpleNamespace]:
+        nonlocal connect_calls
+        connect_calls += 1
+        yield SimpleNamespace(
+            server_name=server,
+            client=SimpleNamespace(),
+            config=SimpleNamespace(timeout_ms=1000, base_url_str="https://cribl.example/api/v1"),
+            get_security=AsyncMock(return_value=SimpleNamespace()),
+        )
+
+    monkeypatch.setattr(operations, "connect_to_server", _counted_connect)
+    monkeypatch.setattr(
+        operations,
+        "_maybe_get_item",
+        AsyncMock(side_effect=lambda _t, _k, *, item_id, **_kw: {"id": item_id, "type": "devnull"}),
+    )
+    inventory = [
+        vc.GroupTarget(product=vc.ProductsCore.EDGE, group_id="fleet-a", name="fleet-a"),
+        vc.GroupTarget(product=vc.ProductsCore.EDGE, group_id="fleet-b", name="fleet-b"),
+    ]
+    monkeypatch.setattr(vc, "_list_targets", AsyncMock(return_value=inventory))
+
+    async def _flaky_diff(_resolved: object, target: vc.GroupTarget, **_kwargs: object) -> dict[str, Any]:
+        if target.group_id == "fleet-b":
+            msg = "group diff boom"
+            raise RuntimeError(msg)
+        return {"sha256": f"sha-{target.group_id}", "summary": {"paths_sha256": "p", "file_count": 1}}
+
+    monkeypatch.setattr(vc, "_fetch_diff", _flaky_diff)
+    snapshot = {
+        "groups": {"fleet-a": "fleet-a", "fleet-b": "fleet-b", "fleet-missing": "fleet-missing"},
+        "items": [
+            {
+                "group": gid,
+                "group_id": gid,
+                "kind": "destinations",
+                "item_id": iid,
+                "source_sha256": iid,
+                "item": {"id": iid, "type": "devnull"},
+            }
+            for gid, iid in (("fleet-a", "dest-a"), ("fleet-b", "dest-b"), ("fleet-missing", "dest-m"))
+        ],
+        "snapshot_sha256": "snap",
+    }
+
+    detail = await operations._write_target("leader-a", loaded=loaded, source_snapshot=snapshot)
+    assert connect_calls == 1
+    assert detail["status"] == "partial_failure"
+    assert detail["receipt_groups"]["fleet-a"] == {
+        "pending_diff_sha256": "sha-fleet-a",
+        "changed_paths_sha256": "p",
+        "file_count": 1,
+    }
+    assert "group diff boom" in detail["receipt_groups"]["fleet-b"]["error"]["message"]
+    assert "error" in detail["receipt_groups"]["fleet-missing"]
+
+
+def _fake_diff_entry(path: str, content: str) -> dict[str, Any]:
+    return {
+        "newName": path,
+        "addedLines": 1,
+        "deletedLines": 0,
+        "blocks": [{"lines": [{"content": content}]}],
+    }
+
+
+def _group_id_from_url(kwargs: dict[str, object]) -> str | None:
+    server_url = str(kwargs.get("server_url") or "")
+    return server_url.rsplit("/m/", maxsplit=1)[1] if "/m/" in server_url else None
+
+
+def _make_fake_leader_client(
+    group_ids: list[str],
+    *,
+    group_diffs: dict[str, str],
+    leader_files: dict[str, str] | None = None,
+    fleet_tags: dict[str, list[str]] | None = None,
+) -> SimpleNamespace:
+    """Build a minimal fake SDK client for multi-leader preflight and commit/deploy tests."""
+    from itertools import starmap  # ruff: ignore[import-outside-top-level]
+
+    committed: dict[str, str] = dict.fromkeys(group_ids, "commit-0")
+    deployed: dict[str, str] = dict.fromkeys(group_ids, "commit-0")
+    dirty: dict[str, bool] = dict.fromkeys(group_ids, True)
+    commits_made: list[str] = []
+    deploys_made: list[str] = []
+
+    def _group_item(group_id: str) -> dict[str, Any]:
+        return {
+            "id": group_id,
+            "name": group_id,
+            "configVersion": deployed[group_id],
+            "streamtags": (fleet_tags or {}).get(group_id, []),
+            "git": {"commit": committed[group_id], "localChanges": int(dirty[group_id])},
+        }
+
+    async def _list_groups(**_kwargs: object) -> SimpleNamespace:
+        return SimpleNamespace(count=len(group_ids), items=[_group_item(gid) for gid in group_ids])
+
+    async def _get_group(**kwargs: object) -> SimpleNamespace:
+        return SimpleNamespace(count=1, items=[_group_item(str(kwargs["id"]))])
+
+    async def _deploy_group(**kwargs: object) -> SimpleNamespace:
+        gid = str(kwargs["id"])
+        deployed[gid] = str(kwargs["version"])
+        deploys_made.append(gid)
+        return SimpleNamespace(count=1, items=[_group_item(gid)])
+
+    async def _status_get(**kwargs: object) -> SimpleNamespace:
+        gid = _group_id_from_url(kwargs)
+        modified = ([f"groups/{gid}/local/conf.yml"] if dirty[gid] else []) if gid else list(leader_files or {})
+        return SimpleNamespace(
+            count=1,
+            items=[{"modified": modified, "files": [], "conflicted": [], "ahead": 0, "behind": 0}],
+        )
+
+    async def _diff_get(**kwargs: object) -> SimpleNamespace:
+        gid = _group_id_from_url(kwargs)
+        if gid:
+            files = [_fake_diff_entry(f"groups/{gid}/local/conf.yml", group_diffs[gid])] if dirty[gid] else []
+        else:
+            files = list(starmap(_fake_diff_entry, (leader_files or {}).items()))
+        return SimpleNamespace(count=1, items=[{"diffJson": files}])
+
+    async def _commit_create(**kwargs: object) -> SimpleNamespace:
+        gid = _group_id_from_url(kwargs)
+        if gid:
+            dirty[gid] = False
+            committed[gid] = f"c-{gid}"
+            commits_made.append(gid)
+            return SimpleNamespace(count=1, items=[{"commit": f"c-{gid}"}])
+        commits_made.append("@leader")
+        return SimpleNamespace(count=1, items=[{"commit": "c-leader"}])
+
+    return SimpleNamespace(
+        groups=SimpleNamespace(
+            list_async=AsyncMock(side_effect=_list_groups),
+            get_async=AsyncMock(side_effect=_get_group),
+            deploy_async=AsyncMock(side_effect=_deploy_group),
+        ),
+        versions=SimpleNamespace(
+            statuses=SimpleNamespace(get_async=AsyncMock(side_effect=_status_get)),
+            commits=SimpleNamespace(
+                diff_async=AsyncMock(side_effect=_diff_get),
+                create_async=AsyncMock(side_effect=_commit_create),
+                push_async=AsyncMock(return_value=SimpleNamespace(count=1, items=["ok"])),
+            ),
+            info=SimpleNamespace(get_async=AsyncMock(return_value=SimpleNamespace(count=1, items=[{"remote": "origin"}]))),
+        ),
+        commits_made=commits_made,
+        deploys_made=deploys_made,
+    )
+
+
+async def _setup_multi_leader_rollout_env(
+    monkeypatch: pytest.MonkeyPatch,
+    leaders: list[str],
+    group_ids: list[str],
+) -> SimpleNamespace:
+    """Install a multi-leader rollout harness with connection, list, and plan-build counters."""
+    from snc_cribl_mcp.operations import version_control as vc  # ruff: ignore[import-outside-top-level]
+
+    loaded = LoadedConfigManifest.model_construct(
+        manifest=ConfigManifest.model_construct(
+            schema_=1,
+            wave="perf-regression",
+            source=ManifestSource.model_construct(server="source", product="edge"),
+            content=[ManifestContent.model_construct(group=gid, kind="destinations", items=["dest"]) for gid in group_ids],
+            targets=leaders,
+            options=ManifestOptions.model_construct(overwrite=True, append_routes=False, concurrency=4, on_drift="skip"),
+        ),
+        path=Path("/safe/perf.yaml"),
+        relative_path="perf.yaml",
+        file_sha256="file",
+        manifest_sha256="manifest",
+    )
+    monkeypatch.setattr(operations, "load_config_manifest", lambda _path: loaded)
+
+    def _build_clients() -> dict[str, SimpleNamespace]:
+        return {
+            leader: _make_fake_leader_client(group_ids, group_diffs={gid: f"+{leader}-{gid}" for gid in group_ids})
+            for leader in leaders
+        }
+
+    env = SimpleNamespace(
+        clients=_build_clients(),
+        connects=0,
+        active=0,
+        build_calls=0,
+        active_at_execute=[],
+    )
+
+    @asynccontextmanager
+    async def _connect(server: str) -> AsyncGenerator[SimpleNamespace]:
+        env.connects += 1
+        env.active += 1
+        try:
+            yield SimpleNamespace(
+                server_name=server,
+                config=SimpleNamespace(base_url_str="https://cribl.example/api/v1", timeout_ms=1000),
+                client=env.clients[server],
+            )
+        finally:
+            env.active -= 1
+
+    monkeypatch.setattr(operations, "connect_to_server", _connect)
+    monkeypatch.setattr(vc, "connect_to_server", _connect)
+
+    orig_build = vc._build_all_plan
+
+    async def _counted_build(*args: Any, **kwargs: Any) -> tuple[dict[str, Any], list[vc.GroupTarget], dict[str, str]]:  # ruff: ignore[any-type]
+        env.build_calls += 1
+        return await orig_build(*args, **kwargs)
+
+    monkeypatch.setattr(vc, "_build_all_plan", _counted_build)
+    orig_exec_prepared = operations.execute_prepared_commit_and_deploy_all
+
+    async def _wrapped_exec(resolved: Any, prepared: Any, **kwargs: Any) -> dict[str, Any]:  # ruff: ignore[any-type]
+        env.active_at_execute.append(env.active)
+        return await orig_exec_prepared(resolved, prepared, **kwargs)
+
+    monkeypatch.setattr(operations, "execute_prepared_commit_and_deploy_all", _wrapped_exec)
+
+    receipt_targets: dict[str, Any] = {}
+    for leader in leaders:
+        diffs = await vc.collect_group_pending_diffs(leader, product=vc.ProductsCore.EDGE, groups=group_ids)
+        receipt_targets[leader] = {
+            "status": "applied",
+            "groups": {gid: {"pending_diff_sha256": diffs[gid]["pending_diff_sha256"]} for gid in group_ids},
+        }
+    state = ManifestStateStore()
+    state.save_receipt(
+        receipt_sha256="receipt",
+        job_id="apply-job",
+        intent_sha256="intent",
+        manifest_path="perf.yaml",
+        created_at="now",
+        payload={
+            "receipt_sha256": "receipt",
+            "job_id": "apply-job",
+            "intent_sha256": "intent",
+            "manifest_path": "perf.yaml",
+            "manifest_sha256": "manifest",
+            "targets": receipt_targets,
+        },
+    )
+
+    def _reset(*, rebuild_clients: bool = False) -> None:
+        if rebuild_clients:
+            env.clients = _build_clients()
+        env.connects = 0
+        env.build_calls = 0
+        env.active_at_execute.clear()
+        for client in env.clients.values():
+            client.groups.list_async.reset_mock()
+
+    env.state = state
+    env.reset = _reset
+    return env
+
+
+async def test_multi_leader_rollout_call_count_regression_and_abort_barrier_close(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Multi-leader rollouts stay within O(T) connections, O(T) group listings, and T plan builds."""
+    leaders = [f"leader-{idx}" for idx in range(4)]
+    group_ids = [f"fleet-{idx:02d}" for idx in range(8)]
+    env = await _setup_multi_leader_rollout_env(monkeypatch, leaders, group_ids)
+
+    # 1. check_manifest_receipt_validity: 1 connection & 1 groups.list_async per Leader.
+    env.reset()
+    validity = await operations.check_manifest_receipt_validity(
+        "perf.yaml", apply_job_id="apply-job", apply_receipt_sha256=None, state_store=env.state
+    )
+    assert validity["status"] == "valid"
+    assert env.connects == len(leaders)
+    assert sum(client.groups.list_async.await_count for client in env.clients.values()) == len(leaders)
+
+    # 2. plan_manifest_commit_deploy: 1 connection, 1 groups.list_async, 1 _build_all_plan per Leader.
+    env.reset()
+    plan = await operations.plan_manifest_commit_deploy(
+        "perf.yaml",
+        apply_job_id="apply-job",
+        apply_receipt_sha256=None,
+        message="perf test",
+        push=False,
+        state_store=env.state,
+    )
+    assert plan["blocked_target_count"] == 0
+    assert env.connects == len(leaders)
+    assert env.build_calls == len(leaders)
+    assert sum(client.groups.list_async.await_count for client in env.clients.values()) == len(leaders)
+
+    # 3. execute_manifest_commit_deploy(on_drift="skip"): 1 connection & 1 _build_all_plan per Leader.
+    env.reset()
+    skip_res = await operations.execute_manifest_commit_deploy(
+        "perf.yaml",
+        expected_plan_sha256=str(plan["plan_sha256"]),
+        message="perf test",
+        push=False,
+        state_store=env.state,
+        job_context=_JobContext(job_id="skip-job"),  # ty: ignore[invalid-argument-type]
+        on_drift="skip",
+    )
+    assert skip_res["status"] == "completed"
+    assert env.connects == len(leaders)
+    assert env.build_calls == len(leaders)
+
+    # 4. execute_manifest_commit_deploy(on_drift="abort"): <= 2*T connections, T plan builds, closed across barrier.
+    env.reset(rebuild_clients=True)
+    abort_res = await operations.execute_manifest_commit_deploy(
+        "perf.yaml",
+        expected_plan_sha256=str(plan["plan_sha256"]),
+        message="perf test",
+        push=False,
+        state_store=env.state,
+        job_context=_JobContext(job_id="abort-job"),  # ty: ignore[invalid-argument-type]
+        on_drift="abort",
+    )
+    assert abort_res["status"] == "completed"
+    assert env.connects == 2 * len(leaders)
+    assert env.build_calls == len(leaders)
+    assert env.active == 0
+    assert all(count <= len(leaders) for count in env.active_at_execute)
+
+    # 5. Partial-receipt resume skips already-completed Leaders without reconnecting.
+    env.reset(rebuild_clients=True)
+    resumed = await operations.execute_manifest_commit_deploy(
+        "perf.yaml",
+        expected_plan_sha256=str(plan["plan_sha256"]),
+        message="perf test",
+        push=False,
+        state_store=env.state,
+        job_context=_JobContext(job_id="resume-job"),  # ty: ignore[invalid-argument-type]
+        on_drift="skip",
+        resume_details={
+            "leader-0": {"server": "leader-0", "status": "completed"},
+            "leader-1": {"server": "leader-1", "status": "completed"},
+        },
+    )
+    assert resumed["status"] == "completed"
+    assert env.connects == 2
+    assert env.build_calls == 2
+    assert not env.clients["leader-0"].commits_made
+    assert not env.clients["leader-1"].commits_made
+
+
+@pytest.mark.parametrize("drift_kind", ["group", "fleet", "leader_file"])
+@pytest.mark.parametrize("on_drift", ["abort", "skip"])
+async def test_receipt_drift_on_group_fleet_or_leader_file_blocks_abort_and_skips_only_drifted(
+    monkeypatch: pytest.MonkeyPatch,
+    drift_kind: str,
+    on_drift: operations.DriftPolicy,
+) -> None:
+    """Drift on a group, fleet, or Leader file aborts all Leaders under abort and skips only drifted under skip."""
+    from snc_cribl_mcp.models.edge_fleet import EdgeFleet  # ruff: ignore[import-outside-top-level]
+    from snc_cribl_mcp.operations import version_control as vc  # ruff: ignore[import-outside-top-level]
+
+    leaders = ["leader-a", "leader-b"]
+    group_ids = ["fleet-a"]
+    fleets = [EdgeFleet.model_validate({"id": "fleet-a", "streamtags": ["v1"]})] if drift_kind == "fleet" else []
+    fleet_mappings = ["map-1"] if drift_kind == "leader_file" else []
+    loaded = LoadedConfigManifest.model_construct(
+        manifest=ConfigManifest.model_construct(
+            schema_=1,
+            wave="drift-guard",
+            source=ManifestSource.model_construct(server="source", product="edge"),
+            fleets=fleets,
+            fleet_mappings=fleet_mappings,
+            content=[ManifestContent.model_construct(group="fleet-a", kind="destinations", items=["dest"])],
+            targets=leaders,
+            options=ManifestOptions.model_construct(overwrite=True, append_routes=False, concurrency=2, on_drift=on_drift),
+        ),
+        path=Path("/safe/drift.yaml"),
+        relative_path="drift.yaml",
+        file_sha256="file",
+        manifest_sha256="manifest",
+    )
+    monkeypatch.setattr(operations, "load_config_manifest", lambda _path: loaded)
+
+    leader_file_diffs = {
+        leader: {operations.edge.MAPPING_FILE: "+mapping-v1"} if drift_kind == "leader_file" else {} for leader in leaders
+    }
+    group_diffs = {leader: {"fleet-a": "+group-v1"} for leader in leaders}
+    fleet_tags = {leader: {"fleet-a": ["v1"]} for leader in leaders}
+    clients = {
+        leader: _make_fake_leader_client(
+            group_ids,
+            group_diffs=group_diffs[leader],
+            leader_files=leader_file_diffs[leader],
+            fleet_tags=fleet_tags[leader],
+        )
+        for leader in leaders
+    }
+
+    @asynccontextmanager
+    async def _connect(server: str) -> AsyncGenerator[SimpleNamespace]:
+        yield SimpleNamespace(
+            server_name=server,
+            config=SimpleNamespace(base_url_str="https://cribl.example/api/v1", timeout_ms=1000),
+            client=clients[server],
+        )
+
+    monkeypatch.setattr(operations, "connect_to_server", _connect)
+    monkeypatch.setattr(vc, "connect_to_server", _connect)
+    monkeypatch.setattr(operations.edge, "connect_to_server", _connect)
+
+    receipt_targets: dict[str, Any] = {}
+    for leader in leaders:
+        diffs = await vc.collect_group_pending_diffs(leader, product=vc.ProductsCore.EDGE, groups=group_ids)
+        receipt_targets[leader] = {
+            "status": "applied",
+            "groups": {"fleet-a": {"pending_diff_sha256": diffs["fleet-a"]["pending_diff_sha256"]}},
+            "fleets": await operations._fleet_receipt_snapshot(leader, loaded.manifest),
+            "leader": await operations.edge.leader_file_snapshot(leader, operations._manifest_leader_files(loaded.manifest)),
+        }
+    state = ManifestStateStore()
+    state.save_receipt(
+        receipt_sha256="receipt",
+        job_id="apply-job",
+        intent_sha256="intent",
+        manifest_path="drift.yaml",
+        created_at="now",
+        payload={
+            "receipt_sha256": "receipt",
+            "job_id": "apply-job",
+            "intent_sha256": "intent",
+            "manifest_path": "drift.yaml",
+            "manifest_sha256": "manifest",
+            "targets": receipt_targets,
+        },
+    )
+    plan = await operations.plan_manifest_commit_deploy(
+        "drift.yaml",
+        apply_job_id="apply-job",
+        apply_receipt_sha256=None,
+        message="drift check",
+        push=False,
+        state_store=state,
+    )
+    assert plan["blocked_target_count"] == 0
+
+    # Mutate only leader-a after planning.
+    if drift_kind == "group":
+        group_diffs["leader-a"]["fleet-a"] = "+group-v2-drifted"
+    elif drift_kind == "fleet":
+        fleet_tags["leader-a"]["fleet-a"] = ["v2-drifted"]
+    else:
+        leader_file_diffs["leader-a"][operations.edge.MAPPING_FILE] = "+mapping-v2-drifted"
+
+    context = _JobContext(job_id=f"drift-{drift_kind}-{on_drift}")
+    result = await operations.execute_manifest_commit_deploy(
+        "drift.yaml",
+        expected_plan_sha256=str(plan["plan_sha256"]),
+        message="drift check",
+        push=False,
+        state_store=state,
+        job_context=context,  # ty: ignore[invalid-argument-type]
+        on_drift=on_drift,
+    )
+    if on_drift == "abort":
+        assert result["status"] == "blocked"
+        assert context.details["leader-a"]["status"] == "blocked"
+        assert context.details["leader-b"]["status"] == "not_started_abort"
+        assert not clients["leader-a"].commits_made
+        assert not clients["leader-b"].commits_made
+        assert not clients["leader-a"].deploys_made
+        assert not clients["leader-b"].deploys_made
+    else:
+        assert result["status"] == "partial_skip"
+        assert context.details["leader-a"]["status"] == "skipped_drift"
+        assert context.details["leader-b"]["status"] == "completed"
+        assert not clients["leader-a"].commits_made
+        assert clients["leader-b"].commits_made
+        assert clients["leader-b"].deploys_made == ["fleet-a"]

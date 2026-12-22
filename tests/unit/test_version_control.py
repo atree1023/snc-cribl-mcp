@@ -379,6 +379,7 @@ def _install_harness(monkeypatch: pytest.MonkeyPatch, harness: _Harness) -> None
         yield cast("ResolvedControlPlane", resolved)
 
     monkeypatch.setattr(vc, "connect_to_server", _connect)
+    monkeypatch.setattr(manifest_ops, "connect_to_server", _connect)
 
 
 def test_group_target_helpers_and_serialization() -> None:
@@ -2997,3 +2998,113 @@ async def test_commit_and_deploy_all_batches_post_deploy_verification_with_bound
         for gid in target_ids
         if gid != "stream-03"
     )
+
+
+async def test_collect_group_pending_diffs_lists_once_skips_status_refresh_and_captures_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """collect_group_pending_diffs lists once, skips refresh/status, and captures per-group errors."""
+    groups = [
+        _group_payload(f"fleet-{idx}", product=ProductsCore.EDGE, local_changes=1, deployed="commit-0") for idx in range(4)
+    ]
+    harness = _Harness(*((ProductsCore.EDGE, item) for item in groups))
+    _install_harness(monkeypatch, harness)
+
+    expected = await vc.collect_group_git_diff("test", product=ProductsCore.EDGE, group="fleet-0", compare_to="head")
+    harness.client.groups.list_async.reset_mock()
+    harness.client.groups.get_async.reset_mock()
+    harness.client.versions.statuses.get_async.reset_mock()
+
+    batched = await vc.collect_group_pending_diffs(
+        "test",
+        product=ProductsCore.EDGE,
+        groups=["fleet-0", "fleet-1", "fleet-2", "fleet-3"],
+    )
+    assert list(batched) == ["fleet-0", "fleet-1", "fleet-2", "fleet-3"]
+    assert batched["fleet-0"]["pending_diff_sha256"] == expected["pending_diff_sha256"]
+    assert harness.client.groups.list_async.await_count == 1
+    assert harness.client.groups.get_async.await_count == 0
+    assert harness.client.versions.statuses.get_async.await_count == 0
+
+    orig_diff = harness.client.versions.commits.diff_async.side_effect
+
+    async def _flaky_diff(**kwargs: object) -> object:
+        if "/m/fleet-2" in str(kwargs.get("server_url", "")):
+            msg = "diff read failed"
+            raise RuntimeError(msg)
+        return await orig_diff(**kwargs)
+
+    harness.client.versions.commits.diff_async = AsyncMock(side_effect=_flaky_diff)
+    captured = await vc.collect_group_pending_diffs(
+        "test",
+        product=ProductsCore.EDGE,
+        groups=["fleet-0", "missing-fleet", "fleet-2"],
+        capture_errors=True,
+    )
+    assert list(captured) == ["fleet-0", "missing-fleet", "fleet-2"]
+    assert captured["fleet-0"]["pending_diff_sha256"] == expected["pending_diff_sha256"]
+    assert "error" in captured["missing-fleet"]
+    assert "diff read failed" in captured["fleet-2"]["error"]["message"]
+
+
+async def test_execute_prepared_commit_and_deploy_all_enforces_guards_without_rebuilding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """execute_prepared_commit_and_deploy_all enforces plan hash/blocked/push guards without rebuilding."""
+    harness = _Harness(
+        (ProductsCore.STREAM, _group_payload("default", product=ProductsCore.STREAM, local_changes=1, deployed="commit-0"))
+    )
+    _install_harness(monkeypatch, harness)
+
+    build_calls = 0
+    orig_build = vc._build_all_plan
+
+    async def _counted_build(*args: Any, **kwargs: Any) -> tuple[dict[str, Any], list[vc.GroupTarget], dict[str, str]]:  # ruff: ignore[any-type]
+        nonlocal build_calls
+        build_calls += 1
+        return await orig_build(*args, **kwargs)
+
+    monkeypatch.setattr(vc, "_build_all_plan", _counted_build)
+
+    async with vc.connect_to_server("test") as resolved:
+        prepared = await vc.prepare_commit_and_deploy_all(
+            resolved,
+            message="Prepared rollout",
+            product="stream",
+            push=False,
+        )
+        assert build_calls == 1
+        assert "default" in prepared.pending_diff_digests
+
+        with pytest.raises(ValueError, match="expected_plan_sha256 is required"):
+            await vc.execute_prepared_commit_and_deploy_all(resolved, prepared, expected_plan_sha256=None)
+
+        with pytest.raises(ValueError, match="reviewed plan is stale"):
+            await vc.execute_prepared_commit_and_deploy_all(resolved, prepared, expected_plan_sha256="wrong-hash")
+
+        blocked_prepared = vc.PreparedAllPlan(
+            plan={**prepared.plan, "blocked_reasons": ["blocked for test"]},
+            targets=prepared.targets,
+            reviewed_leader_files=prepared.reviewed_leader_files,
+            message=prepared.message,
+            effective=prepared.effective,
+            push=prepared.push,
+            stop_on_error=prepared.stop_on_error,
+            pending_diff_digests=prepared.pending_diff_digests,
+        )
+        with pytest.raises(ValueError, match="Deployment plan is blocked"):
+            await vc.execute_prepared_commit_and_deploy_all(
+                resolved,
+                blocked_prepared,
+                expected_plan_sha256=str(blocked_prepared.plan["plan_sha256"]),
+            )
+
+        result = await vc.execute_prepared_commit_and_deploy_all(
+            resolved,
+            prepared,
+            expected_plan_sha256=str(prepared.plan["plan_sha256"]),
+        )
+        assert build_calls == 1
+        assert result["status"] == "completed"
+        assert result["push"] == {"requested": False, "status": "not_requested"}
+        assert harness.client.versions.commits.push_async.await_count == 0

@@ -3,7 +3,6 @@
 import asyncio
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
-from itertools import starmap
 from typing import Any, Literal, Protocol, cast
 
 from cribl_control_plane.models.productscore import ProductsCore
@@ -33,6 +32,7 @@ from .sync import (
 )
 from .version_control import (
     GroupTarget,
+    PreparedAllPlan,
     _deployment_order,
     _fetch_diff,
     _global_status,
@@ -41,8 +41,9 @@ from .version_control import (
     _manifest_target_closure,
     _resolve_target_from_list,
     _target_status_snapshot,
-    collect_group_git_diff,
-    commit_and_deploy_all,
+    collect_group_pending_diffs,
+    execute_prepared_commit_and_deploy_all,
+    prepare_commit_and_deploy_all,
 )
 from .version_control_jobs import JobContext
 
@@ -397,7 +398,11 @@ async def _provisioning_git_preflight(
         receipt_guarded_groups=set(receipt_target.get("groups", {})) if receipt_target else None,
     )
     git["provisioning"] = guard
-    git["leader_files"] = await edge.leader_file_snapshot(target.server_name, _manifest_leader_files(manifest))
+    git["leader_files"] = await edge.leader_file_snapshot(
+        target.server_name,
+        _manifest_leader_files(manifest),
+        resolved=target,
+    )
     blocked.extend(
         f"Leader file '{filename}' already has pending changes."
         for filename, state in git["leader_files"].items()
@@ -518,13 +523,19 @@ async def _target_replication_plan(
     product = _product(manifest)
     plan_items: list[dict[str, Any]] = []
     blocked: list[str] = []
-    receipt_reasons = (
-        await _receipt_drift(target_server, loaded=loaded, receipt_target=receipt_target, allow_partial=True)
-        if receipt_target
-        else []
-    )
-    guarded_receipt = receipt_target if receipt_target and not receipt_reasons else None
     async with connect_to_server(target_server) as target:
+        receipt_reasons = (
+            await _receipt_drift(
+                target_server,
+                loaded=loaded,
+                receipt_target=receipt_target,
+                allow_partial=True,
+                resolved=target,
+            )
+            if receipt_target
+            else []
+        )
+        guarded_receipt = receipt_target if receipt_target and not receipt_reasons else None
         git, git_blocked = await _target_git_snapshot(
             target,
             product=product,
@@ -837,11 +848,19 @@ async def plan_config_manifest_replication(
     )
 
 
-async def _fleet_receipt_snapshot(target_server: str, manifest: ConfigManifest) -> dict[str, Any]:
+async def _fleet_receipt_snapshot(
+    target_server: str,
+    manifest: ConfigManifest,
+    *,
+    resolved: ResolvedControlPlane | None = None,
+) -> dict[str, Any]:
     """Guard declared fleet existence, settings and target-local deployment versions."""
     if not manifest.fleets:
         return {}
-    async with connect_to_server(target_server) as resolved:
+    if resolved is None:
+        async with connect_to_server(target_server) as active:
+            inventory = {str(item["id"]): item for item in await edge.fleet_inventory(active)}
+    else:
         inventory = {str(item["id"]): item for item in await edge.fleet_inventory(resolved)}
     states: dict[str, Any] = {}
     for fleet in manifest.fleets:
@@ -971,53 +990,52 @@ async def _write_target(  # ruff: ignore[complex-structure, too-many-branches, t
                     await progress_callback("failed", 1)
                 break
 
-    skipped = max(len(cast("list[SnapshotItem]", source_snapshot["items"])) - len(results), 0)
-    if skipped and progress_callback is not None:
-        await progress_callback("skipped", skipped)
+        skipped = max(len(cast("list[SnapshotItem]", source_snapshot["items"])) - len(results), 0)
+        if skipped and progress_callback is not None:
+            await progress_callback("skipped", skipped)
 
-    try:
-        receipt_fleets = await _fleet_receipt_snapshot(target_server, manifest)
-    except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - fail closed if ownership cannot be recorded
-        receipt_fleets = {"error": build_bounded_error_payload(exc)}
-    ordered_group_ids = sorted(set(cast("dict[str, str]", source_snapshot["groups"]).values()))
-
-    async def _read_receipt_group(group_id: str) -> tuple[str, dict[str, Any]]:
-        if receipt_fleets.get(group_id, {}).get("missing"):
-            return group_id, {"missing": True}
         try:
-            diff = await collect_group_git_diff(
+            receipt_fleets = await _fleet_receipt_snapshot(target_server, manifest, resolved=target)
+        except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - fail closed if ownership cannot be recorded
+            receipt_fleets = {"error": build_bounded_error_payload(exc)}
+        ordered_group_ids = sorted(set(cast("dict[str, str]", source_snapshot["groups"]).values()))
+        groups_to_diff = [group_id for group_id in ordered_group_ids if not receipt_fleets.get(group_id, {}).get("missing")]
+        group_diffs = await collect_group_pending_diffs(
+            target_server,
+            product=_product(manifest),
+            groups=groups_to_diff,
+            resolved=target,
+            capture_errors=True,
+        )
+        receipt_groups: dict[str, dict[str, Any]] = {}
+        for group_id in ordered_group_ids:
+            if receipt_fleets.get(group_id, {}).get("missing"):
+                receipt_groups[group_id] = {"missing": True}
+            elif "error" in group_diffs[group_id]:
+                receipt_groups[group_id] = {"error": group_diffs[group_id]["error"]}
+            else:
+                diff = group_diffs[group_id]
+                receipt_groups[group_id] = {
+                    "pending_diff_sha256": diff["pending_diff_sha256"],
+                    "changed_paths_sha256": diff["summary"]["paths_sha256"],
+                    "file_count": diff["summary"]["file_count"],
+                }
+
+        receipt_leader: dict[str, Any] = {}
+        try:
+            receipt_leader = await edge.leader_file_snapshot(
                 target_server,
-                product=_product(manifest),
-                group=group_id,
-                compare_to="head",
-                diff_line_limit=0,
+                _manifest_leader_files(manifest),
+                resolved=target,
             )
-        except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - a missing receipt guard makes this target unusable for deployment
-            return group_id, {"error": build_bounded_error_payload(exc)}
-        return group_id, {
-            "pending_diff_sha256": diff["pending_diff_sha256"],
-            "changed_paths_sha256": diff["summary"]["paths_sha256"],
-            "file_count": diff["summary"]["file_count"],
-        }
-
-    receipt_groups = dict(
-        await gather_bounded(
-            (_read_receipt_group(group_id) for group_id in ordered_group_ids),
-            max_concurrency=_DEFAULT_READ_CONCURRENCY,
-        )
-    )
-
-    receipt_leader: dict[str, Any] = {}
-    try:
-        receipt_leader = await edge.leader_file_snapshot(target_server, _manifest_leader_files(manifest))
-        mapping_written = any(
-            result["kind"] == "fleet_mappings" and result["action"] in {"created", "updated"} for result in results
-        )
-        if mapping_written and not receipt_leader[edge.MAPPING_FILE]["file_count"]:
-            msg = f"Mapping write produced no reviewable change to '{edge.MAPPING_FILE}'."
-            raise ValueError(msg)  # ruff: ignore[raise-within-try]
-    except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - an incomplete receipt must never authorize commits
-        receipt_leader = {"error": build_bounded_error_payload(exc)}
+            mapping_written = any(
+                result["kind"] == "fleet_mappings" and result["action"] in {"created", "updated"} for result in results
+            )
+            if mapping_written and not receipt_leader[edge.MAPPING_FILE]["file_count"]:
+                msg = f"Mapping write produced no reviewable change to '{edge.MAPPING_FILE}'."
+                raise ValueError(msg)  # ruff: ignore[raise-within-try]
+        except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - an incomplete receipt must never authorize commits
+            receipt_leader = {"error": build_bounded_error_payload(exc)}
     failed = sum(result["action"] == "failed" for result in results) + int("error" in receipt_leader)
     receipt_failed = sum("error" in value for value in receipt_groups.values()) + int("error" in receipt_fleets)
     return {
@@ -1415,12 +1433,80 @@ async def validate_config_manifest(
     }
 
 
-async def _receipt_drift(  # ruff: ignore[complex-structure]
+async def _receipt_drift_checks(
+    target_server: str,
+    *,
+    loaded: LoadedConfigManifest,
+    receipt_target: dict[str, Any],
+    allow_partial: bool,
+    resolved: ResolvedControlPlane | None,
+    prefetched_group_diffs: dict[str, str] | None,
+) -> list[str]:
+    """Run receipt drift checks, using ``resolved`` for any network reads needed."""
+    reasons: list[str] = []
+    groups = cast("dict[str, dict[str, Any]]", receipt_target.get("groups", {}))
+    expected_fleets = receipt_target.get("fleets", {})
+    need_fleets = bool(expected_fleets or (allow_partial and loaded.manifest.fleets))
+    if need_fleets:
+        current_fleets = await _fleet_receipt_snapshot(target_server, loaded.manifest, resolved=resolved)
+        reasons.extend(
+            f"Fleet '{fleet.id}' changed after replication or lacks an ownership guard."
+            for fleet in loaded.manifest.fleets
+            if current_fleets.get(fleet.id) != expected_fleets.get(fleet.id) or fleet.id not in groups
+        )
+
+    groups_to_fetch = [
+        group_id
+        for group_id, expected in groups.items()
+        if "error" not in expected
+        and not expected.get("missing")
+        and (prefetched_group_diffs is None or group_id not in prefetched_group_diffs)
+    ]
+    fetched_diffs = (
+        await collect_group_pending_diffs(
+            target_server,
+            product=_product(loaded.manifest),
+            groups=groups_to_fetch,
+            resolved=resolved,
+        )
+        if groups_to_fetch
+        else {}
+    )
+    for group_id, expected in groups.items():
+        if "error" in expected:
+            reasons.append(f"The apply receipt could not guard group/fleet '{group_id}'.")
+        elif expected.get("missing"):
+            if not allow_partial or expected_fleets.get(group_id) != {"missing": True}:
+                reasons.append(f"Group/fleet '{group_id}' is missing from the apply receipt.")
+        else:
+            current_sha256 = (
+                prefetched_group_diffs[group_id]
+                if prefetched_group_diffs is not None and group_id in prefetched_group_diffs
+                else fetched_diffs[group_id]["pending_diff_sha256"]
+            )
+            if current_sha256 != expected.get("pending_diff_sha256"):
+                reasons.append(f"Group/fleet '{group_id}' changed after manifest replication.")
+
+    files = _manifest_leader_files(loaded.manifest)
+    if files:
+        expected_leader = receipt_target.get("leader", {})
+        current_leader = await edge.leader_file_snapshot(target_server, files, resolved=resolved)
+        reasons.extend(
+            f"Leader file '{filename}' changed after manifest replication or lacks a receipt guard."
+            for filename in files
+            if current_leader.get(filename) != expected_leader.get(filename)
+        )
+    return reasons
+
+
+async def _receipt_drift(
     target_server: str,
     *,
     loaded: LoadedConfigManifest,
     receipt_target: dict[str, Any],
     allow_partial: bool = False,
+    resolved: ResolvedControlPlane | None = None,
+    prefetched_group_diffs: dict[str, str] | None = None,
 ) -> list[str]:
     """Verify current group diffs still exactly match an apply receipt."""
     reasons: list[str] = []
@@ -1435,46 +1521,41 @@ async def _receipt_drift(  # ruff: ignore[complex-structure]
         reasons.append("The apply receipt does not record this target as successfully applied.")
     if loaded.manifest.content and not groups:
         reasons.append("The apply receipt lacks group/fleet diff guards.")
+
     expected_fleets = receipt_target.get("fleets", {})
-    if expected_fleets or (allow_partial and loaded.manifest.fleets):
-        current_fleets = await _fleet_receipt_snapshot(target_server, loaded.manifest)
-        reasons.extend(
-            f"Fleet '{fleet.id}' changed after replication or lacks an ownership guard."
-            for fleet in loaded.manifest.fleets
-            if current_fleets.get(fleet.id) != expected_fleets.get(fleet.id) or fleet.id not in groups
+    need_network = bool(
+        expected_fleets
+        or (allow_partial and loaded.manifest.fleets)
+        or _manifest_leader_files(loaded.manifest)
+        or any(
+            "error" not in expected
+            and not expected.get("missing")
+            and (prefetched_group_diffs is None or group_id not in prefetched_group_diffs)
+            for group_id, expected in groups.items()
         )
-
-    async def _check_receipt_group(group_id: str, expected: dict[str, Any]) -> str | None:
-        if "error" in expected:
-            return f"The apply receipt could not guard group/fleet '{group_id}'."
-        if expected.get("missing"):
-            if not allow_partial or expected_fleets.get(group_id) != {"missing": True}:
-                return f"Group/fleet '{group_id}' is missing from the apply receipt."
-            return None
-        current = await collect_group_git_diff(
-            target_server,
-            product=_product(loaded.manifest),
-            group=group_id,
-            compare_to="head",
-            diff_line_limit=0,
-        )
-        if current["pending_diff_sha256"] != expected.get("pending_diff_sha256"):
-            return f"Group/fleet '{group_id}' changed after manifest replication."
-        return None
-
-    group_reasons = await gather_bounded(
-        starmap(_check_receipt_group, groups.items()),
-        max_concurrency=_DEFAULT_READ_CONCURRENCY,
     )
-    reasons.extend(reason for reason in group_reasons if reason is not None)
-    files = _manifest_leader_files(loaded.manifest)
-    if files:
-        expected_leader = receipt_target.get("leader", {})
-        current_leader = await edge.leader_file_snapshot(target_server, files)
+    if resolved is None and need_network:
+        async with connect_to_server(target_server) as active:
+            reasons.extend(
+                await _receipt_drift_checks(
+                    target_server,
+                    loaded=loaded,
+                    receipt_target=receipt_target,
+                    allow_partial=allow_partial,
+                    resolved=active,
+                    prefetched_group_diffs=prefetched_group_diffs,
+                )
+            )
+    else:
         reasons.extend(
-            f"Leader file '{filename}' changed after manifest replication or lacks a receipt guard."
-            for filename in files
-            if current_leader.get(filename) != expected_leader.get(filename)
+            await _receipt_drift_checks(
+                target_server,
+                loaded=loaded,
+                receipt_target=receipt_target,
+                allow_partial=allow_partial,
+                resolved=resolved,
+                prefetched_group_diffs=prefetched_group_diffs,
+            )
         )
     return reasons
 
@@ -1551,6 +1632,43 @@ async def check_manifest_receipt_validity(
 _UNSET_INNER_PLAN_SHA256 = object()
 
 
+async def _preflight_commit_deploy_resolved(
+    resolved: ResolvedControlPlane,
+    target: str,
+    *,
+    loaded: LoadedConfigManifest,
+    receipt_target: dict[str, Any],
+    message: str,
+    push: bool,
+    groups: list[str],
+    expected_inner_plan_sha256: object,
+) -> tuple[PreparedAllPlan, list[str]]:
+    """Build the inner plan and verify receipt drift on one active Leader session."""
+    prepared = await prepare_commit_and_deploy_all(
+        resolved,
+        message=message,
+        product=loaded.manifest.source.product,
+        effective=True,
+        push=push,
+        stop_on_error=True,
+        groups=groups,
+    )
+    blocked = list(
+        await _receipt_drift(
+            target,
+            loaded=loaded,
+            receipt_target=receipt_target,
+            resolved=resolved,
+            prefetched_group_diffs=prepared.pending_diff_digests,
+        )
+    )
+    inner_plan = prepared.plan
+    blocked.extend(cast("list[str]", inner_plan.get("blocked_reasons", [])))
+    if expected_inner_plan_sha256 is not _UNSET_INNER_PLAN_SHA256 and inner_plan["plan_sha256"] != expected_inner_plan_sha256:
+        blocked.append("The target commit/deploy plan changed after review.")
+    return prepared, list(dict.fromkeys(blocked))
+
+
 async def _preflight_commit_deploy_target(
     target: str,
     *,
@@ -1560,24 +1678,31 @@ async def _preflight_commit_deploy_target(
     push: bool,
     groups: list[str],
     expected_inner_plan_sha256: object = _UNSET_INNER_PLAN_SHA256,
-) -> tuple[dict[str, Any], list[str]]:
+    resolved: ResolvedControlPlane | None = None,
+) -> tuple[PreparedAllPlan, list[str]]:
     """Run receipt drift checks and dry-run commit/deploy planning for one target leader."""
-    blocked = list(await _receipt_drift(target, loaded=loaded, receipt_target=receipt_target))
-    inner = await commit_and_deploy_all(
+    if resolved is None:
+        async with connect_to_server(target) as active:
+            return await _preflight_commit_deploy_resolved(
+                active,
+                target,
+                loaded=loaded,
+                receipt_target=receipt_target,
+                message=message,
+                push=push,
+                groups=groups,
+                expected_inner_plan_sha256=expected_inner_plan_sha256,
+            )
+    return await _preflight_commit_deploy_resolved(
+        resolved,
         target,
+        loaded=loaded,
+        receipt_target=receipt_target,
         message=message,
-        product=loaded.manifest.source.product,
-        effective=True,
         push=push,
-        stop_on_error=True,
-        dry_run=True,
         groups=groups,
+        expected_inner_plan_sha256=expected_inner_plan_sha256,
     )
-    inner_plan = cast("dict[str, Any]", inner["plan"])
-    blocked.extend(cast("list[str]", inner_plan.get("blocked_reasons", [])))
-    if expected_inner_plan_sha256 is not _UNSET_INNER_PLAN_SHA256 and inner_plan["plan_sha256"] != expected_inner_plan_sha256:
-        blocked.append("The target commit/deploy plan changed after review.")
-    return inner_plan, list(dict.fromkeys(blocked))
 
 
 async def plan_manifest_commit_deploy(
@@ -1601,7 +1726,7 @@ async def plan_manifest_commit_deploy(
     effective_concurrency = resolve_manifest_concurrency(loaded.manifest, concurrency)
 
     async def _plan(target: str) -> dict[str, Any]:
-        inner_plan, blocked = await _preflight_commit_deploy_target(
+        prepared, blocked = await _preflight_commit_deploy_target(
             target,
             loaded=loaded,
             receipt_target=receipt_targets.get(target, {}),
@@ -1609,6 +1734,7 @@ async def plan_manifest_commit_deploy(
             push=push,
             groups=groups,
         )
+        inner_plan = prepared.plan
         body = {
             "server": target,
             "receipt_sha256": receipt["receipt_sha256"],
@@ -1679,6 +1805,34 @@ async def plan_manifest_commit_deploy(
     }
 
 
+async def _run_prepared_commit_deploy(
+    resolved: ResolvedControlPlane,
+    target: str,
+    prepared: PreparedAllPlan,
+    *,
+    push: bool,
+    progress_callback: Callable[[dict[str, Any]], Awaitable[None]],
+) -> dict[str, Any]:
+    """Execute a validated prepared plan on an active session and format the target detail."""
+    result = await execute_prepared_commit_and_deploy_all(
+        resolved,
+        prepared,
+        expected_plan_sha256=str(prepared.plan["plan_sha256"]),
+        progress_callback=progress_callback,
+    )
+    if not push and cast("dict[str, Any]", result.get("push", {})).get("requested") is True:
+        msg = "The inner workflow attempted a Git push even though push=false."
+        raise RuntimeError(msg)
+    return {
+        "server": target,
+        "status": "completed" if result["status"] == "completed" else result["status"],
+        "summary": result["summary"],
+        "push": result["push"],
+        "errors": result["errors"],
+        "leader_commit": result.get("leader_commit"),
+    }
+
+
 async def execute_manifest_commit_deploy(  # ruff: ignore[complex-structure, too-many-statements]
     manifest_path: str,
     *,
@@ -1727,6 +1881,7 @@ async def execute_manifest_commit_deploy(  # ruff: ignore[complex-structure, too
     }
     update_progress = _make_progress_updater(progress, job_context)
     job_context.update_progress(dict(progress))
+    prepared_plans: dict[str, PreparedAllPlan] = {}
 
     async def _execute(target: str) -> None:
         if prior.get(target, {}).get("status") == "completed":
@@ -1737,63 +1892,53 @@ async def execute_manifest_commit_deploy(  # ruff: ignore[complex-structure, too
                 await update_progress(running=1, current_server=target)
                 job_context.set_target_detail(target, {"server": target, "status": "running"})
                 fleet_completed = 0
-                try:
-                    inner_plan, blocked = await _preflight_commit_deploy_target(
-                        target,
-                        loaded=loaded,
-                        receipt_target=cast("dict[str, Any]", receipt["targets"].get(target, {})),
-                        message=message,
-                        push=push,
-                        groups=groups,
-                        expected_inner_plan_sha256=expected[target].get("inner_plan_sha256"),
+
+                async def _fleet_progress(fleet: dict[str, Any]) -> None:
+                    nonlocal fleet_completed
+                    fleet_status = str(fleet.get("status"))
+                    skipped = fleet_status.startswith("skipped") or fleet_status == "not_started"
+                    failed = fleet_status == "failed"
+                    fleet_completed += 1
+                    await update_progress(
+                        completed=1,
+                        skipped=int(skipped),
+                        failed=int(failed),
+                        current_server=target,
+                        current_product=fleet.get("product"),
+                        current_group=fleet.get("group"),
+                        current_phase=fleet.get("phase"),
                     )
-                    if blocked:
-                        if on_drift == "abort":
-                            detail = {"server": target, "status": "blocked", "blocked_reasons": blocked}
-                        else:
-                            detail = {"server": target, "status": "skipped_drift", "blocked_reasons": blocked}
-                        await update_progress(completed=fleet_counts[target], skipped=fleet_counts[target])
-                    else:
 
-                        async def _fleet_progress(fleet: dict[str, Any]) -> None:
-                            nonlocal fleet_completed
-                            fleet_status = str(fleet.get("status"))
-                            skipped = fleet_status.startswith("skipped") or fleet_status == "not_started"
-                            failed = fleet_status == "failed"
-                            fleet_completed += 1
-                            await update_progress(
-                                completed=1,
-                                skipped=int(skipped),
-                                failed=int(failed),
-                                current_server=target,
-                                current_product=fleet.get("product"),
-                                current_group=fleet.get("group"),
-                                current_phase=fleet.get("phase"),
+                try:
+                    async with connect_to_server(target) as resolved:
+                        prepared = prepared_plans.get(target)
+                        blocked: list[str] = []
+                        if prepared is None:
+                            prepared, blocked = await _preflight_commit_deploy_target(
+                                target,
+                                loaded=loaded,
+                                receipt_target=cast("dict[str, Any]", receipt["targets"].get(target, {})),
+                                message=message,
+                                push=push,
+                                groups=groups,
+                                expected_inner_plan_sha256=expected[target].get("inner_plan_sha256"),
+                                resolved=resolved,
                             )
-
-                        result = await commit_and_deploy_all(
-                            target,
-                            message=message,
-                            product=loaded.manifest.source.product,
-                            effective=True,
-                            push=push,
-                            stop_on_error=True,
-                            dry_run=False,
-                            expected_plan_sha256=str(inner_plan["plan_sha256"]),
-                            groups=groups,
-                            progress_callback=_fleet_progress,
-                        )
-                        if not push and cast("dict[str, Any]", result.get("push", {})).get("requested") is True:
-                            msg = "The inner workflow attempted a Git push even though push=false."
-                            raise RuntimeError(msg)  # ruff: ignore[raise-within-try]
-                        detail = {
-                            "server": target,
-                            "status": "completed" if result["status"] == "completed" else result["status"],
-                            "summary": result["summary"],
-                            "push": result["push"],
-                            "errors": result["errors"],
-                            "leader_commit": result.get("leader_commit"),
-                        }
+                        if blocked:
+                            detail = {
+                                "server": target,
+                                "status": "blocked" if on_drift == "abort" else "skipped_drift",
+                                "blocked_reasons": blocked,
+                            }
+                            await update_progress(completed=fleet_counts[target], skipped=fleet_counts[target])
+                        else:
+                            detail = await _run_prepared_commit_deploy(
+                                resolved,
+                                target,
+                                prepared,
+                                push=push,
+                                progress_callback=_fleet_progress,
+                            )
                 except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - preserve one leader failure without aborting peer leaders
                     detail = {"server": target, "status": "failed", "error": build_bounded_error_payload(exc)}
                     remaining = max(fleet_counts[target] - fleet_completed, 0)
@@ -1813,7 +1958,7 @@ async def execute_manifest_commit_deploy(  # ruff: ignore[complex-structure, too
     if on_drift == "abort":
         # Validate all receipt, Leader, and group/fleet guards before the first mutation.
         async def _abort_preflight(target: str) -> dict[str, Any]:
-            _, reasons = await _preflight_commit_deploy_target(
+            prepared, reasons = await _preflight_commit_deploy_target(
                 target,
                 loaded=loaded,
                 receipt_target=cast("dict[str, Any]", receipt["targets"].get(target, {})),
@@ -1822,6 +1967,8 @@ async def execute_manifest_commit_deploy(  # ruff: ignore[complex-structure, too
                 groups=groups,
                 expected_inner_plan_sha256=expected[target].get("inner_plan_sha256"),
             )
+            if not reasons:
+                prepared_plans[target] = prepared
             return {"server": target, "blocked_reasons": reasons}
 
         preflight = await _bounded_map(targets, concurrency=effective_concurrency, operation=_abort_preflight)
