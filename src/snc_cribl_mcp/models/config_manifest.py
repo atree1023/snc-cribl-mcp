@@ -1,13 +1,12 @@
 """Strict models and safe loading for multi-leader configuration manifests."""
 
 import hashlib
-from collections.abc import Iterable
+from collections import Counter
 from pathlib import Path
-from typing import Any, Literal, Self, cast
+from typing import TYPE_CHECKING, Any, Literal, Self, cast
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
-from yaml.events import AliasEvent, Event
 from yaml.nodes import MappingNode, Node
 
 from ..config import config_manifest_root, configured_server_names
@@ -32,36 +31,53 @@ _MAX_TARGETS = 100
 _MAX_ITEMS = 10_000
 
 
-class _UniqueKeyLoader(yaml.SafeLoader):
-    """Safe YAML loader that refuses duplicate mapping keys."""
+if TYPE_CHECKING:
+    from yaml import SafeLoader as _BaseYamlLoader
+else:
+    _BaseYamlLoader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
+
+class _NoAliasLoaderMixin:
+    """Mixin that rejects YAML aliases before constructing repeated or recursive nodes."""
+
+    constructed_objects: dict[Node, object]
+    recursive_objects: dict[Node, object]
+
+    def construct_object(
+        self,
+        node: Node,
+        deep: bool = False,  # ruff: ignore[boolean-annotated-positional-parameter, boolean-positional-parameter-default] - PyYAML callback signature
+    ) -> object:
+        """Reject YAML aliases before constructing repeated or recursive nodes."""
+        if node in self.constructed_objects or node in self.recursive_objects:
+            msg = "YAML aliases are not allowed in configuration manifests."
+            raise ValueError(msg)
+        return cast("yaml.SafeLoader", super()).construct_object(node, deep=deep)
+
+
+class _UniqueKeyLoader(_NoAliasLoaderMixin, _BaseYamlLoader):
+    """Safe YAML loader that refuses duplicate mapping keys and YAML aliases."""
 
 
 def _construct_unique_mapping(
-    loader: _UniqueKeyLoader,
+    loader: _NoAliasLoaderMixin,
     node: MappingNode,
     deep: bool = False,  # ruff: ignore[boolean-annotated-positional-parameter, boolean-positional-parameter-default] - PyYAML callback signature
 ) -> dict[object, object]:
     """Construct a mapping while rejecting keys that would otherwise be overwritten."""
-    loader.flatten_mapping(node)
     result: dict[object, object] = {}
     node_values = cast("list[tuple[Node, Node]]", node.value)
     for key_node, value_node in node_values:
-        key = cast(
-            "object",
-            loader.construct_object(key_node, deep=deep),
-        )
+        key = loader.construct_object(key_node, deep=deep)
         if key in result:
             msg = f"Duplicate YAML mapping key '{key}'."
             raise ValueError(msg)
-        result[key] = cast(
-            "object",
-            loader.construct_object(value_node, deep=deep),
-        )
+        result[key] = loader.construct_object(value_node, deep=deep)
     return result
 
 
 _UniqueKeyLoader.add_constructor(
-    yaml.SafeLoader.DEFAULT_MAPPING_TAG,
+    _BaseYamlLoader.DEFAULT_MAPPING_TAG,
     _construct_unique_mapping,
 )
 
@@ -91,7 +107,8 @@ def _non_empty(value: str) -> str:
 def _unique_strings(values: list[str], *, field_name: str) -> list[str]:
     """Normalize and require unique non-empty strings."""
     normalized = [_non_empty(value) for value in values]
-    duplicates = sorted({value for value in normalized if normalized.count(value) > 1})
+    counts = Counter(normalized)
+    duplicates = sorted(value for value, count in counts.items() if count > 1)
     if duplicates:
         msg = f"{field_name} contains duplicate values: {', '.join(duplicates)}."
         raise ValueError(msg)
@@ -191,8 +208,8 @@ class ConfigManifest(BaseModel):
         if unknown:
             msg = f"Manifest references unconfigured servers: {', '.join(unknown)}."
             raise ValueError(msg)
-        content_keys = [(entry.group, entry.kind) for entry in self.content]
-        duplicates = sorted({f"{group}/{kind}" for group, kind in content_keys if content_keys.count((group, kind)) > 1})
+        content_counts = Counter((entry.group, entry.kind) for entry in self.content)
+        duplicates = sorted(f"{group}/{kind}" for (group, kind), count in content_counts.items() if count > 1)
         if duplicates:
             msg = f"Manifest contains duplicate group/kind sections: {', '.join(duplicates)}."
             raise ValueError(msg)
@@ -283,13 +300,6 @@ def _parse_manifest_bytes(raw: bytes) -> ConfigManifest:
         msg = "Manifest must be UTF-8 encoded."
         raise ValueError(msg) from exc
     try:
-        events = cast(
-            "Iterable[Event]",
-            yaml.parse(text),
-        )
-        if any(isinstance(event, AliasEvent) for event in events):
-            msg = "YAML aliases are not allowed in configuration manifests."
-            raise ValueError(msg)
         parsed = cast("object", yaml.load(text, Loader=_UniqueKeyLoader))  # ruff: ignore[unsafe-yaml-load] - custom SafeLoader subclass
     except yaml.YAMLError as exc:
         msg = f"Invalid YAML manifest: {exc}."
