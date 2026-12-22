@@ -4,13 +4,15 @@ This module contains shared collection, serialization, pagination, and error
 handling helpers used across the Cribl operations modules.
 
 Collection Strategies:
-    - SDK Collection (collect_items_via_sdk): Use when the Cribl Control Plane
-      SDK exposes a list method that returns complete, lossless resource data.
-      The SDK handles request building, authentication, and response parsing.
+    - SDK / Adapter Collection (collect_items_via_sdk): Accepts either a native
+      Cribl Control Plane SDK list method (when it returns complete, lossless
+      resource data, such as ``client.collectors.list_async``) or a lossless
+      HTTP adapter (such as ``collect_connectors`` or ``collect_pipelines``)
+      matching the ``server_url`` and ``timeout_ms`` keyword signature.
     - HTTP Collection (collect_items_via_http): Use when no SDK list method
       exists for a resource endpoint or when generated SDK models/validation
-      omit or alter stored fields. Uses direct HTTP calls with explicit
-      authentication header management.
+      omit or alter stored fields and no shared adapter is used. Uses direct
+      HTTP calls with explicit authentication header management.
 """
 
 import asyncio
@@ -701,18 +703,22 @@ async def collect_items_via_sdk(
     single_response: bool = False,
     group_ids: Sequence[str] | None = None,
 ) -> ProductResult:
-    """Generic collector for resources accessible via SDK methods.
+    """Generic collector for resources fetched via SDK methods or lossless HTTP adapters.
 
     This function handles the common pattern of:
     1. Listing groups for a product (unless pre-fetched ``group_ids`` are supplied)
-    2. Iterating over groups and calling an SDK method for each (in parallel)
+    2. Iterating over groups and invoking ``list_method`` for each (in parallel)
     3. Building the result with proper error handling
 
     Args:
         coll_ctx: Collection context with client, product, timeout, ctx, and resource_type.
-        list_method: SDK method to call for each group (e.g., client.sources.list_async).
-            The method should return an object with optional `items` and `count` attributes.
-        single_response: Whether the method may return one serializable model instead of a counted response.
+        list_method: Async callable invoked per group with ``server_url`` and ``timeout_ms``
+            keyword arguments—either a native SDK list method (e.g.,
+            ``client.collectors.list_async``) or a lossless HTTP adapter (e.g.,
+            ``collect_connectors`` or ``collect_pipelines``). It should return an object
+            with optional ``items`` and ``count`` attributes (or a single serializable model
+            when ``single_response=True``).
+        single_response: Whether the callable may return one serializable model instead of a counted response.
         group_ids: Optional pre-discovered group IDs to reuse instead of calling ``list_groups_minimal``.
 
     Returns:
@@ -754,20 +760,24 @@ async def _collect_group_items_sdk(
     list_method: Callable[..., Awaitable[Any]],
     single_response: bool = False,
 ) -> GroupEntry:
-    """Collect items for a single group via SDK method.
+    """Collect items for a single group via an SDK method or lossless HTTP adapter.
 
     Args:
         coll_ctx: Collection context with client, product, timeout, ctx, and resource_type.
         group_id: The group identifier to collect items for.
-        list_method: SDK method to call (e.g., client.sources.list_async).
-        single_response: Whether the SDK method may return one serializable model.
+        list_method: Async callable accepting ``server_url`` and ``timeout_ms`` keyword
+            arguments, such as ``client.collectors.list_async``, ``collect_connectors``,
+            or ``collect_pipelines``.
+        single_response: Whether the callable may return one serializable model.
 
     Returns:
         Group entry dictionary with group_id, count, and items.
 
     Raises:
-        SDKValidationError: When the SDK cannot validate the API response.
-        RuntimeError: On API or network errors (except 404, which returns empty).
+        SDKValidationError: When the SDK or a lossless HTTP adapter raises
+            ``ResponseValidationError`` because the API response cannot be validated.
+        RuntimeError: On ``CriblControlPlaneError`` (from either the SDK or a lossless
+            HTTP adapter, except 404 which returns empty) or network errors.
 
     """
     try:
