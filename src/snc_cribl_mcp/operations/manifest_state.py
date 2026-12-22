@@ -1,5 +1,6 @@
 """Durable plans and apply receipts for configuration-manifest workflows."""
 
+import asyncio
 import json
 import sqlite3
 import threading
@@ -28,33 +29,40 @@ class ManifestStateStore:
         return cast("sqlite3.Connection", self._sqlite.ensure())
 
     def _initialize(self, connection: sqlite3.Connection) -> None:
-        """Create state tables when missing."""
-        with self._lock, connection:
-            connection.execute(
-                """
-                CREATE TABLE IF NOT EXISTS manifest_plans (
-                    plan_sha256 TEXT PRIMARY KEY,
-                    operation TEXT NOT NULL,
-                    intent_sha256 TEXT NOT NULL,
-                    manifest_path TEXT NOT NULL,
-                    created_at TEXT NOT NULL,
-                    payload_json TEXT NOT NULL
+        """Configure SQLite pragmas and create state tables and indexes when missing."""
+        with self._lock:
+            connection.execute("PRAGMA synchronous=NORMAL")
+            connection.execute("PRAGMA busy_timeout=5000")
+            with connection:
+                connection.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS manifest_plans (
+                        plan_sha256 TEXT PRIMARY KEY,
+                        operation TEXT NOT NULL,
+                        intent_sha256 TEXT NOT NULL,
+                        manifest_path TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        payload_json TEXT NOT NULL
+                    )
+                    """
                 )
-                """
-            )
-            connection.execute(
-                """
-                CREATE TABLE IF NOT EXISTS manifest_receipts (
-                    receipt_sha256 TEXT PRIMARY KEY,
-                    job_id TEXT NOT NULL,
-                    intent_sha256 TEXT NOT NULL,
-                    manifest_path TEXT NOT NULL,
-                    created_at TEXT NOT NULL,
-                    payload_json TEXT NOT NULL
+                connection.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS manifest_receipts (
+                        receipt_sha256 TEXT PRIMARY KEY,
+                        job_id TEXT NOT NULL,
+                        intent_sha256 TEXT NOT NULL,
+                        manifest_path TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        payload_json TEXT NOT NULL
+                    )
+                    """
                 )
-                """
-            )
-            connection.execute("CREATE UNIQUE INDEX IF NOT EXISTS manifest_receipts_job_id ON manifest_receipts(job_id)")
+                connection.execute("CREATE UNIQUE INDEX IF NOT EXISTS manifest_receipts_job_id ON manifest_receipts(job_id)")
+                connection.execute(
+                    "CREATE INDEX IF NOT EXISTS manifest_receipts_latest "
+                    "ON manifest_receipts(manifest_path, intent_sha256, created_at)"
+                )
 
     def close(self) -> None:
         """Close the SQLite connection and release its file handle."""
@@ -165,6 +173,68 @@ class ManifestStateStore:
                 ).fetchone()
                 description = f"manifest receipt for job '{job_id}'"
         return self._payload(row, description=description)
+
+    async def asave_plan(
+        self,
+        *,
+        plan_sha256: str,
+        operation: str,
+        intent_sha256: str,
+        manifest_path: str,
+        created_at: str,
+        payload: dict[str, Any],
+    ) -> None:
+        """Persist an immutable reviewed plan off the asyncio event loop."""
+        await asyncio.to_thread(
+            self.save_plan,
+            plan_sha256=plan_sha256,
+            operation=operation,
+            intent_sha256=intent_sha256,
+            manifest_path=manifest_path,
+            created_at=created_at,
+            payload=payload,
+        )
+
+    async def aget_plan(self, plan_sha256: str, *, operation: str | None = None) -> dict[str, Any]:
+        """Return a reviewed plan by digest off the asyncio event loop."""
+        return await asyncio.to_thread(self.get_plan, plan_sha256, operation=operation)
+
+    async def asave_receipt(
+        self,
+        *,
+        receipt_sha256: str,
+        job_id: str,
+        intent_sha256: str,
+        manifest_path: str,
+        created_at: str,
+        payload: dict[str, Any],
+    ) -> None:
+        """Persist an apply receipt off the asyncio event loop."""
+        await asyncio.to_thread(
+            self.save_receipt,
+            receipt_sha256=receipt_sha256,
+            job_id=job_id,
+            intent_sha256=intent_sha256,
+            manifest_path=manifest_path,
+            created_at=created_at,
+            payload=payload,
+        )
+
+    async def alatest_receipt(self, *, manifest_path: str, intent_sha256: str) -> dict[str, Any] | None:
+        """Find the latest apply for the same manifest and source snapshot off the event loop."""
+        return await asyncio.to_thread(
+            self.latest_receipt,
+            manifest_path=manifest_path,
+            intent_sha256=intent_sha256,
+        )
+
+    async def aget_receipt(self, *, receipt_sha256: str | None = None, job_id: str | None = None) -> dict[str, Any]:
+        """Return one apply receipt by digest or apply job id off the asyncio event loop."""
+        return await asyncio.to_thread(
+            self.get_receipt,
+            receipt_sha256=receipt_sha256,
+            job_id=job_id,
+        )
 
 
 __all__ = ["ManifestStateStore"]
