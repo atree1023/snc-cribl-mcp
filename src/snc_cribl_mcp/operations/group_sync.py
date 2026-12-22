@@ -1,12 +1,14 @@
 """Workflow helpers for replicating whole worker groups and Edge fleets."""
 
+import asyncio
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from typing import Any, Literal, cast
 
 from cribl_control_plane.models.productscore import ProductsCore
 
-from ..client.cribl_client import connect_to_server
+from ..client.cribl_client import ResolvedControlPlane, connect_server_pair
+from .common import gather_bounded
 from .resource_actions import ResourceKind
 from .sync import ResolvedGroupSelector, _resolve_group_selector, copy_resource_config, validate_resource_sync
 from .validation_errors import sanitize_exception_message
@@ -31,6 +33,8 @@ DEFAULT_GROUP_CONTENT_KINDS: tuple[GroupContentKind, ...] = (
     "routes",
 )
 
+_GROUP_VALIDATION_CONCURRENCY = 4
+
 
 def _coerce_content_kinds(kinds: Iterable[str] | None) -> tuple[GroupContentKind, ...]:
     """Validate requested group content kinds."""
@@ -45,12 +49,6 @@ def _coerce_content_kinds(kinds: Iterable[str] | None) -> tuple[GroupContentKind
             raise ValueError(msg)
         coerced.append(normalized)
     return tuple(dict.fromkeys(coerced))
-
-
-async def _resolve_group(server: str, selector: str, product: ProductsCore) -> ResolvedGroupSelector:
-    """Resolve a group selector once and retain its match metadata."""
-    async with connect_to_server(server) as resolved_server:
-        return await _resolve_group_selector(resolved_server, selector=selector, product=product)
 
 
 def _group_level_target_supported(source_group_id: str, target_group_id: str) -> bool:
@@ -85,6 +83,7 @@ async def _prepare_group_sync(
     source_server: str,
     target_server: str,
     *,
+    server_pair: tuple[ResolvedControlPlane, ResolvedControlPlane],
     product: ProductsCore,
     source_group: str,
     target_group: str | None,
@@ -92,16 +91,19 @@ async def _prepare_group_sync(
     include_group_settings: bool,
 ) -> _GroupSyncContext:
     """Resolve source/target group identifiers and validate requested content kinds."""
-    source = await _resolve_group(source_server, source_group, product)
-    effective_target_group = target_group or source.group_id
+    kinds = _coerce_content_kinds(content_kinds)
+    source_client, target_client = server_pair
     # Replication can create a missing target, so avoid requiring its existence
     # unless a separate selector needs checking for group-level compatibility.
-    target = (
-        await _resolve_group(target_server, target_group, product)
-        if target_group is not None and include_group_settings
-        else None
-    )
-    kinds = _coerce_content_kinds(content_kinds)
+    if target_group is not None and include_group_settings:
+        source, target = await asyncio.gather(
+            _resolve_group_selector(source_client, selector=source_group, product=product),
+            _resolve_group_selector(target_client, selector=target_group, product=product),
+        )
+    else:
+        source = await _resolve_group_selector(source_client, selector=source_group, product=product)
+        target = None
+    effective_target_group = target_group or source.group_id
     return _GroupSyncContext(
         source_server=source_server,
         target_server=target_server,
@@ -145,47 +147,61 @@ async def replicate_group_config(
     append_routes: bool = False,
 ) -> dict[str, Any]:
     """Replicate a worker group or Edge fleet plus its group-scoped content."""
-    context = await _prepare_group_sync(
-        source_server,
-        target_server,
-        product=product,
-        source_group=source_group,
-        target_group=target_group,
-        content_kinds=content_kinds,
-        include_group_settings=include_group_settings,
-    )
+    async with connect_server_pair(source_server, target_server) as server_pair:
+        _source_client, target_client = server_pair
+        context = await _prepare_group_sync(
+            source_server,
+            target_server,
+            server_pair=server_pair,
+            product=product,
+            source_group=source_group,
+            target_group=target_group,
+            content_kinds=content_kinds,
+            include_group_settings=include_group_settings,
+        )
 
-    group_result: dict[str, Any] | None = None
-    if context.include_group_settings:
-        if not _group_level_target_supported(context.source_group_id, context.target_group_id):
-            msg = (
-                "Copying group-level settings to a different target group id is not supported yet. "
-                "Use the same group id or set include_group_settings=false."
+        group_result: dict[str, Any] | None = None
+        if context.include_group_settings:
+            if not _group_level_target_supported(context.source_group_id, context.target_group_id):
+                msg = (
+                    "Copying group-level settings to a different target group id is not supported yet. "
+                    "Use the same group id or set include_group_settings=false."
+                )
+                raise ValueError(msg)
+            group_result = await copy_resource_config(
+                "groups",
+                source_server,
+                target_server,
+                product=product,
+                item_id=context.source_group_id,
+                overwrite=overwrite,
+                validate_after=validate_after,
+                _server_pair=server_pair,
             )
-            raise ValueError(msg)
-        group_result = await copy_resource_config(
-            "groups",
-            source_server,
-            target_server,
-            product=product,
-            item_id=context.source_group_id,
-            overwrite=overwrite,
-            validate_after=validate_after,
-        )
 
-    content_results: dict[str, dict[str, Any]] = {}
-    for kind in context.kinds:
-        content_results[kind] = await copy_resource_config(
-            cast("ResourceKind", kind),
-            source_server,
-            target_server,
-            product=product,
-            group_id=context.source_group_id,
-            target_group_id=context.target_group_selector,
-            overwrite=overwrite,
-            validate_after=validate_after,
-            append_routes=append_routes if kind == "routes" else False,
-        )
+        content_results: dict[str, dict[str, Any]] = {}
+        if context.kinds:
+            target = context.target or await _resolve_group_selector(
+                target_client,
+                selector=context.target_group_selector,
+                product=product,
+            )
+            context = replace(context, target=target)
+            resolved_groups = (context.source, target)
+            for kind in context.kinds:
+                content_results[kind] = await copy_resource_config(
+                    cast("ResourceKind", kind),
+                    source_server,
+                    target_server,
+                    product=product,
+                    group_id=context.source_group_id,
+                    target_group_id=context.target_group_selector,
+                    overwrite=overwrite,
+                    validate_after=validate_after,
+                    append_routes=append_routes if kind == "routes" else False,
+                    _resolved_groups=resolved_groups,
+                    _server_pair=server_pair,
+                )
 
     return {
         **_build_group_sync_response_header(context),
@@ -217,6 +233,76 @@ def _validation_error(context: _GroupSyncContext, kind: GroupContentKind, exc: E
     }
 
 
+async def _validate_group_settings_section(
+    context: _GroupSyncContext,
+    *,
+    server_pair: tuple[ResolvedControlPlane, ResolvedControlPlane],
+    include_payloads: bool,
+) -> dict[str, Any] | None:
+    """Validate group-level settings when enabled and supported."""
+    if not context.include_group_settings:
+        return None
+    if not _group_level_target_supported(context.source_group_id, context.target_group_id):
+        return {
+            "in_sync": False,
+            "error": "Group-level validation to a different target group id is not supported yet.",
+        }
+    return await validate_resource_sync(
+        "groups",
+        context.source_server,
+        context.target_server,
+        product=context.product,
+        item_id=context.source_group_id,
+        include_payloads=include_payloads,
+        _server_pair=server_pair,
+    )
+
+
+async def _validate_content_sections(
+    context: _GroupSyncContext,
+    *,
+    server_pair: tuple[ResolvedControlPlane, ResolvedControlPlane],
+    include_payloads: bool,
+) -> tuple[_GroupSyncContext, dict[str, dict[str, Any]]]:
+    """Resolve the target group once if needed and validate requested content kinds concurrently."""
+    if not context.kinds:
+        return context, {}
+    _source_client, target_client = server_pair
+    try:
+        target = context.target or await _resolve_group_selector(
+            target_client,
+            selector=context.target_group_selector,
+            product=context.product,
+        )
+    except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - one failed lookup affects every section
+        return context, {kind: _validation_error(context, kind, exc) for kind in context.kinds}
+
+    resolved_context = replace(context, target=target)
+    resolved_groups = (resolved_context.source, target)
+
+    async def _validate_one(kind: GroupContentKind) -> dict[str, Any]:
+        try:
+            return await validate_resource_sync(
+                cast("ResourceKind", kind),
+                resolved_context.source_server,
+                resolved_context.target_server,
+                product=resolved_context.product,
+                group_id=resolved_context.source_group_selector,
+                target_group_id=resolved_context.target_group_selector,
+                include_payloads=include_payloads,
+                _resolved_groups=resolved_groups,
+                _server_pair=server_pair,
+            )
+        except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - preserve successful sections
+            return _validation_error(resolved_context, kind, exc)
+
+    results = await gather_bounded(
+        (_validate_one(kind) for kind in resolved_context.kinds),
+        max_concurrency=_GROUP_VALIDATION_CONCURRENCY,
+    )
+    return resolved_context, dict(zip(resolved_context.kinds, results, strict=True))
+
+
 async def validate_group_config_sync(
     source_server: str,
     target_server: str,
@@ -229,55 +315,29 @@ async def validate_group_config_sync(
     include_payloads: bool = False,
 ) -> dict[str, Any]:
     """Validate a whole worker group or Edge fleet across leaders."""
-    context = await _prepare_group_sync(
-        source_server,
-        target_server,
-        product=product,
-        source_group=source_group,
-        target_group=target_group,
-        content_kinds=content_kinds,
-        include_group_settings=include_group_settings,
-    )
-
-    group_result: dict[str, Any] | None = None
-    if context.include_group_settings:
-        if not _group_level_target_supported(context.source_group_id, context.target_group_id):
-            group_result = {
-                "in_sync": False,
-                "error": "Group-level validation to a different target group id is not supported yet.",
-            }
-        else:
-            group_result = await validate_resource_sync(
-                "groups",
-                source_server,
-                target_server,
-                product=product,
-                item_id=context.source_group_id,
+    async with connect_server_pair(source_server, target_server) as server_pair:
+        context = await _prepare_group_sync(
+            source_server,
+            target_server,
+            server_pair=server_pair,
+            product=product,
+            source_group=source_group,
+            target_group=target_group,
+            content_kinds=content_kinds,
+            include_group_settings=include_group_settings,
+        )
+        group_result, (context, content_results) = await asyncio.gather(
+            _validate_group_settings_section(
+                context,
+                server_pair=server_pair,
                 include_payloads=include_payloads,
-            )
-
-    content_results: dict[str, dict[str, Any]] = {}
-    if context.kinds:
-        try:
-            target = context.target or await _resolve_group(target_server, context.target_group_selector, product)
-        except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - one failed lookup affects every section
-            content_results = {kind: _validation_error(context, kind, exc) for kind in context.kinds}
-        else:
-            context = replace(context, target=target)
-            for kind in context.kinds:
-                try:
-                    content_results[kind] = await validate_resource_sync(
-                        cast("ResourceKind", kind),
-                        source_server,
-                        target_server,
-                        product=product,
-                        group_id=source_group,
-                        target_group_id=context.target_group_selector,
-                        include_payloads=include_payloads,
-                        _resolved_groups=(context.source, target),
-                    )
-                except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - preserve successful sections
-                    content_results[kind] = _validation_error(context, kind, exc)
+            ),
+            _validate_content_sections(
+                context,
+                server_pair=server_pair,
+                include_payloads=include_payloads,
+            ),
+        )
 
     sections = list(([group_result] if group_result is not None else []) + list(content_results.values()))
     return {

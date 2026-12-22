@@ -5,7 +5,7 @@ import json
 import re
 import re._parser as re_parser  # ruff: ignore[import-private-name]  # ty: ignore[import-not-found]
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from typing import Any, Literal, cast
@@ -1234,6 +1234,7 @@ async def _open_sync_scope(
     exclude_item_regex: str | None,
     case_sensitive: bool,
     resolved_groups: tuple[ResolvedGroupSelector, ResolvedGroupSelector] | None = None,
+    server_pair: tuple[ResolvedControlPlane, ResolvedControlPlane] | None = None,
 ) -> AsyncGenerator[_SyncScopeContext]:
     """Resolve resource spec, item filters, server connections, and group selectors."""
     spec = get_resource_spec(kind)
@@ -1247,7 +1248,8 @@ async def _open_sync_scope(
         case_sensitive=case_sensitive,
     )
 
-    async with connect_server_pair(source_server, target_server) as (source, target):
+    pair_cm = nullcontext(server_pair) if server_pair is not None else connect_server_pair(source_server, target_server)
+    async with pair_cm as (source, target):
         source_group = None
         target_group = None
         resolved_source_group_id = group_id
@@ -1366,6 +1368,7 @@ async def validate_resource_sync(
     case_sensitive: bool = False,
     include_payloads: bool | Literal["different"] = False,
     _resolved_groups: tuple[ResolvedGroupSelector, ResolvedGroupSelector] | None = None,
+    _server_pair: tuple[ResolvedControlPlane, ResolvedControlPlane] | None = None,
 ) -> dict[str, Any]:
     """Validate whether two leaders are in sync for a resource scope."""
     async with _open_sync_scope(
@@ -1382,6 +1385,7 @@ async def validate_resource_sync(
         exclude_item_regex=exclude_item_regex,
         case_sensitive=case_sensitive,
         resolved_groups=_resolved_groups,
+        server_pair=_server_pair,
     ) as scope:
         if item_id is not None:
             source_item, target_item = await asyncio.gather(
@@ -1492,6 +1496,8 @@ async def copy_resource_config(  # ruff: ignore[complex-structure, too-many-bran
     append_routes: bool = False,
     dry_run: bool = False,
     expected_plan_sha256: str | None = None,
+    _resolved_groups: tuple[ResolvedGroupSelector, ResolvedGroupSelector] | None = None,
+    _server_pair: tuple[ResolvedControlPlane, ResolvedControlPlane] | None = None,
 ) -> dict[str, Any]:
     """Copy one or more configs from a source leader to a target leader.
 
@@ -1512,6 +1518,8 @@ async def copy_resource_config(  # ruff: ignore[complex-structure, too-many-bran
         exclude_item_pattern=exclude_item_pattern,
         exclude_item_regex=exclude_item_regex,
         case_sensitive=case_sensitive,
+        resolved_groups=_resolved_groups,
+        server_pair=_server_pair,
     ) as scope:
         target_items_by_id: dict[str, dict[str, Any]] = {}
         target_read_error: Exception | None = None

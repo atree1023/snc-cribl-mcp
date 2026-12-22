@@ -2225,3 +2225,52 @@ async def test_mcp_validate_resource_sync_rejects_deeply_nested_item_pattern_wit
             )
 
     connect_mock.assert_not_called()
+
+
+async def test_validate_and_copy_reuse_supplied_server_pair_and_resolved_groups(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Passing _server_pair and _resolved_groups should bypass connect_server_pair and group discovery."""
+    source_resolved = SimpleNamespace(server_name="source", config=SimpleNamespace(timeout_ms=1000), client="src-client")
+    target_resolved = SimpleNamespace(server_name="target", config=SimpleNamespace(timeout_ms=1000), client="dst-client")
+    server_pair = (source_resolved, target_resolved)
+    resolved_groups = (
+        sync_module.ResolvedGroupSelector(selector="src-group", group_id="default", matched_by="name"),
+        sync_module.ResolvedGroupSelector(selector="dst-group", group_id="default", matched_by="name"),
+    )
+
+    connect_mock = AsyncMock(side_effect=AssertionError("connect_server_pair should not be called"))
+    resolve_mock = AsyncMock(side_effect=AssertionError("_resolve_group_selector should not be called"))
+    list_mock = AsyncMock(return_value=[])
+    monkeypatch.setattr(sync_module, "connect_server_pair", connect_mock)
+    monkeypatch.setattr(sync_module, "_resolve_group_selector", resolve_mock)
+    monkeypatch.setattr(sync_module, "list_resource", list_mock)
+
+    val_result = await sync_module.validate_resource_sync(
+        "sources",
+        "source",
+        "target",
+        product=ProductsCore.STREAM,
+        group_id="src-group",
+        target_group_id="dst-group",
+        _resolved_groups=resolved_groups,
+        _server_pair=server_pair,  # ty: ignore[invalid-argument-type]
+    )
+    copy_result = await sync_module.copy_resource_config(
+        "sources",
+        "source",
+        "target",
+        product=ProductsCore.STREAM,
+        group_id="src-group",
+        target_group_id="dst-group",
+        _resolved_groups=resolved_groups,
+        _server_pair=server_pair,  # ty: ignore[invalid-argument-type]
+    )
+
+    assert val_result["in_sync"] is True
+    assert val_result["source_group"]["matched_by"] == "name"
+    assert copy_result["copied_count"] == 0
+    assert copy_result["target_group"]["matched_by"] == "name"
+    connect_mock.assert_not_called()
+    resolve_mock.assert_not_called()
+    assert list_mock.await_count == 4
