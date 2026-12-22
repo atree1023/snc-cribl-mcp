@@ -667,11 +667,18 @@ async def test_manifest_provisioning_failure_stops_dependencies(
     elif failure == "mapping_write":
         original_write = edge.write_leader_item
 
-        async def _write(resolved: ResolvedControlPlane, kind: str, item: dict[str, Any], *, overwrite: bool = True) -> str:
+        async def _write(
+            resolved: ResolvedControlPlane,
+            kind: str,
+            item: dict[str, Any],
+            *,
+            overwrite: bool = True,
+            fleet_index: dict[str, dict[str, Any]] | None = None,
+        ) -> str:
             if kind == "fleet_mappings":
                 msg = "mapping failed"
                 raise RuntimeError(msg)
-            return await original_write(resolved, kind, item, overwrite=overwrite)
+            return await original_write(resolved, kind, item, overwrite=overwrite, fleet_index=fleet_index)
 
         monkeypatch.setattr(edge, "write_leader_item", _write)
     else:
@@ -1323,3 +1330,85 @@ async def test_mapping_snapshot_requires_complete_evidence(leaders: dict[str, _E
         target.client.versions.commits.diff_async = AsyncMock(return_value=_Counted({"diffJson": files}))
     with pytest.raises((ValueError, RuntimeError), match=r"unavailable|complete"):
         await edge.leader_file_snapshot("target", [edge.MAPPING_FILE])
+
+
+async def test_write_leader_item_reuses_fleet_index_and_verifies_with_single_get(
+    leaders: dict[str, _EdgeHarness],
+) -> None:
+    """Passing fleet_index avoids full fleet_inventory calls and verifies creations via single-item get."""
+    target = leaders["target"]
+    fleet_index: dict[str, dict[str, Any]] = {}
+    fleets = [EdgeFleet(id="root-fleet").payload(), EdgeFleet(id="child-fleet", inherits="root-fleet").payload()]
+
+    async with edge.connect_to_server("target") as resolved:
+        actions = [await edge.write_leader_item(resolved, "fleets", item, fleet_index=fleet_index) for item in fleets]
+        repeat = [await edge.write_leader_item(resolved, "fleets", item, fleet_index=fleet_index) for item in fleets]
+
+    assert actions == ["created", "created"]
+    assert repeat == ["noop", "noop"]
+    assert set(fleet_index) == {"root-fleet", "child-fleet"}
+    target.client.groups.list_async.assert_not_awaited()
+    assert target.client.groups.get_async.await_count == 2
+    assert [call.kwargs["id"] for call in target.client.groups.get_async.await_args_list] == ["root-fleet", "child-fleet"]
+
+
+async def test_multi_fleet_manifest_plan_validate_and_write_reuse_inventory(
+    leaders: dict[str, _EdgeHarness],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Planning, validation, and fleet creation issue O(1) fleet_inventory calls instead of O(F)."""
+    fleets = [EdgeFleet(id="fleet-0"), *(EdgeFleet(id=f"fleet-{idx}", inherits="fleet-0") for idx in range(1, 6))]
+    manifest = ConfigManifest.model_construct(
+        schema_=1,
+        wave="multi-fleet",
+        source=ManifestSource(server="source", product="edge"),
+        targets=["target"],
+        fleets=fleets,
+        fleet_mappings=[],
+        content=[],
+    )
+    loaded = LoadedConfigManifest.model_construct(
+        manifest=manifest,
+        path=Path("/safe/multi-fleet.yaml"),
+        relative_path="multi-fleet.yaml",
+        file_sha256="file",
+        manifest_sha256="manifest",
+    )
+    monkeypatch.setattr(manifests, "load_config_manifest", lambda _path: loaded)
+
+    original_inventory = edge.fleet_inventory
+    inventory_calls = 0
+
+    async def _counted_inventory(resolved: ResolvedControlPlane) -> list[dict[str, Any]]:
+        nonlocal inventory_calls
+        inventory_calls += 1
+        return await original_inventory(resolved)
+
+    monkeypatch.setattr(edge, "fleet_inventory", _counted_inventory)
+    state = ManifestStateStore()
+
+    plan = await manifests.plan_config_manifest_replication("multi-fleet.yaml", state_store=state)
+    assert plan["targets"][0]["summary"]["create"] == 6
+    assert inventory_calls == 1
+
+    inventory_calls = 0
+    validation = await manifests.validate_config_manifest("multi-fleet.yaml", detail_scope="all")
+    assert validation["targets"][0]["summary"]["create"] == 6
+    assert inventory_calls == 1
+
+    inventory_calls = 0
+    verified_fleet_ids: list[str] = []
+    original_get_resource = edge.get_resource
+
+    async def _counted_get_resource(client: Any, kind: Any, *, item_id: str, **kwargs: Any) -> dict[str, Any]:  # ruff: ignore[any-type]
+        if kind == "groups":
+            verified_fleet_ids.append(item_id)
+        return await original_get_resource(client, kind, item_id=item_id, **kwargs)
+
+    monkeypatch.setattr(edge, "get_resource", _counted_get_resource)
+    snapshot = await manifests._source_snapshot(loaded)
+    monkeypatch.setattr(manifests, "_fleet_receipt_snapshot", AsyncMock(return_value={}))
+    detail = await manifests._write_target("target", loaded=loaded, source_snapshot=snapshot)
+    assert detail["summary"]["created"] == 6
+    assert inventory_calls == 1
+    assert verified_fleet_ids == ["fleet-0", "fleet-1", "fleet-2", "fleet-3", "fleet-4", "fleet-5"]

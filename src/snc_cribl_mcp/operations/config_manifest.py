@@ -3,6 +3,7 @@
 import asyncio
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
+from itertools import starmap
 from typing import Any, Literal, Protocol, cast
 
 from cribl_control_plane.models.productscore import ProductsCore
@@ -31,6 +32,7 @@ from .sync import (
     _semantic_change_summary,
 )
 from .version_control import (
+    GroupTarget,
     _deployment_order,
     _fetch_diff,
     _global_status,
@@ -121,6 +123,7 @@ _MAX_RESPONSE_DETAILS = 25
 _MAX_VALIDATION_DETAILS = 100
 _MAX_ACTION_ITEM_PREVIEW = 25
 _MAX_CONCURRENCY = 10
+_DEFAULT_READ_CONCURRENCY = 8
 
 
 def _now() -> str:
@@ -171,10 +174,22 @@ def _manifest_leader_files(manifest: ConfigManifest) -> list[str]:
     return edge.leader_files(fleets=bool(manifest.fleets), mappings=bool(manifest.fleet_mappings))
 
 
-async def _read_snapshot_item(target: ResolvedControlPlane, snapshot_item: SnapshotItem) -> dict[str, Any] | None:
+def _index_fleets(inventory: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Index a target Leader's Edge fleet inventory by fleet id."""
+    return {str(item["id"]): item for item in inventory}
+
+
+async def _read_snapshot_item(
+    target: ResolvedControlPlane,
+    snapshot_item: SnapshotItem,
+    *,
+    fleet_index: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any] | None:
     kind = str(snapshot_item["kind"])
     item_id = str(snapshot_item["item_id"])
     if kind == "fleets":
+        if fleet_index is not None:
+            return fleet_index.get(item_id)
         return next((item for item in await edge.fleet_inventory(target) if item["id"] == item_id), None)
     if kind == "fleet_mappings":
         return await edge.read_mapping(target, item_id)
@@ -201,34 +216,41 @@ async def _source_snapshot(loaded: LoadedConfigManifest) -> dict[str, Any]:
         id_order = {target.group_id: index for index, target in enumerate(deployment_order)}
         group_order = {selector: id_order[group_id] for selector, group_id in groups.items()}
 
-        for group, kind, item_ids in _ordered_content(manifest, group_order=group_order):
-            group_id = groups[group]
-            for item_id in item_ids:
-                item = await get_resource(
-                    source.client,
-                    kind,
-                    item_id=item_id,
-                    timeout_ms=source.config.timeout_ms,
-                    group_id=group_id,
-                    security=await source.get_security(),
-                    hydrate_lookup_content=kind == "lookups",
-                )
-                items.append(
-                    {
-                        "group": group,
-                        "group_id": group_id,
-                        "kind": kind,
-                        "item_id": item_id,
-                        "source_sha256": canonical_json_digest(_copy_plan_snapshot(kind, item)),
-                        "item": item,
-                    }
-                )
-        for ruleset_id in sorted(manifest.fleet_mappings):
+        async def _read_content(group: str, group_id: str, kind: ResourceKind, item_id: str) -> SnapshotItem:
+            item = await get_resource(
+                source.client,
+                kind,
+                item_id=item_id,
+                timeout_ms=source.config.timeout_ms,
+                group_id=group_id,
+                security=await source.get_security(),
+                hydrate_lookup_content=kind == "lookups",
+            )
+            return {
+                "group": group,
+                "group_id": group_id,
+                "kind": kind,
+                "item_id": item_id,
+                "source_sha256": canonical_json_digest(_copy_plan_snapshot(kind, item)),
+                "item": item,
+            }
+
+        async def _read_mapping(ruleset_id: str) -> SnapshotItem:
             mapping = await edge.read_mapping(source, ruleset_id)
             if mapping is None:
                 msg = f"Source fleet mapping ruleset '{ruleset_id}' does not exist."
                 raise ValueError(msg)
-            items.append(_leader_snapshot_item("fleet_mappings", mapping))
+            return _leader_snapshot_item("fleet_mappings", mapping)
+
+        read_tasks = [
+            *(
+                _read_content(group, groups[group], kind, item_id)
+                for group, kind, item_ids in _ordered_content(manifest, group_order=group_order)
+                for item_id in item_ids
+            ),
+            *(_read_mapping(ruleset_id) for ruleset_id in sorted(manifest.fleet_mappings)),
+        ]
+        items.extend(await gather_bounded(read_tasks, max_concurrency=_DEFAULT_READ_CONCURRENCY))
     groups.update({fleet.id: fleet.id for fleet in manifest.fleets})
     stable = [
         {key: value for key, value in item.items() if key != "item"}
@@ -250,6 +272,62 @@ def _intent(loaded: LoadedConfigManifest, source_snapshot: dict[str, Any]) -> di
     return {**body, "intent_sha256": canonical_json_digest(body)}
 
 
+def _group_git_state(
+    target: GroupTarget,
+    status: dict[str, Any],
+    pending: dict[str, Any],
+    *,
+    receipt_groups: dict[str, Any] | None,
+) -> tuple[dict[str, Any], list[str]]:
+    """Build one group's safety-relevant Git snapshot and preflight blockers."""
+    state = {
+        "group_id": target.group_id,
+        "clean": status["clean"],
+        "behind": status["behind"],
+        "conflict_count": status["conflict_count"],
+        "changed_paths_sha256": status["changed_paths_sha256"],
+        "pending_diff_sha256": pending["sha256"],
+        "incompatible_worker_count": target.incompatible_worker_count,
+    }
+    guarded = receipt_groups is not None and pending["sha256"] == receipt_groups.get(target.group_id, {}).get(
+        "pending_diff_sha256"
+    )
+    blocked: list[str] = []
+    if not status["clean"] and not guarded:
+        blocked.append(f"Group/fleet '{target.group_id}' has pending configuration changes.")
+    if receipt_groups is not None and not guarded:
+        blocked.append(f"Group/fleet '{target.group_id}' changed during receipt revalidation.")
+    if status["behind"]:
+        blocked.append(f"Group/fleet '{target.group_id}' is behind its configured Git remote.")
+    if status["conflict_count"]:
+        blocked.append(f"Group/fleet '{target.group_id}' contains Git conflicts.")
+    return state, blocked
+
+
+def _resolve_git_entries(
+    inventory: list[GroupTarget],
+    groups: dict[str, str],
+    *,
+    declared_fleets: set[str] | None,
+) -> tuple[list[tuple[str, str, str, GroupTarget | None]], list[GroupTarget]]:
+    """Classify manifest groups against target inventory in deterministic selector order."""
+    inventory_ids = {target.group_id for target in inventory}
+    declared = declared_fleets or set()
+    entries: list[tuple[str, str, str, GroupTarget | None]] = []
+    resolved_targets: list[GroupTarget] = []
+    for selector, expected_group_id in sorted(groups.items()):
+        if expected_group_id in declared and expected_group_id not in inventory_ids:
+            entries.append(("missing", selector, expected_group_id, None))
+            continue
+        target = _resolve_target_from_list(inventory, selector)
+        if target.group_id != expected_group_id:
+            entries.append(("mismatch", selector, expected_group_id, target))
+            continue
+        entries.append(("check", selector, expected_group_id, target))
+        resolved_targets.append(target)
+    return entries, resolved_targets
+
+
 async def _target_git_snapshot(
     resolved: ResolvedControlPlane,
     *,
@@ -260,44 +338,40 @@ async def _target_git_snapshot(
 ) -> tuple[dict[str, Any], list[str]]:
     """Return safety-relevant Git state and preflight blockers for manifest groups."""
     inventory = await _list_targets(resolved, (product,))
+    entries, resolved_targets = _resolve_git_entries(inventory, groups, declared_fleets=declared_fleets)
     git: dict[str, Any] = {}
     blocked: list[str] = []
-    for selector, expected_group_id in sorted(groups.items()):
-        if expected_group_id in (declared_fleets or set()) and not any(
-            target.group_id == expected_group_id for target in inventory
-        ):
+
+    read_semaphore = asyncio.Semaphore(_DEFAULT_READ_CONCURRENCY)
+
+    async def _read_group_git(target: GroupTarget) -> tuple[dict[str, Any], dict[str, Any]]:
+        status, pending = await gather_bounded(
+            (_group_status(resolved, target), _fetch_diff(resolved, target)),
+            semaphore=read_semaphore,
+        )
+        return status, pending
+
+    async def _read_leader_git() -> dict[str, Any]:
+        async with read_semaphore:
+            return await _global_status(resolved)
+
+    group_reads, leader = await asyncio.gather(
+        asyncio.gather(*(_read_group_git(target) for target in resolved_targets)),
+        _read_leader_git(),
+    )
+    read_iter = iter(group_reads)
+    for kind, selector, expected_group_id, target in entries:
+        if kind == "missing":
             git[selector] = {"group_id": expected_group_id, "missing": True}
-            continue
-        target = _resolve_target_from_list(inventory, selector)
-        if target.group_id != expected_group_id:
+        elif kind == "mismatch" and target is not None:
             blocked.append(
                 f"Group selector '{selector}' resolved to '{target.group_id}', but the source resolved to "
                 f"'{expected_group_id}'."
             )
-            continue
-        status = await _group_status(resolved, target)
-        pending = await _fetch_diff(resolved, target)
-        git[selector] = {
-            "group_id": target.group_id,
-            "clean": status["clean"],
-            "behind": status["behind"],
-            "conflict_count": status["conflict_count"],
-            "changed_paths_sha256": status["changed_paths_sha256"],
-            "pending_diff_sha256": pending["sha256"],
-            "incompatible_worker_count": target.incompatible_worker_count,
-        }
-        guarded = receipt_groups is not None and pending["sha256"] == receipt_groups.get(target.group_id, {}).get(
-            "pending_diff_sha256"
-        )
-        if not status["clean"] and not guarded:
-            blocked.append(f"Group/fleet '{target.group_id}' has pending configuration changes.")
-        if receipt_groups is not None and not guarded:
-            blocked.append(f"Group/fleet '{target.group_id}' changed during receipt revalidation.")
-        if status["behind"]:
-            blocked.append(f"Group/fleet '{target.group_id}' is behind its configured Git remote.")
-        if status["conflict_count"]:
-            blocked.append(f"Group/fleet '{target.group_id}' contains Git conflicts.")
-    leader = await _global_status(resolved)
+        elif target is not None:
+            status, pending = next(read_iter)
+            git[selector], group_blocked = _group_git_state(target, status, pending, receipt_groups=receipt_groups)
+            blocked.extend(group_blocked)
     if leader["conflict_count"]:
         blocked.append("The Leader Git working tree contains conflicts.")
     if leader["behind"]:
@@ -312,10 +386,10 @@ async def _provisioning_git_preflight(
     git: dict[str, Any],
     *,
     receipt_target: dict[str, Any] | None = None,
-) -> list[str]:
+) -> tuple[list[dict[str, Any]] | None, list[str]]:
     if not _manifest_leader_files(manifest):
-        return []
-    _, blocked, guard = await edge.provision_preflight(
+        return None, []
+    inventory, blocked, guard = await edge.provision_preflight(
         target,
         fleets=manifest.fleets,
         mappings=[entry["item"] for entry in snapshot["items"] if entry["kind"] == "fleet_mappings"],
@@ -335,7 +409,7 @@ async def _provisioning_git_preflight(
             for filename, state in git["leader_files"].items()
             if state != receipt_target.get("leader", {}).get(filename)
         )
-    return blocked
+    return inventory, blocked
 
 
 def _leader_plan_item(snapshot_item: SnapshotItem, target_item: dict[str, Any] | None, *, overwrite: bool) -> dict[str, Any]:
@@ -355,7 +429,84 @@ def _leader_plan_item(snapshot_item: SnapshotItem, target_item: dict[str, Any] |
     }
 
 
-async def _target_replication_plan(  # ruff: ignore[complex-structure, too-many-branches]
+async def _plan_snapshot_item(
+    target: ResolvedControlPlane,
+    snapshot_item: SnapshotItem,
+    *,
+    manifest: ConfigManifest,
+    missing_groups: set[str],
+    fleet_index: dict[str, dict[str, Any]] | None,
+) -> tuple[dict[str, Any], str | None]:
+    """Inspect one snapshot item on a target Leader and return its plan row plus optional blocker."""
+    group_id = str(snapshot_item["group_id"])
+    kind = cast("ResourceKind", snapshot_item["kind"])
+    item_id = str(snapshot_item["item_id"])
+    source_item = cast("dict[str, Any]", snapshot_item["item"])
+    try:
+        if str(snapshot_item["kind"]) in edge.LEADER_KINDS:
+            target_item = (
+                await _read_snapshot_item(target, snapshot_item, fleet_index=fleet_index)
+                if fleet_index is not None
+                else await _read_snapshot_item(target, snapshot_item)
+            )
+            return _leader_plan_item(snapshot_item, target_item, overwrite=manifest.options.overwrite), None
+        target_item = (
+            None
+            if group_id in missing_groups
+            else (
+                await _read_snapshot_item(target, snapshot_item, fleet_index=fleet_index)
+                if fleet_index is not None
+                else await _read_snapshot_item(target, snapshot_item)
+            )
+        )
+        if group_id in missing_groups and kind == "routes":
+            target_item = cast("dict[str, Any]", {"id": item_id, "routes": [], "comments": [], "groups": {}})
+        spec = get_resource_spec(kind)
+        reason: str | None = None
+        if target_item is None:
+            if spec.supports("create"):
+                action = "create"
+            else:
+                action = "unsupported"
+                reason = f"{group_id}/{kind}/{item_id} is missing and cannot be created."
+        elif not manifest.options.overwrite:
+            action = "skip_existing"
+        elif kind == "routes" and manifest.options.append_routes:
+            action = "append"
+        else:
+            comparison = _compare_items(kind, item_id, source_item, target_item)
+            action = "noop" if comparison["status"] == "in_sync" else "update"
+        plan_item: dict[str, Any] = {
+            "group": snapshot_item["group"],
+            "group_id": group_id,
+            "kind": kind,
+            "item_id": item_id,
+            "action": action,
+            "source_sha256": snapshot_item["source_sha256"],
+            "target_sha256": (
+                canonical_json_digest(_copy_plan_snapshot(kind, target_item)) if target_item is not None else None
+            ),
+        }
+        if action == "update" and target_item is not None:
+            plan_item["semantic_changes"] = _semantic_change_summary(kind, source_item, target_item)
+    except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - retain per-item planning failures
+        return (
+            {
+                "group": snapshot_item["group"],
+                "group_id": group_id,
+                "kind": kind,
+                "item_id": item_id,
+                "action": "failed",
+                "source_sha256": snapshot_item["source_sha256"],
+                "error": build_bounded_error_payload(exc),
+            },
+            f"Could not inspect {group_id}/{kind}/{item_id}: {exc}",
+        )
+    else:
+        return plan_item, reason
+
+
+async def _target_replication_plan(
     target_server: str,
     *,
     loaded: LoadedConfigManifest,
@@ -382,68 +533,39 @@ async def _target_replication_plan(  # ruff: ignore[complex-structure, too-many-
             **({"declared_fleets": {fleet.id for fleet in manifest.fleets}} if manifest.fleets else {}),
         )
         blocked.extend(git_blocked)
-        blocked.extend(
-            await _provisioning_git_preflight(target, manifest, source_snapshot, git, receipt_target=guarded_receipt)
+        preflight_inventory, preflight_blocked = await _provisioning_git_preflight(
+            target, manifest, source_snapshot, git, receipt_target=guarded_receipt
         )
+        blocked.extend(preflight_blocked)
         if receipt_target:
             git["receipt_guard"] = {"matched": guarded_receipt is not None, "reasons": receipt_reasons}
             if blocked:
                 blocked.extend(receipt_reasons)
         missing_groups = {state["group_id"] for state in git["groups"].values() if state.get("missing")}
-        for snapshot_item in cast("list[SnapshotItem]", source_snapshot["items"]):
-            group_id = str(snapshot_item["group_id"])
-            kind = cast("ResourceKind", snapshot_item["kind"])
-            item_id = str(snapshot_item["item_id"])
-            source_item = cast("dict[str, Any]", snapshot_item["item"])
-            try:
-                if str(snapshot_item["kind"]) in edge.LEADER_KINDS:
-                    target_item = await _read_snapshot_item(target, snapshot_item)
-                    plan_items.append(_leader_plan_item(snapshot_item, target_item, overwrite=manifest.options.overwrite))
-                    continue
-                target_item = None if group_id in missing_groups else await _read_snapshot_item(target, snapshot_item)
-                if group_id in missing_groups and kind == "routes":
-                    target_item = cast("dict[str, Any]", {"id": item_id, "routes": [], "comments": [], "groups": {}})
-                spec = get_resource_spec(kind)
-                if target_item is None:
-                    if spec.supports("create"):
-                        action = "create"
-                    else:
-                        action = "unsupported"
-                        blocked.append(f"{group_id}/{kind}/{item_id} is missing and cannot be created.")
-                elif not manifest.options.overwrite:
-                    action = "skip_existing"
-                elif kind == "routes" and manifest.options.append_routes:
-                    action = "append"
-                else:
-                    comparison = _compare_items(kind, item_id, source_item, target_item)
-                    action = "noop" if comparison["status"] == "in_sync" else "update"
-                plan_item: dict[str, Any] = {
-                    "group": snapshot_item["group"],
-                    "group_id": group_id,
-                    "kind": kind,
-                    "item_id": item_id,
-                    "action": action,
-                    "source_sha256": snapshot_item["source_sha256"],
-                    "target_sha256": (
-                        canonical_json_digest(_copy_plan_snapshot(kind, target_item)) if target_item is not None else None
-                    ),
-                }
-                if action == "update" and target_item is not None:
-                    plan_item["semantic_changes"] = _semantic_change_summary(kind, source_item, target_item)
-                plan_items.append(plan_item)
-            except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - retain per-item planning failures
-                blocked.append(f"Could not inspect {group_id}/{kind}/{item_id}: {exc}")
-                plan_items.append(
-                    {
-                        "group": snapshot_item["group"],
-                        "group_id": group_id,
-                        "kind": kind,
-                        "item_id": item_id,
-                        "action": "failed",
-                        "source_sha256": snapshot_item["source_sha256"],
-                        "error": build_bounded_error_payload(exc),
-                    }
+        snapshot_items = cast("list[SnapshotItem]", source_snapshot["items"])
+        fleet_index: dict[str, dict[str, Any]] | None = None
+        if preflight_inventory is not None:
+            fleet_index = _index_fleets(preflight_inventory)
+        elif any(str(item["kind"]) == "fleets" for item in snapshot_items):
+            fleet_index = _index_fleets(await edge.fleet_inventory(target))
+
+        inspected = await gather_bounded(
+            (
+                _plan_snapshot_item(
+                    target,
+                    snapshot_item,
+                    manifest=manifest,
+                    missing_groups=missing_groups,
+                    fleet_index=fleet_index,
                 )
+                for snapshot_item in snapshot_items
+            ),
+            max_concurrency=_DEFAULT_READ_CONCURRENCY,
+        )
+        for plan_item, reason in inspected:
+            if reason is not None:
+                blocked.append(reason)
+            plan_items.append(plan_item)
 
     digest_body = {"server": target_server, "git": git, "items": plan_items, "blocked_reasons": blocked}
     return {**digest_body, "target_plan_sha256": canonical_json_digest(digest_body)}
@@ -504,12 +626,20 @@ async def collect_manifest_git_status(
             targets = (
                 _manifest_target_closure(_deployment_order(inventory), [item.group_id for item in selected]) if selected else []
             )
-            for item in targets:
+
+            async def _read_target_status(item: GroupTarget) -> dict[str, Any]:
                 try:
                     status = await _group_status(resolved, item)
-                    results.append({"target": _target_status_snapshot(item, status), "status": "ok", "git": status})
                 except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - preserve other groups and Leaders
-                    results.append({"target": item.as_dict(), "status": "error", "error": build_bounded_error_payload(exc)})
+                    return {"target": item.as_dict(), "status": "error", "error": build_bounded_error_payload(exc)}
+                return {"target": _target_status_snapshot(item, status), "status": "ok", "git": status}
+
+            results.extend(
+                await gather_bounded(
+                    (_read_target_status(item) for item in targets),
+                    max_concurrency=_DEFAULT_READ_CONCURRENCY,
+                )
+            )
             return {
                 "server": server,
                 "status": "partial_failure" if any(row["status"] == "error" for row in results) else "ok",
@@ -741,6 +871,7 @@ async def _write_target(  # ruff: ignore[complex-structure, too-many-branches, t
     results: list[dict[str, Any]] = []
     created_fleets: set[str] = set(receipt_target.get("created_fleets", [])) if receipt_target else set()
     async with connect_to_server(target_server) as target:
+        fleet_index: dict[str, dict[str, Any]] | None = None
         for snapshot_item in cast("list[SnapshotItem]", source_snapshot["items"]):
             kind = cast("ResourceKind", snapshot_item["kind"])
             item_id = str(snapshot_item["item_id"])
@@ -748,7 +879,15 @@ async def _write_target(  # ruff: ignore[complex-structure, too-many-branches, t
             source_item = cast("dict[str, Any]", snapshot_item["item"])
             try:
                 if str(snapshot_item["kind"]) in edge.LEADER_KINDS:
-                    action = await edge.write_leader_item(target, kind, source_item, overwrite=manifest.options.overwrite)
+                    if str(kind) == "fleets" and fleet_index is None:
+                        fleet_index = _index_fleets(await edge.fleet_inventory(target))
+                    action = await edge.write_leader_item(
+                        target,
+                        kind,
+                        source_item,
+                        overwrite=manifest.options.overwrite,
+                        fleet_index=fleet_index if str(kind) == "fleets" else None,
+                    )
                     if str(kind) == "fleets" and action == "created":
                         created_fleets.add(item_id)
                     results.append({"group_id": group_id, "kind": kind, "item_id": item_id, "action": action})
@@ -801,20 +940,20 @@ async def _write_target(  # ruff: ignore[complex-structure, too-many-branches, t
                         security=await target.get_security(),
                     )
                     action = "updated"
-                persisted = await _maybe_get_item(
-                    target,
-                    kind,
-                    item_id=item_id,
-                    group_id=group_id,
-                    hydrate_lookup_content=kind == "lookups",
-                )
-                in_sync = (
-                    action in {"appended", "skipped_existing"}
-                    or _compare_items(kind, item_id, source_item, persisted)["status"] == "in_sync"
-                )
-                if not in_sync:
-                    msg = "Post-write validation did not match the reviewed source snapshot."
-                    raise RuntimeError(msg)  # ruff: ignore[raise-within-try]
+                if action not in {"noop", "skipped_existing"}:
+                    persisted = await _maybe_get_item(
+                        target,
+                        kind,
+                        item_id=item_id,
+                        group_id=group_id,
+                        hydrate_lookup_content=kind == "lookups",
+                    )
+                    in_sync = (
+                        action == "appended" or _compare_items(kind, item_id, source_item, persisted)["status"] == "in_sync"
+                    )
+                    if not in_sync:
+                        msg = "Post-write validation did not match the reviewed source snapshot."
+                        raise RuntimeError(msg)  # ruff: ignore[raise-within-try]
                 results.append({"group_id": group_id, "kind": kind, "item_id": item_id, "action": action})
                 if progress_callback is not None:
                     await progress_callback(action, 1)
@@ -836,15 +975,15 @@ async def _write_target(  # ruff: ignore[complex-structure, too-many-branches, t
     if skipped and progress_callback is not None:
         await progress_callback("skipped", skipped)
 
-    receipt_groups: dict[str, Any] = {}
     try:
         receipt_fleets = await _fleet_receipt_snapshot(target_server, manifest)
     except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - fail closed if ownership cannot be recorded
         receipt_fleets = {"error": build_bounded_error_payload(exc)}
-    for group_id in sorted(set(cast("dict[str, str]", source_snapshot["groups"]).values())):
+    ordered_group_ids = sorted(set(cast("dict[str, str]", source_snapshot["groups"]).values()))
+
+    async def _read_receipt_group(group_id: str) -> tuple[str, dict[str, Any]]:
         if receipt_fleets.get(group_id, {}).get("missing"):
-            receipt_groups[group_id] = {"missing": True}
-            continue
+            return group_id, {"missing": True}
         try:
             diff = await collect_group_git_diff(
                 target_server,
@@ -853,13 +992,20 @@ async def _write_target(  # ruff: ignore[complex-structure, too-many-branches, t
                 compare_to="head",
                 diff_line_limit=0,
             )
-            receipt_groups[group_id] = {
-                "pending_diff_sha256": diff["pending_diff_sha256"],
-                "changed_paths_sha256": diff["summary"]["paths_sha256"],
-                "file_count": diff["summary"]["file_count"],
-            }
         except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - a missing receipt guard makes this target unusable for deployment
-            receipt_groups[group_id] = {"error": build_bounded_error_payload(exc)}
+            return group_id, {"error": build_bounded_error_payload(exc)}
+        return group_id, {
+            "pending_diff_sha256": diff["pending_diff_sha256"],
+            "changed_paths_sha256": diff["summary"]["paths_sha256"],
+            "file_count": diff["summary"]["file_count"],
+        }
+
+    receipt_groups = dict(
+        await gather_bounded(
+            (_read_receipt_group(group_id) for group_id in ordered_group_ids),
+            max_concurrency=_DEFAULT_READ_CONCURRENCY,
+        )
+    )
 
     receipt_leader: dict[str, Any] = {}
     try:
@@ -1140,52 +1286,59 @@ async def validate_config_manifest(
         targets = [normalized_target]
 
     async def _validate(target_server: str) -> dict[str, Any]:
-        items: list[dict[str, Any]] = []
         async with connect_to_server(target_server) as resolved_target:
-            for source in cast("list[SnapshotItem]", snapshot["items"]):
+            snapshot_items = cast("list[SnapshotItem]", snapshot["items"])
+            fleet_index = (
+                _index_fleets(await edge.fleet_inventory(resolved_target))
+                if any(str(source["kind"]) == "fleets" for source in snapshot_items)
+                else None
+            )
+
+            async def _validate_item(source: SnapshotItem) -> dict[str, Any]:
                 kind = cast("ResourceKind", source["kind"])
-                target_item = await _read_snapshot_item(resolved_target, source)
+                target_item = (
+                    await _read_snapshot_item(resolved_target, source, fleet_index=fleet_index)
+                    if fleet_index is not None
+                    else await _read_snapshot_item(resolved_target, source)
+                )
                 if kind in edge.LEADER_KINDS:
                     matches = edge.leader_item_matches(kind, source["item"], target_item)
-                    items.append(
-                        {
-                            "group_id": source["group_id"],
-                            "kind": kind,
-                            "item_id": source["item_id"],
-                            "status": "in_sync" if matches else "missing" if target_item is None else "functional_difference",
-                            "action": "noop" if matches else "create" if target_item is None else "update",
-                        }
-                    )
-                    continue
+                    return {
+                        "group_id": source["group_id"],
+                        "kind": kind,
+                        "item_id": source["item_id"],
+                        "status": "in_sync" if matches else "missing" if target_item is None else "functional_difference",
+                        "action": "noop" if matches else "create" if target_item is None else "update",
+                    }
                 if target_item is None:
-                    items.append(
-                        {
-                            "group_id": source["group_id"],
-                            "kind": kind,
-                            "item_id": source["item_id"],
-                            "status": "missing",
-                            "action": "create" if get_resource_spec(kind).supports("create") else "unsupported",
-                        }
-                    )
-                    continue
+                    return {
+                        "group_id": source["group_id"],
+                        "kind": kind,
+                        "item_id": source["item_id"],
+                        "status": "missing",
+                        "action": "create" if get_resource_spec(kind).supports("create") else "unsupported",
+                    }
                 source_payload = canonicalize_resource_item(kind, cast("dict[str, Any]", source["item"]))
                 target_payload = canonicalize_resource_item(kind, target_item)
                 source_payload.pop("status", None)
                 target_payload.pop("status", None)
                 comparison = compare_config_objects(kind, source_payload, target_payload)
                 action = "update" if comparison["status"] == "functional_difference" else "noop"
-                items.append(
-                    {
-                        "group_id": source["group_id"],
-                        "kind": kind,
-                        "item_id": source["item_id"],
-                        "status": comparison["status"],
-                        "action": action,
-                        "functional_difference_count": comparison["difference_counts"]["functional"],
-                        "identity_difference_count": comparison["difference_counts"]["identity"],
-                        "volatile_difference_count": comparison["difference_counts"]["volatile"],
-                    }
-                )
+                return {
+                    "group_id": source["group_id"],
+                    "kind": kind,
+                    "item_id": source["item_id"],
+                    "status": comparison["status"],
+                    "action": action,
+                    "functional_difference_count": comparison["difference_counts"]["functional"],
+                    "identity_difference_count": comparison["difference_counts"]["identity"],
+                    "volatile_difference_count": comparison["difference_counts"]["volatile"],
+                }
+
+            items = await gather_bounded(
+                (_validate_item(source) for source in snapshot_items),
+                max_concurrency=_DEFAULT_READ_CONCURRENCY,
+            )
         create = sum(item["action"] == "create" for item in items)
         update = sum(item["action"] == "update" for item in items)
         noop = sum(item["action"] == "noop" for item in items)
@@ -1290,14 +1443,14 @@ async def _receipt_drift(  # ruff: ignore[complex-structure]
             for fleet in loaded.manifest.fleets
             if current_fleets.get(fleet.id) != expected_fleets.get(fleet.id) or fleet.id not in groups
         )
-    for group_id, expected in groups.items():
+
+    async def _check_receipt_group(group_id: str, expected: dict[str, Any]) -> str | None:
         if "error" in expected:
-            reasons.append(f"The apply receipt could not guard group/fleet '{group_id}'.")
-            continue
+            return f"The apply receipt could not guard group/fleet '{group_id}'."
         if expected.get("missing"):
             if not allow_partial or expected_fleets.get(group_id) != {"missing": True}:
-                reasons.append(f"Group/fleet '{group_id}' is missing from the apply receipt.")
-            continue
+                return f"Group/fleet '{group_id}' is missing from the apply receipt."
+            return None
         current = await collect_group_git_diff(
             target_server,
             product=_product(loaded.manifest),
@@ -1306,7 +1459,14 @@ async def _receipt_drift(  # ruff: ignore[complex-structure]
             diff_line_limit=0,
         )
         if current["pending_diff_sha256"] != expected.get("pending_diff_sha256"):
-            reasons.append(f"Group/fleet '{group_id}' changed after manifest replication.")
+            return f"Group/fleet '{group_id}' changed after manifest replication."
+        return None
+
+    group_reasons = await gather_bounded(
+        starmap(_check_receipt_group, groups.items()),
+        max_concurrency=_DEFAULT_READ_CONCURRENCY,
+    )
+    reasons.extend(reason for reason in group_reasons if reason is not None)
     files = _manifest_leader_files(loaded.manifest)
     if files:
         expected_leader = receipt_target.get("leader", {})
