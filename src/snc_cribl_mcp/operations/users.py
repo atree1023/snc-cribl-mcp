@@ -13,8 +13,8 @@ from ..client.cribl_client import (
 )
 from ..config import server_env_fragment
 from .common import HTTP_NOT_FOUND, encode_path_segment, request_resolved_json, validate_path_segment
+from .redaction import is_sensitive_field_name
 from .sync import _compare_items, _serialize_copy_error
-from .validation_errors import is_sensitive_field_name
 
 
 def _password_env_candidates(username: str, *, target_server: str | None = None) -> tuple[str, ...]:

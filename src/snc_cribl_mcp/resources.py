@@ -10,6 +10,7 @@ from typing import Any
 
 from fastmcp import Context, FastMCP
 
+from .operations.redaction import redact_sensitive_values
 from .tools.common import collect_for_products, resolve_tool_deps_async
 
 
@@ -103,7 +104,7 @@ def register(app: FastMCP, *, deps: SimpleNamespace) -> None:  # ruff: ignore[co
         return {
             "retrieved_at": timestamp,
             "base_url": base_url,
-            section: data,
+            section: redact_sensitive_values(data),
         }
 
     @app.resource(

@@ -5,6 +5,7 @@ from fnmatch import fnmatchcase
 from typing import Any, Literal, cast
 
 from .common import as_dict, coerce_cursor, coerce_limit, enabled_state, extract_item_id, optional_str
+from .redaction import redact_sensitive_values
 
 type ConfigObjectKind = Literal[
     "breakers",
@@ -171,7 +172,7 @@ def _summarize_record(
         "refs": extract_config_object_refs(kind, item) if include_dependencies or detail == "refs" else {},
     }
     if detail == "full":
-        summary["payload"] = item
+        summary["payload"] = redact_sensitive_values(item)
     return summary
 
 
