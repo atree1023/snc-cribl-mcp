@@ -473,3 +473,70 @@ options:
     )
     with pytest.raises(ValueError, match="Invalid YAML manifest"):
         load_config_manifest(merge_empty.name)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "a: " + "[" * 600 + "]" * 600,
+        "a: " + "{k: " * 600 + "1" + "}" * 600,
+        "a: " + "[" * 20 + "]" * 20,
+    ],
+    ids=["nested-sequences-600", "nested-mappings-600", "empty-nested-containers-21"],
+)
+def test_loader_rejects_deeply_nested_yaml_during_streaming(manifest_root: Path, payload: str) -> None:
+    """Deeply nested YAML must raise ValueError before recursive yaml.load can hit RecursionError."""
+    with pytest.raises(ValueError, match="maximum depth"):
+        write_config_manifest("deep.yaml", payload)
+    assert not (manifest_root / "deep.yaml").exists()
+
+    path = _write_manifest(manifest_root, payload, name="deep_load.yaml")
+    with pytest.raises(ValueError, match="maximum depth"):
+        load_config_manifest(path.name)
+
+
+def test_loader_rejects_malformed_unclosed_brackets(manifest_root: Path) -> None:
+    """Malformed YAML with unclosed brackets must still map to an Invalid YAML manifest ValueError."""
+    path = _write_manifest(manifest_root, "a: [[[", name="unclosed.yaml")
+    with pytest.raises(ValueError, match="Invalid YAML manifest"):
+        load_config_manifest(path.name)
+
+
+def test_safeloader_fallback_rejects_deeply_nested_yaml(
+    manifest_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pure-Python SafeLoader fallback must also reject deeply nested YAML cleanly."""
+
+    class _FallbackUniqueKeyLoader(manifest_module._NoAliasLoaderMixin, yaml.SafeLoader):
+        """Pure-Python SafeLoader fallback matching _UniqueKeyLoader."""
+
+    _FallbackUniqueKeyLoader.add_constructor(
+        yaml.SafeLoader.DEFAULT_MAPPING_TAG,
+        manifest_module._construct_unique_mapping,
+    )
+    monkeypatch.setattr(manifest_module, "_UniqueKeyLoader", _FallbackUniqueKeyLoader)
+
+    for payload in (
+        "a: " + "[" * 600 + "]" * 600,
+        "a: " + "{k: " * 600 + "1" + "}" * 600,
+    ):
+        with pytest.raises(ValueError, match="maximum depth"):
+            write_config_manifest("fallback_deep.yaml", payload)
+    assert not (manifest_root / "fallback_deep.yaml").exists()
+
+
+def test_parse_manifest_bytes_converts_unexpected_recursion_error(
+    manifest_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defense-in-depth: any RecursionError during YAML loading becomes a clean ValueError."""
+
+    def _raise_recursion_error(*_args: object, **_kwargs: object) -> object:
+        msg = "simulated parser recursion"
+        raise RecursionError(msg)
+
+    monkeypatch.setattr(manifest_module.yaml, "load", _raise_recursion_error)
+    path = _write_manifest(manifest_root, "schema: 1\n", name="recursion.yaml")
+    with pytest.raises(ValueError, match="maximum depth"):
+        load_config_manifest(path.name)
