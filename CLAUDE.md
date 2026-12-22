@@ -40,7 +40,7 @@ uv run ty check                            # then type check
 uv run python scripts/check_dead_code.py   # AST reachability gate (also run by uv run pytest)
 # pyproject's ruff `ignore` uses rule names, not codes; after a ruff upgrade, check them for renames (0.17 renamed 12).
 # Ruff `flake8-tidy-imports` bans `from __future__ import annotations` (`pyproject.toml` banned-api) because Python 3.15+ evaluates annotations lazily by default (PEP 649 / PEP 749).
-# `scripts/check_dead_code.py` walks `src/snc_cribl_mcp/` from `snc_cribl_mcp.server:main` without importing `tests/`; any orphaned module or unreachable top-level function, class, type alias, or variable fails `uv run pytest` unless allowlisted in `TEST_HOOK_ALLOWLIST`.
+# `scripts/check_dead_code.py` walks `src/snc_cribl_mcp/` from `snc_cribl_mcp.server:main` without importing `tests/`; any orphaned module or unreachable top-level function, class, type alias, variable, or `__all__` re-export fails `uv run pytest` unless allowlisted in `TEST_HOOK_ALLOWLIST`.
 ```
 
 ## Architecture Decisions
