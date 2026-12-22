@@ -53,11 +53,11 @@ def _mode(path: Path) -> int:
     return stat.S_IMODE(path.stat().st_mode)
 
 
-def _assert_sqlite_permissions(state_dir: Path, db_path: Path) -> None:
-    """Assert POSIX owner-only modes on the state directory, DB file, and any WAL/SHM sidecars."""
+def _assert_sqlite_permissions(state_dir: Path, db_path: Path, *, directory_mode: int = 0o700) -> None:
+    """Check the directory mode and owner-only access to the database and any WAL/SHM sidecars."""
     if os.name != "posix":
         return
-    assert _mode(state_dir) == 0o700
+    assert _mode(state_dir) == directory_mode
     assert _mode(db_path) == 0o600
     for suffix in ("-wal", "-shm"):
         sidecar = Path(f"{db_path}{suffix}")
@@ -330,12 +330,17 @@ def test_sanitize_persisted_payload_recursively_scrubs_without_mutation() -> Non
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX file permission semantics require a POSIX host")
-def test_manifest_state_store_enforces_permissions_and_redacts_plans_and_legacy_rows(tmp_path: Path) -> None:
+def test_manifest_state_store_enforces_permissions_and_redacts_plans_and_legacy_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """ManifestStateStore must enforce 0o700/0o600 permissions and redact both new and legacy rows."""
+    monkeypatch.setattr(config_module, "CONFIG_PATH", tmp_path / "config.toml")
+    monkeypatch.delenv("SNC_CRIBL_STATE_DATABASE", raising=False)
     state_dir = tmp_path / ".snc-cribl-mcp"
     state_dir.mkdir(mode=0o755)
     state_dir.chmod(0o755)
-    db_path = state_dir / "state.sqlite3"
+    db_path = config_module.state_database_path()
+    assert db_path == state_dir / "state.sqlite3"
     db_path.write_bytes(b"")
     db_path.chmod(0o644)
 
@@ -410,11 +415,87 @@ def test_manifest_state_store_enforces_permissions_and_redacts_plans_and_legacy_
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX file permission semantics require a POSIX host")
+@pytest.mark.parametrize("directory", ["shared", ".snc-cribl-mcp"])
+async def test_custom_sqlite_path_preserves_parent_permissions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, directory: str
+) -> None:
+    """Opening, saving and reopening either store must leave an existing custom folder alone."""
+    shared = tmp_path / "other" / directory
+    shared.mkdir(parents=True)
+    shared.chmod(0o750)
+    db = shared / "state.sqlite3"
+    db.touch(mode=0o644)
+    db.chmod(0o644)
+    monkeypatch.setattr(config_module, "CONFIG_PATH", tmp_path / "config.toml")
+    monkeypatch.setenv("SNC_CRIBL_STATE_DATABASE", str(db))
+    path = config_module.state_database_path()
+    with closing(VersionControlJobManager(database_path=path)) as jobs, closing(ManifestStateStore(path)) as store:
+        assert (await jobs.get())["count"] == 0
+        assert _mode(shared) == 0o750
+        store.save_plan(
+            plan_sha256="plan",
+            operation="replicate_config_manifest",
+            intent_sha256="intent",
+            manifest_path="test.yaml",
+            created_at="2026-01-01T00:00:00Z",
+            payload={"plan_sha256": "plan"},
+        )
+        _assert_sqlite_permissions(shared, db, directory_mode=0o750)
+    with closing(ManifestStateStore(path)) as reopened:
+        assert reopened.get_plan("plan") == {"plan_sha256": "plan"}
+    assert _mode(shared) == 0o750
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file permission semantics require a POSIX host")
+def test_directory_supplied_as_database_path_keeps_its_mode(tmp_path: Path) -> None:
+    """A mistaken directory path must not receive database file permissions before SQLite rejects it."""
+    directory = tmp_path / "shared"
+    directory.mkdir()
+    directory.chmod(0o750)
+    with closing(ManifestStateStore(directory)) as store, pytest.raises(sqlite3.OperationalError):
+        store.latest_receipt(manifest_path="case.yaml", intent_sha256="test")
+    assert _mode(directory) == 0o750
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file permission semantics require a POSIX host")
+@pytest.mark.parametrize("redirect_before_resolution", [True, False])
+def test_redirected_sqlite_directory_keeps_its_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, redirect_before_resolution: bool
+) -> None:
+    """A symlink at the default location can also appear between startup and the first database access."""
+    monkeypatch.setattr(config_module, "CONFIG_PATH", tmp_path / "config.toml")
+    monkeypatch.delenv("SNC_CRIBL_STATE_DATABASE", raising=False)
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    shared.chmod(0o750)
+    link = tmp_path / ".snc-cribl-mcp"
+    if redirect_before_resolution:
+        link.symlink_to(shared, target_is_directory=True)
+    with closing(ManifestStateStore(config_module.state_database_path())) as store:
+        if not redirect_before_resolution:
+            link.symlink_to(shared, target_is_directory=True)
+        assert store.latest_receipt(manifest_path="case.yaml", intent_sha256="test") is None
+        _assert_sqlite_permissions(shared, shared / "state.sqlite3", directory_mode=0o750)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file permission semantics require a POSIX host")
+def test_new_custom_sqlite_directory_is_private(tmp_path: Path) -> None:
+    """A newly created database directory remains private even with a custom filename."""
+    path = tmp_path / "new-directory" / "custom.sqlite"
+    with closing(ManifestStateStore(path)) as store:
+        assert store.latest_receipt(manifest_path="case.yaml", intent_sha256="test") is None
+        _assert_sqlite_permissions(path.parent, path)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file permission semantics require a POSIX host")
 def test_sqlite_permission_enforcement_handles_unsupported_chmod_gracefully(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """An OSError from Path.chmod must log a warning without breaking store initialization."""
     db_path = tmp_path / ".snc-cribl-mcp" / "state.sqlite3"
+    db_path.parent.mkdir()
+    db_path.touch()
+    db_path.chmod(0o644)
     original_chmod = Path.chmod
 
     def _failing_chmod(self: Path, mode: int, *, follow_symlinks: bool = True) -> None:
@@ -435,6 +516,7 @@ def test_sqlite_permission_enforcement_handles_unsupported_chmod_gracefully(
             payload={"plan_sha256": "plan-ok"},
         )
         assert store.get_plan("plan-ok") == {"plan_sha256": "plan-ok"}
+        assert "Could not enforce mode 600" in caplog.text
     finally:
         store.close()
 

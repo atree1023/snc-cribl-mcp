@@ -425,6 +425,67 @@ async def test_mcp_read_validation_and_resource_responses_redact_all_canary_secr
     assert "var_creds" in res_text
 
 
+@pytest.mark.parametrize("single", [True, False])
+async def test_semantic_validation_compares_auth_before_masking(tmp_path: Path, *, single: bool) -> None:
+    """A masked authentication block must retain functional and identity drift without exposing either value."""
+    fallback = _build_mock_cribl_handler()
+    outputs = "/m/default/system/outputs"
+
+    async def _respond(request: httpx.Request) -> httpx.Response:
+        if outputs not in request.url.path:
+            return await fallback.handle_async_request(request)
+        assert request.method == "GET"
+        target = request.url.host == "leader-b.example.test"
+        auth = {"disabled": target, "password": _CANARY_SECRETS["password"]}
+        rows = [
+            {"id": "elastic", "type": "elastic", "index": "'events'", "auth": auth},
+            {"id": "reference", "auth": {"token": _CANARY_SECRETS["targetPassword" if target else "password"]}},
+            {"id": "same", "auth": {"password": _CANARY_SECRETS["password"]}},
+        ]
+        if request.url.path.endswith("/elastic"):
+            rows = rows[:1]
+        return httpx.Response(200, json={"items": rows, "count": len(rows), "totalCount": len(rows)})
+
+    selection = {
+        "source_server": "leader_a",
+        "target_server": "leader_b",
+        "source_group": "default",
+        "resource_kind": "destinations",
+    }
+    if single:
+        selection["item_id"] = "elastic"
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_respond)) as mock_http:
+        with (
+            _patched_config_toml(tmp_path),
+            patch("snc_cribl_mcp.client.cribl_client.get_http_client", new=AsyncMock(return_value=mock_http)),
+            patch("snc_cribl_mcp.client.token_manager.get_http_client", new=AsyncMock(return_value=mock_http)),
+        ):
+            async with Client(app) as client:
+                strict = await client.call_tool("validate_resource_sync", {**selection, "include_payloads": True})
+                semantic = await client.call_tool("validate_config_objects", selection)
+
+    _assert_no_canary_secrets(str(strict))
+    _assert_no_canary_secrets(str(semantic))
+    assert strict.structured_content is not None
+    changed = strict.structured_content["items"][0]
+    assert changed["differing_paths"] == ["auth.disabled"]
+    assert changed["source"]["auth"] == changed["target"]["auth"] == REDACTED_VALUE
+    result = semantic.structured_content
+    assert result is not None
+    assert result["semantic_evaluation_complete"] is True
+    assert result["semantic_in_sync"] is False
+    assert result["semantic_counts"]["functional_difference"] == 1
+    items = {row["item_id"]: row for row in result["items"]}
+    assert all("source" not in item and "target" not in item for item in items.values())
+    assert items["elastic"]["functional_differences"] == [{"path": "auth.disabled", "reason": "functional configuration"}]
+    if not single:
+        assert items["reference"]["semantic_status"] == "functionally_equivalent"
+        assert items["reference"]["identity_differences"] == [
+            {"path": "auth.token", "reason": "environment credential reference"}
+        ]
+        assert items["same"]["sync_status"] == "in_sync"
+
+
 async def test_replicate_system_settings_writes_unredacted_payload_to_target(tmp_path: Path) -> None:
     """Cross-leader replication still sends intact unredacted secrets to the target leader."""
     captured_patches: list[dict[str, Any]] = []

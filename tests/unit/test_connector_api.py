@@ -11,6 +11,8 @@ from cribl_control_plane.models.productscore import ProductsCore
 from cribl_control_plane.models.security import Security
 from fastmcp import Context
 
+from snc_cribl_mcp.client.cribl_client import ResolvedControlPlane
+from snc_cribl_mcp.config import CriblConfig
 from snc_cribl_mcp.operations.destinations import collect_product_destinations
 from snc_cribl_mcp.operations.lossless_api import DEFAULT_PAGE_LIMIT
 from snc_cribl_mcp.operations.resource_actions import (
@@ -21,6 +23,7 @@ from snc_cribl_mcp.operations.resource_actions import (
     update_resource,
 )
 from snc_cribl_mcp.operations.sources import collect_product_sources
+from snc_cribl_mcp.operations.sync import copy_resource_config, validate_resource_sync
 
 BASE = "https://test.invalid/api/v1"
 
@@ -226,6 +229,96 @@ async def test_connector_exact_multiple_page_boundary_stops_on_total_count(kind:
         {"offset": "0", "limit": str(DEFAULT_PAGE_LIMIT)},
         {"offset": "2", "limit": str(DEFAULT_PAGE_LIMIT)},
     ]
+
+
+@pytest.mark.parametrize("kind", ["sources", "destinations"])
+async def test_connector_short_pages_follow_the_advertised_total(kind: Literal["sources", "destinations"]) -> None:
+    """Keep the first total even when later short pages omit it, and advance by actual page size."""
+    offsets: list[int] = []
+    rows = [{"id": str(index), "extra": None} for index in range(4)]
+
+    def _handle(request: httpx.Request) -> httpx.Response:
+        offset = int(request.url.params["offset"])
+        offsets.append(offset)
+        items = rows[offset : offset + (2 if offset == 0 else 1)]
+        metadata = {"totalCount": len(rows)} if offset == 0 else {}
+        return httpx.Response(
+            200, json={"count": len(items), "items": items, "offset": offset, "limit": DEFAULT_PAGE_LIMIT, **metadata}
+        )
+
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(_handle)) as http_client,
+        CriblControlPlane(server_url=BASE, security=Security(bearer_auth="test"), async_client=http_client) as client,
+    ):
+        assert await list_resource(client, kind, group_id="default", timeout_ms=1000) == rows
+    assert offsets == [0, 2, 3]
+
+
+@pytest.mark.parametrize(
+    ("first_total", "second_page"),
+    [
+        (2, {"items": [], "totalCount": 2}),
+        (2, {"items": []}),
+        (2, {"items": [{"id": "b"}], "totalCount": 3}),
+        (3, {"items": [{"id": "b"}], "totalCount": 2}),
+        (2, {"items": [{"id": "b"}, {"id": "c"}]}),
+        (2, {"items": [{"id": "b"}], "offset": 2}),
+    ],
+)
+async def test_connector_pagination_refuses_inconsistent_collections(first_total: int, second_page: dict[str, Any]) -> None:
+    """A stalled page or inconsistent metadata must not turn a partial listing into a copy plan."""
+    pages: list[dict[str, Any]] = [{"items": [{"id": "a"}], "totalCount": first_total, "limit": 1}, second_page]
+
+    def _handle(request: httpx.Request) -> httpx.Response:
+        page = pages[int(request.url.params["offset"])]
+        return httpx.Response(200, json={"count": len(page["items"]), **page})
+
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(_handle)) as http_client,
+        CriblControlPlane(server_url=BASE, security=Security(bearer_auth="test"), async_client=http_client) as client,
+    ):
+        with pytest.raises(RuntimeError, match="pagination"):
+            await list_resource(client, "destinations", group_id="default", timeout_ms=1000)
+
+
+async def test_incomplete_target_cannot_authorize_connector_writes() -> None:
+    """Both preview and reviewed execution must report a failed inspection instead of a create."""
+    rows = [{"id": "a", "type": "devnull"}, {"id": "b", "type": "devnull"}]
+    methods: list[str] = []
+
+    def _handle(request: httpx.Request) -> httpx.Response:
+        methods.append(request.method)
+        offset = int(request.url.params["offset"])
+        items = rows if request.url.host == "source.invalid" else rows[offset:1]
+        return httpx.Response(200, json={"items": items, "count": len(items), "totalCount": 2, "limit": DEFAULT_PAGE_LIMIT})
+
+    security = Security(bearer_auth="test")
+    source = CriblConfig(url="https://source.invalid", username="test", password="test")
+    target = CriblConfig(url="https://target.invalid", username="test", password="test")
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(_handle)) as http,
+        CriblControlPlane(server_url=source.base_url_str, async_client=http) as left,
+        CriblControlPlane(server_url=target.base_url_str, async_client=http) as right,
+    ):
+        pair = (ResolvedControlPlane("a", source, left, security), ResolvedControlPlane("b", target, right, security))
+        with pytest.raises(RuntimeError, match="pagination"):
+            await validate_resource_sync("destinations", "a", "b", group_id="default", _server_pair=pair)
+        plan = await copy_resource_config("destinations", "a", "b", group_id="default", _server_pair=pair, dry_run=True)
+        assert plan["planned_count"] == 0
+        assert plan["failed_count"] == len(rows)
+        result = await copy_resource_config(
+            "destinations",
+            "a",
+            "b",
+            group_id="default",
+            _server_pair=pair,
+            dry_run=False,
+            expected_plan_sha256=plan["plan_sha256"],
+        )
+    assert result["items"] == plan["items"]
+    assert result["copied_count"] == 0
+    assert all(row["attempted_action"] == "inspect_target" and row["action"] == "failed" for row in result["items"])
+    assert set(methods) == {"GET"}
 
 
 async def test_malformed_pagination_metadata_returns_redacted_validation_error() -> None:

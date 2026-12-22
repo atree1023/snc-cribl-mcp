@@ -8,7 +8,7 @@ from cribl_control_plane.models.security import Security
 from pydantic import BaseModel, ConfigDict, Field, RootModel, ValidationError
 
 from ..client.cribl_client import sdk_http_client
-from .common import encode_path_segment, get_auth_headers
+from .common import HTTP_NOT_FOUND, encode_path_segment, get_auth_headers
 
 CONNECTOR_ENDPOINTS = {"sources": "system/inputs", "destinations": "system/outputs"}
 DEFAULT_PAGE_LIMIT = 250
@@ -30,11 +30,23 @@ class ConfigResponse(BaseModel):
     total_count: Annotated[int | None, Field(alias="totalCount")] = None
 
 
-def _should_stop_pagination(page: ConfigResponse, *, offset: int) -> bool:
-    """Return whether response pagination metadata proves no further pages remain."""
-    return (page.total_count is not None and offset >= page.total_count) or (
-        page.limit is not None and page.limit > 0 and len(page.items) < page.limit
-    )
+def _pagination_state(page: ConfigResponse, *, resource: str, offset: int, total: int | None) -> tuple[int | None, bool]:
+    """Return the running total and whether this page completes a consistent collection."""
+    if page.offset is not None and page.offset != offset:
+        msg = f"{resource} pagination returned an unexpected offset. Refusing an incomplete collection."
+        raise RuntimeError(msg)
+    if page.total_count is not None:
+        if total is not None and page.total_count != total:
+            msg = f"{resource} pagination changed totalCount during collection."
+            raise RuntimeError(msg)
+        total = page.total_count
+    if total is None:
+        return None, not page.items or (page.limit is not None and len(page.items) < page.limit)
+    end = offset + len(page.items)
+    if end > total or (not page.items and end < total):
+        msg = f"{resource} pagination returned {end} items for totalCount {total}. Refusing an incomplete collection."
+        raise RuntimeError(msg)
+    return total, end == total
 
 
 def _append_unique_page_items(
@@ -87,8 +99,9 @@ async def request_config(
     is_collection_get = method == "GET" and item_id is None
     items: list[ConfigJSON] = []
     seen_ids: set[str] = set()
-    offset = 0
+    total: int | None = None
     while True:
+        offset = len(items)
         response = await http_client.request(
             method,
             url,
@@ -98,6 +111,11 @@ async def request_config(
             timeout=timeout_ms / 1000,
         )
         if not response.is_success:
+            # A first-page 404 means an unavailable endpoint to the group
+            # collectors. A later 404 must never erase earlier pages.
+            if offset and response.status_code == HTTP_NOT_FOUND:
+                msg = f"{resource} pagination failed with HTTP 404. Refusing an incomplete collection."
+                raise RuntimeError(msg)
             msg = f"{resource} request failed with HTTP {response.status_code}."
             raise CriblControlPlaneError(message=msg, body=None, raw_response=response)
         try:
@@ -110,12 +128,11 @@ async def request_config(
             raise ResponseValidationError(msg, response, exc) from exc
         if not is_collection_get:
             return page
-        if not page.items:
-            return ConfigResponse(items=items, count=len(items))
+        total, last_page = _pagination_state(page, resource=resource, offset=offset, total=total)
         _append_unique_page_items(items, seen_ids, page.items, resource=resource)
-        offset += len(page.items)
-        if _should_stop_pagination(page, offset=offset):
-            return ConfigResponse(items=items, count=len(items))
+        if last_page:
+            break
+    return ConfigResponse(items=items, count=len(items))
 
 
 async def collect_connectors(

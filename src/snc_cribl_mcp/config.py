@@ -414,12 +414,17 @@ def config_manifest_root() -> Path:
     return root.resolve()
 
 
+def default_state_database_path() -> Path:
+    """Identify the app-owned state location without following a redirected state directory."""
+    return CONFIG_PATH.parent / ".snc-cribl-mcp" / "state.sqlite3"
+
+
 def state_database_path() -> Path:
     """Return the durable SQLite database path used by mutation jobs and receipts."""
     configured = os.getenv("SNC_CRIBL_STATE_DATABASE")
     if configured:
         return Path(configured).expanduser().resolve()
-    return (CONFIG_PATH.parent / ".snc-cribl-mcp" / "state.sqlite3").resolve()
+    return default_state_database_path().resolve()
 
 
 def job_poll_interval_seconds() -> int:
@@ -598,6 +603,7 @@ __all__ = [
     "clear_config_cache",
     "config_manifest_root",
     "configured_server_names",
+    "default_state_database_path",
     "resolve_server_name",
     "server_env_fragment",
     "state_database_path",
