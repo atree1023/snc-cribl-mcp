@@ -2161,6 +2161,107 @@ async def test_leader_commit_ignores_unrelated_files_returned_for_an_untracked_s
     assert harness.global_dirty is True
 
 
+async def test_leader_commit_fetches_one_global_diff_for_multi_file_selection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Planning and executing a multi-file Leader commit uses one global diff_async call per pass without filename."""
+    harness = _Harness((ProductsCore.STREAM, _group_payload("default", product=ProductsCore.STREAM)))
+    tracked_a = "local/cribl/settings.yml"
+    tracked_b = "local/cribl/auth.yml"
+    untracked = "local/cribl/banners.yml"
+    unrelated_leader = vc._LEADER_METADATA_PATH
+    unrelated_group = "groups/default/local/cribl/default.yml"
+    selected = [tracked_a, tracked_b, untracked]
+    harness.global_dirty = True
+    harness.global_extra_paths = selected
+    _install_harness(monkeypatch, harness)
+
+    # Return diff entries out of pending_files order and mixed with unrelated Leader + group files.
+    global_entries = [
+        _large_diff_file(unrelated_group, lines=20),
+        {**_large_diff_file(untracked, lines=4), "oldName": "/dev/null"},
+        _large_diff_file(unrelated_leader, lines=9),
+        _large_diff_file(tracked_a, lines=6),
+        _large_diff_file(tracked_b, lines=3),
+    ]
+    diff_mock = AsyncMock(return_value=_Counted({"diffJson": global_entries}))
+    harness.client.versions.commits.diff_async = diff_mock
+
+    plan = (await vc.commit_leader_config("test", message="Multi-file", files=selected))["plan"]
+    assert plan["blocked_reasons"] == []
+    assert plan["pending_files"] == sorted(selected)
+    assert plan["changes"]["added_lines"] == 13
+    assert diff_mock.await_count == 1
+    assert diff_mock.await_args_list[0].kwargs == {"diff_line_limit": 0, "timeout_ms": 1000}
+
+    result = await vc.commit_leader_config(
+        "test", message="Multi-file", files=selected, dry_run=False, expected_plan_sha256=plan["plan_sha256"]
+    )
+    assert result["status"] == "committed"
+    assert diff_mock.await_count == 2
+    assert diff_mock.await_args_list[1].kwargs == {"diff_line_limit": 0, "timeout_ms": 1000}
+    assert harness.leader_commit_files == [sorted(selected)]
+
+
+async def test_leader_commit_noop_plan_makes_zero_diff_calls(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Clean Leader commit plans and no-op executions must not call diff_async."""
+    harness = _Harness()
+    harness.global_dirty = False
+    _install_harness(monkeypatch, harness)
+    files = ["local/cribl/settings.yml", "local/cribl/banners.yml"]
+    diff_mock = AsyncMock(side_effect=AssertionError("diff_async must not be called when no selected files are pending"))
+    harness.client.versions.commits.diff_async = diff_mock
+
+    plan = (await vc.commit_leader_config("test", message="No-op", files=files))["plan"]
+    assert plan["action"] == "noop"
+    assert plan["pending_files"] == []
+    assert plan["blocked_reasons"] == []
+    result = await vc.commit_leader_config(
+        "test", message="No-op", files=files, dry_run=False, expected_plan_sha256=plan["plan_sha256"]
+    )
+    assert result["status"] == "noop"
+    diff_mock.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("kind", "expected_fragment"),
+    [
+        ("missing", "No diff was returned for pending Leader file 'local/cribl/b.yml'"),
+        ("truncated", "incomplete; its full content is required for review"),
+        ("rename", "select both sides of a Leader rename"),
+    ],
+)
+async def test_leader_commit_multi_file_blocking_errors_use_single_global_diff(
+    monkeypatch: pytest.MonkeyPatch, kind: str, expected_fragment: str
+) -> None:
+    """Missing, truncated, and out-of-scope rename blockers work identically with one global diff."""
+    harness = _Harness()
+    files = ["local/cribl/a.yml", "local/cribl/b.yml"]
+    harness.global_extra_paths = files
+    _install_harness(monkeypatch, harness)
+
+    entry_a = _large_diff_file("local/cribl/a.yml", lines=2)
+    entry_b = _large_diff_file("local/cribl/b.yml", lines=3)
+    if kind == "truncated":
+        entry_b["is_too_big"] = True
+    elif kind == "rename":
+        entry_b["oldName"] = "local/cribl/outside.yml"
+    diff_entries = [entry_a] if kind == "missing" else [entry_a, entry_b]
+    diff_mock = AsyncMock(return_value=_Counted({"diffJson": diff_entries}))
+    harness.client.versions.commits.diff_async = diff_mock
+
+    plan = (await vc.commit_leader_config("test", message="Blocked multi", files=files))["plan"]
+    assert any(expected_fragment in reason for reason in plan["blocked_reasons"])
+    assert diff_mock.await_count == 1
+    assert diff_mock.await_args_list[0].kwargs == {"diff_line_limit": 0, "timeout_ms": 1000}
+    with pytest.raises(ValueError, match="blocked"):
+        await vc.commit_leader_config(
+            "test", message="Blocked multi", files=files, dry_run=False, expected_plan_sha256=plan["plan_sha256"]
+        )
+    assert diff_mock.await_count == 2
+    harness.client.versions.commits.create_async.assert_not_awaited()
+
+
 def test_leader_paths_exclude_group_and_fleet_files() -> None:
     """Only files outside groups/ belong in a Leader commit."""
     assert leader_git.is_leader_path("local/cribl/groups.yml")

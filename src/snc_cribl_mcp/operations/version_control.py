@@ -1472,6 +1472,23 @@ def _validate_leader_files(files: list[str]) -> list[str]:
     return validate_leader_commit_files(files)
 
 
+async def _fetch_leader_diffs_by_path(
+    resolved: ResolvedControlPlane, pending_files: list[str]
+) -> dict[str, list[dict[str, Any]]]:
+    """Fetch one global Leader diff and index entries by pending path in memory."""
+    entries: dict[str, list[dict[str, Any]]] = {path: [] for path in pending_files}
+    if not pending_files:
+        return entries
+    # One global diff, filtered in memory: Cribl's filename filter also returns
+    # unrelated tracked files when the requested file is untracked.
+    diff_response = await resolved.client.versions.commits.diff_async(diff_line_limit=0, timeout_ms=resolved.config.timeout_ms)
+    for file in _diff_files(_serialize_counted_response(diff_response)):
+        for path in _diff_file_paths(file):
+            if path in entries:
+                entries[path].append(file)
+    return entries
+
+
 async def _build_leader_commit_plan(
     resolved: ResolvedControlPlane, *, message: str, files: list[str], push: bool
 ) -> dict[str, Any]:
@@ -1488,13 +1505,9 @@ async def _build_leader_commit_plan(
         for path in files
         if path not in changed_paths and any(changed.startswith(f"{path}/") for changed in changed_paths)
     ]
+    selected_entries = await _fetch_leader_diffs_by_path(resolved, pending_files)
     for path in pending_files:
-        diff_response = await resolved.client.versions.commits.diff_async(
-            filename=path, diff_line_limit=0, timeout_ms=resolved.config.timeout_ms
-        )
-        # For an untracked file Cribl also returns the diffs of unrelated tracked
-        # files, so keep only the entries that actually touch the requested path.
-        selected_diff = _diff_files(_scoped_diff_payload(diff_response, path))
+        selected_diff = selected_entries[path]
         if not selected_diff:
             blocked.append(f"No diff was returned for pending Leader file '{path}'; its content cannot be reviewed.")
         for file in selected_diff:
