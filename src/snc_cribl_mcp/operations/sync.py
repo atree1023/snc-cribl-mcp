@@ -525,6 +525,35 @@ def _summarize_validation_item(item: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _find_fitting_validation_item_count(
+    base_response: dict[str, Any],
+    items: list[dict[str, Any]],
+    warnings: list[str],
+) -> int:
+    """Find the largest item prefix that fits within the MCP response size budget."""
+    total_items = len(items)
+    low = 0
+    high = total_items
+    while low < high:
+        mid = (low + high + 1) // 2
+        candidate = {
+            **base_response,
+            "items": items[:mid],
+            "response_truncated": True,
+            "returned_item_count": mid,
+            "omitted_item_count": total_items - mid,
+            "warnings": [
+                *warnings,
+                f"Returned {mid} of {total_items} validation item results to stay within MCP response limits.",
+            ],
+        }
+        if _estimate_json_size_bytes(candidate) <= _MAX_VALIDATE_RESPONSE_BYTES:
+            low = mid
+        else:
+            high = mid - 1
+    return low
+
+
 def _apply_validate_response_limit(response: dict[str, Any]) -> dict[str, Any]:
     """Shrink validation responses when needed to stay within MCP payload limits."""
     items = cast("list[dict[str, Any]]", response.get("items", []))
@@ -547,8 +576,9 @@ def _apply_validate_response_limit(response: dict[str, Any]) -> dict[str, Any]:
             adjusted["warnings"] = warnings
             return adjusted
 
-    if any(item != _summarize_validation_item(item) for item in adjusted_items):
-        adjusted_items = [_summarize_validation_item(item) for item in adjusted_items]
+    summarized_items = [_summarize_validation_item(item) for item in adjusted_items]
+    if summarized_items != adjusted_items:
+        adjusted_items = summarized_items
         adjusted["items"] = adjusted_items
         warnings.append("Reduced validation item details to summary fields to stay within MCP response limits.")
         if _estimate_json_size_bytes(adjusted) <= _MAX_VALIDATE_RESPONSE_BYTES:
@@ -556,25 +586,9 @@ def _apply_validate_response_limit(response: dict[str, Any]) -> dict[str, Any]:
             return adjusted
 
     base_response = {key: value for key, value in adjusted.items() if key != "items"}
-    truncated_items: list[dict[str, Any]] = []
     total_items = len(adjusted_items)
-    for item in adjusted_items:
-        candidate_items = [*truncated_items, item]
-        candidate = {
-            **base_response,
-            "items": candidate_items,
-            "response_truncated": True,
-            "returned_item_count": len(candidate_items),
-            "omitted_item_count": total_items - len(candidate_items),
-        }
-        candidate_warnings = [
-            *warnings,
-            (f"Returned {len(candidate_items)} of {total_items} validation item results to stay within MCP response limits."),
-        ]
-        candidate["warnings"] = candidate_warnings
-        if _estimate_json_size_bytes(candidate) > _MAX_VALIDATE_RESPONSE_BYTES:
-            break
-        truncated_items = candidate_items
+    kept_count = _find_fitting_validation_item_count(base_response, adjusted_items, warnings)
+    truncated_items = adjusted_items[:kept_count]
 
     omitted_item_count = total_items - len(truncated_items)
     adjusted["items"] = truncated_items

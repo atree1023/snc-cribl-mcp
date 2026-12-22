@@ -1,6 +1,7 @@
 """Unit tests for cross-leader copy and sync validation helpers."""
 
 import asyncio
+import math
 import time
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
@@ -209,6 +210,136 @@ def test_apply_validate_response_limit_can_exhaust_truncation_loop(monkeypatch: 
     assert result["returned_item_count"] == 2
     assert result["omitted_item_count"] == 0
     assert result["warnings"] == []
+
+
+def test_apply_validate_response_limit_matches_linear_scan_across_boundaries(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Binary search truncation should match linear prefix scanning across boundary sizes."""
+    total_items = 25
+    items = [
+        {
+            "item_id": f"item-{index:02d}",
+            "status": "different",
+            "differing_paths": [f"conf.field_{index}", "conf.shared"],
+        }
+        for index in range(total_items)
+    ]
+    response: dict[str, Any] = {
+        "resource": "pipelines",
+        "warnings": ["Existing warning."],
+        "items": items,
+    }
+
+    def _linear_reference(payload: dict[str, Any], max_bytes: int) -> dict[str, Any]:
+        adjusted = dict(payload)
+        adjusted_items = [dict(item) for item in payload["items"]]
+        adjusted["items"] = adjusted_items
+        warnings = list(payload.get("warnings", []))
+        if sync_module._estimate_json_size_bytes(adjusted) <= max_bytes:
+            return adjusted
+        base_response = {key: value for key, value in adjusted.items() if key != "items"}
+        kept: list[dict[str, Any]] = []
+        for item in adjusted_items:
+            candidate_items = [*kept, item]
+            candidate_count = len(candidate_items)
+            candidate = {
+                **base_response,
+                "items": candidate_items,
+                "response_truncated": True,
+                "returned_item_count": candidate_count,
+                "omitted_item_count": total_items - candidate_count,
+                "warnings": [
+                    *warnings,
+                    f"Returned {candidate_count} of {total_items} validation item results to stay within MCP response limits.",
+                ],
+            }
+            if sync_module._estimate_json_size_bytes(candidate) > max_bytes:
+                break
+            kept = candidate_items
+        omitted = total_items - len(kept)
+        adjusted["items"] = kept
+        adjusted["response_truncated"] = omitted > 0
+        adjusted["returned_item_count"] = len(kept)
+        adjusted["omitted_item_count"] = omitted
+        if omitted > 0:
+            warnings.append(
+                f"Returned {len(kept)} of {total_items} validation item results to stay within MCP response limits."
+            )
+        adjusted["warnings"] = warnings
+        return adjusted
+
+    def _candidate_size(count: int) -> int:
+        return sync_module._estimate_json_size_bytes(
+            {
+                "resource": "pipelines",
+                "items": items[:count],
+                "response_truncated": True,
+                "returned_item_count": count,
+                "omitted_item_count": total_items - count,
+                "warnings": [
+                    "Existing warning.",
+                    f"Returned {count} of {total_items} validation item results to stay within MCP response limits.",
+                ],
+            }
+        )
+
+    boundary_limits = [1, sync_module._estimate_json_size_bytes(response)]
+    for count in (1, 9, 10, 11, 24):
+        exact = _candidate_size(count)
+        boundary_limits.extend([exact - 1, exact, exact + 1])
+
+    for limit in boundary_limits:
+        monkeypatch.setattr(sync_module, "_MAX_VALIDATE_RESPONSE_BYTES", limit)
+        assert sync_module._apply_validate_response_limit(response) == _linear_reference(response, limit)
+
+
+def test_apply_validate_response_limit_uses_logarithmic_probes_and_single_summarization_pass(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Large truncation should probe O(log N) sizes and summarize each item at most once."""
+    item_count = 1000
+    response: dict[str, Any] = {
+        "resource": "pipelines",
+        "items": [
+            {
+                "item_id": f"item-{index:04d}",
+                "status": "different",
+                "differing_paths": ["conf.functions[0].conf.expression"],
+                "extra": "drop-me",
+            }
+            for index in range(item_count)
+        ],
+    }
+
+    limit = 60_000
+    monkeypatch.setattr(sync_module, "_MAX_VALIDATE_RESPONSE_BYTES", limit)
+
+    real_estimate = sync_module._estimate_json_size_bytes
+    real_summarize = sync_module._summarize_validation_item
+    estimate_calls = 0
+    summarize_calls = 0
+
+    def _counting_estimate(payload: dict[str, Any]) -> int:
+        nonlocal estimate_calls
+        estimate_calls += 1
+        return real_estimate(payload)
+
+    def _counting_summarize(item: dict[str, Any]) -> dict[str, Any]:
+        nonlocal summarize_calls
+        summarize_calls += 1
+        return real_summarize(item)
+
+    monkeypatch.setattr(sync_module, "_estimate_json_size_bytes", _counting_estimate)
+    monkeypatch.setattr(sync_module, "_summarize_validation_item", _counting_summarize)
+
+    result = sync_module._apply_validate_response_limit(response)
+
+    assert result["response_truncated"] is True
+    assert 0 < result["returned_item_count"] < item_count
+    assert result["omitted_item_count"] == item_count - result["returned_item_count"]
+    assert real_estimate(result) <= limit
+    # 1 initial check + 1 post-summarization check + at most ceil(log2(N + 1)) binary search probes.
+    assert estimate_calls <= math.ceil(math.log2(item_count + 1)) + 2
+    assert summarize_calls == item_count
 
 
 def test_index_items_skips_entries_without_ids() -> None:
