@@ -35,7 +35,7 @@ _URL_CREDENTIALS_PATTERN = re.compile(
     r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^\s/@:]+:[^\s/@]+)@",
 )
 _QUOTED_KV_STRING_PATTERN = re.compile(
-    r"""(["'])([^"'\r\n]{1,64})\1(\s*:\s*)(["'])((?:\\.|(?!\4).)*)\4""",
+    r"""(["'])([^"'\r\n]{1,64})\1(\s*:\s*)(?:(")(?:[^"\\\n]|\\.)*"|(')(?:[^'\\\n]|\\.)*')""",
 )
 _QUOTED_KV_SCALAR_PATTERN = re.compile(
     r"""(["'])([^"'\r\n]{1,64})\1(\s*:\s*)([^\s,}\]"']+)""",
@@ -69,9 +69,10 @@ def is_sensitive_field_name(name: str) -> bool:
 
 def _replace_quoted_kv_string(match: re.Match[str]) -> str:
     """Mask quoted string values whose key is classified as sensitive."""
-    key_quote, key, sep, val_quote, _value = match.groups()
+    key_quote, key, sep, dbl_quote, sgl_quote = match.groups()
     if not is_sensitive_field_name(key):
         return match.group(0)
+    val_quote = dbl_quote or sgl_quote
     return f"{key_quote}{key}{key_quote}{sep}{val_quote}{REDACTED_VALUE}{val_quote}"
 
 

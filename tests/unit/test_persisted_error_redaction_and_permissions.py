@@ -243,6 +243,26 @@ def test_redact_sensitive_text_strips_tokens_headers_creds_kvs_and_bodies() -> N
     assert not redact_sensitive_text("")
 
 
+def test_redact_sensitive_text_handles_escaped_quotes_and_unclosed_backslashes_in_linear_time() -> None:
+    r"""Quoted KV redaction must handle escaped quotes and never exponentially backtrack on repeated '\a'."""
+    escaped_double = r'{"password": "abc\"' + _PASSWORD_CANARY + r'\\end", "status": "ok"}'
+    escaped_single = r"{'clientSecret': 'foo\'" + _SECRET_CANARY + r"\\end', 'status': 'ok'}"
+
+    sanitized_double = redact_sensitive_text(escaped_double)
+    sanitized_single = redact_sensitive_text(escaped_single)
+
+    _assert_no_canaries(sanitized_double)
+    _assert_no_canaries(sanitized_single)
+    assert f'"password": "{REDACTED_VALUE}"' in sanitized_double
+    assert '"status": "ok"' in sanitized_double
+    assert f"'clientSecret': '{REDACTED_VALUE}'" in sanitized_single
+    assert "'status': 'ok'" in sanitized_single
+
+    # Pathological input that previously triggered O(2^n) backtracking on unclosed quotes with repeated '\a'.
+    pathological = '"token":"' + (r"\a" * 5000)
+    assert redact_sensitive_text(pathological) == pathological
+
+
 def test_sanitize_exception_message_and_bounded_payload_preserve_diagnostics() -> None:
     """SDK and httpx HTTP errors must drop raw bodies/secrets while retaining type and status_code."""
     api_err = _make_502_api_error()
