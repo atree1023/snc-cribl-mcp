@@ -1388,6 +1388,38 @@ async def check_manifest_receipt_validity(
     }
 
 
+_UNSET_INNER_PLAN_SHA256 = object()
+
+
+async def _preflight_commit_deploy_target(
+    target: str,
+    *,
+    loaded: LoadedConfigManifest,
+    receipt_target: dict[str, Any],
+    message: str,
+    push: bool,
+    groups: list[str],
+    expected_inner_plan_sha256: object = _UNSET_INNER_PLAN_SHA256,
+) -> tuple[dict[str, Any], list[str]]:
+    """Run receipt drift checks and dry-run commit/deploy planning for one target leader."""
+    blocked = list(await _receipt_drift(target, loaded=loaded, receipt_target=receipt_target))
+    inner = await commit_and_deploy_all(
+        target,
+        message=message,
+        product=loaded.manifest.source.product,
+        effective=True,
+        push=push,
+        stop_on_error=True,
+        dry_run=True,
+        groups=groups,
+    )
+    inner_plan = cast("dict[str, Any]", inner["plan"])
+    blocked.extend(cast("list[str]", inner_plan.get("blocked_reasons", [])))
+    if expected_inner_plan_sha256 is not _UNSET_INNER_PLAN_SHA256 and inner_plan["plan_sha256"] != expected_inner_plan_sha256:
+        blocked.append("The target commit/deploy plan changed after review.")
+    return inner_plan, list(dict.fromkeys(blocked))
+
+
 async def plan_manifest_commit_deploy(
     manifest_path: str,
     *,
@@ -1409,20 +1441,14 @@ async def plan_manifest_commit_deploy(
     effective_concurrency = resolve_manifest_concurrency(loaded.manifest, concurrency)
 
     async def _plan(target: str) -> dict[str, Any]:
-        target_receipt = receipt_targets.get(target, {})
-        blocked = await _receipt_drift(target, loaded=loaded, receipt_target=target_receipt)
-        inner = await commit_and_deploy_all(
+        inner_plan, blocked = await _preflight_commit_deploy_target(
             target,
+            loaded=loaded,
+            receipt_target=receipt_targets.get(target, {}),
             message=message,
-            product=loaded.manifest.source.product,
-            effective=True,
             push=push,
-            stop_on_error=True,
-            dry_run=True,
             groups=groups,
         )
-        inner_plan = cast("dict[str, Any]", inner["plan"])
-        blocked.extend(cast("list[str]", inner_plan.get("blocked_reasons", [])))
         body = {
             "server": target,
             "receipt_sha256": receipt["receipt_sha256"],
@@ -1431,7 +1457,7 @@ async def plan_manifest_commit_deploy(
             "workflow": inner_plan["workflow"],
             "leader_commit": inner_plan["leader_commit"],
             "push_action": inner_plan["push_action"],
-            "blocked_reasons": list(dict.fromkeys(blocked)),
+            "blocked_reasons": blocked,
             "summary": {
                 "target_count": len(cast("list[dict[str, Any]]", inner_plan["targets"])),
                 "actions": [item["action"] for item in cast("list[dict[str, Any]]", inner_plan["targets"])],
@@ -1552,23 +1578,15 @@ async def execute_manifest_commit_deploy(  # ruff: ignore[complex-structure, too
                 job_context.set_target_detail(target, {"server": target, "status": "running"})
                 fleet_completed = 0
                 try:
-                    receipt_target = cast("dict[str, Any]", receipt["targets"].get(target, {}))
-                    blocked = await _receipt_drift(target, loaded=loaded, receipt_target=receipt_target)
-                    current = await commit_and_deploy_all(
+                    inner_plan, blocked = await _preflight_commit_deploy_target(
                         target,
+                        loaded=loaded,
+                        receipt_target=cast("dict[str, Any]", receipt["targets"].get(target, {})),
                         message=message,
-                        product=loaded.manifest.source.product,
-                        effective=True,
                         push=push,
-                        stop_on_error=True,
-                        dry_run=True,
                         groups=groups,
+                        expected_inner_plan_sha256=expected[target].get("inner_plan_sha256"),
                     )
-                    inner_plan = cast("dict[str, Any]", current["plan"])
-                    blocked.extend(cast("list[str]", inner_plan.get("blocked_reasons", [])))
-                    if inner_plan["plan_sha256"] != expected[target].get("inner_plan_sha256"):
-                        blocked.append("The target commit/deploy plan changed after review.")
-                    blocked = list(dict.fromkeys(blocked))
                     if blocked:
                         if on_drift == "abort":
                             detail = {"server": target, "status": "blocked", "blocked_reasons": blocked}
@@ -1635,26 +1653,16 @@ async def execute_manifest_commit_deploy(  # ruff: ignore[complex-structure, too
     if on_drift == "abort":
         # Validate all receipt, Leader, and group/fleet guards before the first mutation.
         async def _abort_preflight(target: str) -> dict[str, Any]:
-            reasons = await _receipt_drift(
+            _, reasons = await _preflight_commit_deploy_target(
                 target,
                 loaded=loaded,
                 receipt_target=cast("dict[str, Any]", receipt["targets"].get(target, {})),
-            )
-            current = await commit_and_deploy_all(
-                target,
                 message=message,
-                product=loaded.manifest.source.product,
-                effective=True,
                 push=push,
-                stop_on_error=True,
-                dry_run=True,
                 groups=groups,
+                expected_inner_plan_sha256=expected[target].get("inner_plan_sha256"),
             )
-            inner_plan = cast("dict[str, Any]", current["plan"])
-            reasons.extend(cast("list[str]", inner_plan.get("blocked_reasons", [])))
-            if inner_plan["plan_sha256"] != expected[target].get("inner_plan_sha256"):
-                reasons.append("The target commit/deploy plan changed after review.")
-            return {"server": target, "blocked_reasons": list(dict.fromkeys(reasons))}
+            return {"server": target, "blocked_reasons": reasons}
 
         preflight = await _bounded_map(targets, concurrency=effective_concurrency, operation=_abort_preflight)
         if any(result.get("blocked_reasons") or result.get("error") for result in preflight):

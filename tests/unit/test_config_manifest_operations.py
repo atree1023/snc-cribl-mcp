@@ -724,3 +724,230 @@ async def test_manifest_classifies_late_route_drift_and_compares_lookup_contents
             "same.csv": "noop",
             "changed.csv": "update",
         }
+
+
+def _save_commit_deploy_receipt(state: ManifestStateStore, targets: list[str]) -> dict[str, Any]:
+    receipt = {
+        "receipt_sha256": "receipt",
+        "job_id": "apply-job",
+        "manifest_path": "wave.yaml",
+        "manifest_sha256": "manifest",
+        "intent_sha256": "intent",
+        "targets": {target: {"status": "applied", "groups": {"fleet": {"pending_diff_sha256": target}}} for target in targets},
+    }
+    state.save_receipt(
+        receipt_sha256="receipt",
+        job_id="apply-job",
+        intent_sha256="intent",
+        manifest_path="wave.yaml",
+        created_at="now",
+        payload=receipt,
+    )
+    return receipt
+
+
+def _inner_commit_plan(plan_sha256: str, *, blocked_reasons: list[str] | None = None) -> dict[str, Any]:
+    return {
+        "status": "planned",
+        "plan": {
+            "plan_sha256": plan_sha256,
+            "blocked_reasons": blocked_reasons or [],
+            "push_action": "noop",
+            "workflow": _WORKFLOW,
+            "leader_commit": {"scope": "leader_level_files", "action": "commit", "file_count": 0, "files": []},
+            "targets": [{"action": "commit_and_deploy", "target": {"product": "edge", "id": "fleet"}}],
+        },
+    }
+
+
+async def test_commit_deploy_abort_preflight_blocks_all_targets_without_mutating(monkeypatch: pytest.MonkeyPatch) -> None:
+    """on_drift='abort' should block before any mutation and preserve ordered deduplicated reasons."""
+    loaded = _loaded_manifest(targets=["leader-a", "leader-b"])
+    state = ManifestStateStore()
+    _save_commit_deploy_receipt(state, ["leader-a", "leader-b"])
+    monkeypatch.setattr(operations, "load_config_manifest", lambda _path: loaded)
+    drift_reasons: dict[str, list[str]] = {"leader-a": [], "leader-b": []}
+
+    async def _drift(target_server: str, **_kwargs: object) -> list[str]:
+        return list(drift_reasons[target_server])
+
+    monkeypatch.setattr(operations, "_receipt_drift", _drift)
+    plan_hashes = {"leader-a": "inner-a", "leader-b": "inner-b"}
+    inner_reasons: dict[str, list[str]] = {"leader-a": [], "leader-b": []}
+    execution_calls = 0
+
+    async def _commit(server: str, *, dry_run: bool, **_kwargs: object) -> dict[str, Any]:
+        nonlocal execution_calls
+        if not dry_run:
+            execution_calls += 1
+        return _inner_commit_plan(plan_hashes[server], blocked_reasons=inner_reasons[server])
+
+    monkeypatch.setattr(operations, "commit_and_deploy_all", _commit)
+    plan = await operations.plan_manifest_commit_deploy(
+        "wave.yaml",
+        apply_job_id="apply-job",
+        apply_receipt_sha256=None,
+        message="abort test",
+        push=False,
+        state_store=state,
+    )
+
+    drift_reasons["leader-a"] = ["dup-reason", "drift-only", "dup-reason"]
+    inner_reasons["leader-a"] = ["inner-only", "dup-reason"]
+    plan_hashes["leader-a"] = "inner-a-changed"
+    context = _JobContext(job_id="abort-job")
+    result = await operations.execute_manifest_commit_deploy(
+        "wave.yaml",
+        expected_plan_sha256=str(plan["plan_sha256"]),
+        message="abort test",
+        push=False,
+        state_store=state,
+        job_context=context,  # ty: ignore[invalid-argument-type]
+        on_drift="abort",
+    )
+
+    assert result["status"] == "blocked"
+    assert result["skipped_targets"] == ["leader-a", "leader-b"]
+    assert result["failed_targets"] == []
+    assert execution_calls == 0
+    assert context.details["leader-a"] == {
+        "server": "leader-a",
+        "status": "blocked",
+        "blocked_reasons": [
+            "dup-reason",
+            "drift-only",
+            "inner-only",
+            "The target commit/deploy plan changed after review.",
+        ],
+    }
+    assert context.details["leader-b"] == {
+        "server": "leader-b",
+        "status": "not_started_abort",
+        "blocked_reasons": [],
+    }
+
+
+@pytest.mark.parametrize("on_drift", ["skip", "abort"])
+async def test_commit_deploy_blocks_malformed_or_missing_inner_plan_sha256(
+    monkeypatch: pytest.MonkeyPatch,
+    on_drift: operations.DriftPolicy,
+) -> None:
+    """Stored plans with None or missing inner_plan_sha256 must still be blocked on execution."""
+    loaded = _loaded_manifest(targets=["leader-a", "leader-b"])
+    state = ManifestStateStore()
+    _save_commit_deploy_receipt(state, ["leader-a", "leader-b"])
+    monkeypatch.setattr(operations, "load_config_manifest", lambda _path: loaded)
+    monkeypatch.setattr(operations, "_receipt_drift", AsyncMock(return_value=[]))
+    execution_calls = 0
+
+    async def _commit(server: str, *, dry_run: bool, **_kwargs: object) -> dict[str, Any]:
+        nonlocal execution_calls
+        if not dry_run:
+            execution_calls += 1
+        return _inner_commit_plan(f"inner-{server}")
+
+    monkeypatch.setattr(operations, "commit_and_deploy_all", _commit)
+    stored_plan = {
+        "operation": "commit_and_deploy_manifest",
+        "manifest_path": "wave.yaml",
+        "manifest_sha256": "manifest",
+        "receipt_sha256": "receipt",
+        "message": "malformed plan",
+        "push": False,
+        "groups": ["fleet"],
+        "targets": [
+            {"server": "leader-a", "inner_plan_sha256": None, "summary": {"target_count": 1}},
+            {"server": "leader-b", "summary": {"target_count": 1}},
+        ],
+    }
+    state.save_plan(
+        plan_sha256="malformed-plan",
+        operation="commit_and_deploy_manifest",
+        intent_sha256="intent",
+        manifest_path="wave.yaml",
+        created_at="now",
+        payload=stored_plan,
+    )
+    context = _JobContext(job_id=f"malformed-{on_drift}")
+    result = await operations.execute_manifest_commit_deploy(
+        "wave.yaml",
+        expected_plan_sha256="malformed-plan",
+        message="malformed plan",
+        push=False,
+        state_store=state,
+        job_context=context,  # ty: ignore[invalid-argument-type]
+        on_drift=on_drift,
+    )
+
+    assert execution_calls == 0
+    assert result["skipped_targets"] == ["leader-a", "leader-b"]
+    expected_status = "blocked" if on_drift == "abort" else "skipped_drift"
+    for server in ("leader-a", "leader-b"):
+        assert context.details[server]["status"] == expected_status
+        assert context.details[server]["blocked_reasons"] == ["The target commit/deploy plan changed after review."]
+
+
+async def test_commit_deploy_planning_skips_hash_check_and_deduplicates_reasons_in_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Planning mode skips inner_plan_sha256 comparison while preserving ordered reason deduplication."""
+    loaded = _loaded_manifest(targets=["leader-a"])
+    state = ManifestStateStore()
+    _save_commit_deploy_receipt(state, ["leader-a"])
+    monkeypatch.setattr(operations, "load_config_manifest", lambda _path: loaded)
+    monkeypatch.setattr(
+        operations,
+        "_receipt_drift",
+        AsyncMock(return_value=["shared-reason", "drift-reason", "shared-reason"]),
+    )
+    captured_calls: list[dict[str, object]] = []
+
+    async def _commit(
+        server: str,
+        *,
+        message: str,
+        product: str,
+        effective: bool,
+        push: bool,
+        stop_on_error: bool,
+        dry_run: bool,
+        groups: list[str],
+    ) -> dict[str, Any]:
+        captured_calls.append(
+            {
+                "server": server,
+                "message": message,
+                "product": product,
+                "effective": effective,
+                "push": push,
+                "stop_on_error": stop_on_error,
+                "dry_run": dry_run,
+                "groups": groups,
+            }
+        )
+        return _inner_commit_plan("inner-a", blocked_reasons=["inner-reason", "shared-reason", "inner-reason"])
+
+    monkeypatch.setattr(operations, "commit_and_deploy_all", _commit)
+    plan = await operations.plan_manifest_commit_deploy(
+        "wave.yaml",
+        apply_job_id="apply-job",
+        apply_receipt_sha256=None,
+        message="plan check",
+        push=True,
+        state_store=state,
+    )
+
+    assert captured_calls == [
+        {
+            "server": "leader-a",
+            "message": "plan check",
+            "product": "edge",
+            "effective": True,
+            "push": True,
+            "stop_on_error": True,
+            "dry_run": True,
+            "groups": ["fleet"],
+        }
+    ]
+    assert plan["targets"][0]["inner_plan_sha256"] == "inner-a"
+    assert plan["targets"][0]["blocked_reasons"] == ["shared-reason", "drift-reason", "inner-reason"]
