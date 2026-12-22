@@ -1,5 +1,6 @@
 """MCP tools for managing Cribl Packs."""
 
+import inspect
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -15,6 +16,8 @@ from ..operations.packs import (
     PackSecurityPolicy,
     PackUpdateRequest,
     PackUpgradeOptions,
+    ValidatedPackInstallRequest,
+    ValidatedPackUpdateRequest,
     collect_packs,
     delete_pack,
     get_pack,
@@ -22,8 +25,8 @@ from ..operations.packs import (
     resolve_pack_group_scope,
     update_pack,
     upload_pack,
-    validate_pack_install_request,
-    validate_pack_update_request,
+    validate_pack_install_request_async,
+    validate_pack_update_request_async,
     validate_pack_upload_request,
 )
 from .common import resolve_tool_deps_async
@@ -51,7 +54,7 @@ type PackOperation = Callable[
     [CriblControlPlane, int, str | None, Security, PackSecurityPolicy],
     Awaitable[dict[str, Any]],
 ]
-type PackPreflightValidator = Callable[[PackSecurityPolicy], None]
+type PackPreflightValidator = Callable[[PackSecurityPolicy], Awaitable[None] | None]
 
 _PACK_SCOPE_DESCRIPTION = (
     'For distributed environments, pass both product="stream" or product="edge" and a group selector. '
@@ -140,7 +143,9 @@ async def _run_pack_operation(
 
     if call.preflight_validator is not None:
         try:
-            call.preflight_validator(policy)
+            preflight_result = call.preflight_validator(policy)
+            if inspect.isawaitable(preflight_result):
+                await preflight_result
         except (TypeError, ValueError) as exc:
             return _build_pack_response(
                 resolved_deps,
@@ -304,8 +309,11 @@ def register(app: FastMCP, *, deps: SimpleNamespace) -> None:  # ruff: ignore[co
         product: PackProduct = "stream",
         group: PackGroup = None,
     ) -> dict[str, Any]:
-        def _preflight(policy: PackSecurityPolicy) -> None:
-            validate_pack_install_request(request, policy=policy)
+        validated_request: ValidatedPackInstallRequest | None = None
+
+        async def _preflight(policy: PackSecurityPolicy) -> None:
+            nonlocal validated_request
+            validated_request = await validate_pack_install_request_async(request, policy=policy)
 
         async def _operation(
             client: CriblControlPlane,
@@ -317,7 +325,7 @@ def register(app: FastMCP, *, deps: SimpleNamespace) -> None:  # ruff: ignore[co
             return await install_pack(
                 client,
                 timeout_ms=timeout_ms,
-                request=request,
+                request=validated_request if validated_request is not None else request,
                 server_url=server_url,
                 policy=policy,
             )
@@ -428,9 +436,15 @@ def register(app: FastMCP, *, deps: SimpleNamespace) -> None:  # ruff: ignore[co
                 spec=spec,
             ),
         )
+        validated_request: ValidatedPackUpdateRequest | None = None
 
-        def _preflight(policy: PackSecurityPolicy) -> None:
-            validate_pack_update_request(pack_id=pack_id, request=update_request, policy=policy)
+        async def _preflight(policy: PackSecurityPolicy) -> None:
+            nonlocal validated_request
+            validated_request = await validate_pack_update_request_async(
+                pack_id=pack_id,
+                request=update_request,
+                policy=policy,
+            )
 
         async def _operation(
             client: CriblControlPlane,
@@ -444,7 +458,7 @@ def register(app: FastMCP, *, deps: SimpleNamespace) -> None:  # ruff: ignore[co
                 timeout_ms=timeout_ms,
                 pack_id=pack_id,
                 server_url=server_url,
-                request=update_request,
+                request=validated_request if validated_request is not None else update_request,
                 policy=policy,
             )
 

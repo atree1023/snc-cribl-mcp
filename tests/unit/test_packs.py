@@ -2,6 +2,7 @@
 
 import asyncio
 import socket
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -1678,3 +1679,144 @@ async def test_get_pack_full_bounds_concurrent_sdk_and_http_requests(
     assert serial_result["status"] == "ok"
     assert serial_total == 21
     assert serial_peak == 1
+
+
+async def test_validate_pack_source_async_offloads_slow_dns_off_event_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """validate_pack_source_async must offload CIDR-allowlist DNS so concurrent heartbeats keep ticking."""
+    policy = packs.PackSecurityPolicy(allowed_source_hosts=("10.20.0.0/16",))
+    url = "https://artifacts.example/pack.crbl"
+
+    def _slow_getaddrinfo(_host: str, port: int, **_kwargs: object) -> list[tuple[object, ...]]:
+        time.sleep(0.12)
+        return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("10.20.1.5", port))]
+
+    monkeypatch.setattr(packs.socket, "getaddrinfo", _slow_getaddrinfo)
+
+    ticks = 0
+    stop = asyncio.Event()
+
+    async def _heartbeat() -> None:
+        nonlocal ticks
+        while not stop.is_set():
+            await asyncio.sleep(0.01)
+            ticks += 1
+
+    hb_task = asyncio.create_task(_heartbeat())
+    try:
+        validated = await packs.validate_pack_source_async(url, policy=policy)
+    finally:
+        stop.set()
+        await hb_task
+
+    assert validated == url
+    assert ticks >= 5
+
+
+async def test_validate_pack_source_async_fails_closed_on_dns_errors_and_mixed_ips(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """validate_pack_source_async must fail closed on OSError, empty results, and mixed allowlisted/disallowed IPs."""
+    cidr_policy = packs.PackSecurityPolicy(allowed_source_hosts=("10.20.0.0/16",))
+
+    def _raise_gaierror(_host: str, _port: int, **_kwargs: object) -> list[tuple[object, ...]]:
+        msg = "Name or service not known"
+        raise socket.gaierror(msg)
+
+    monkeypatch.setattr(packs.socket, "getaddrinfo", _raise_gaierror)
+    with pytest.raises(ValueError, match="Could not resolve Pack source host"):
+        await packs.validate_pack_source_async("https://missing.example.invalid/pack.crbl", policy=cidr_policy)
+
+    monkeypatch.setattr(packs.socket, "getaddrinfo", lambda _host, _port, **_kwargs: [])
+    with pytest.raises(ValueError, match="did not resolve to any IP address"):
+        await packs.validate_pack_source_async("https://empty.example.invalid/pack.crbl", policy=cidr_policy)
+
+    monkeypatch.setattr(
+        packs.socket,
+        "getaddrinfo",
+        lambda _host, port, **_kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("10.20.1.5", port)),
+            (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("169.254.169.254", port)),
+        ],
+    )
+    with pytest.raises(ValueError, match="not in allowed_pack_source_hosts"):
+        await packs.validate_pack_source_async("https://mixed.example.invalid/pack.crbl", policy=cidr_policy)
+
+
+async def test_direct_install_and_update_pack_validate_async_and_skip_revalidation_for_wrappers(
+    mock_client: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Direct callers validate asynchronously; pre-validated wrappers skip duplicate validation."""
+    policy = packs.PackSecurityPolicy(allowed_source_hosts=("10.20.0.0/16",))
+    url = "https://artifacts.example/pack.crbl"
+    dns_calls = 0
+
+    def _slow_getaddrinfo(_host: str, port: int, **_kwargs: object) -> list[tuple[object, ...]]:
+        nonlocal dns_calls
+        dns_calls += 1
+        time.sleep(0.08)
+        return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("10.20.1.5", port))]
+
+    async def _fake_stage(*_args: object, **_kwargs: object) -> tuple[str, None]:
+        return "staged-pack.crbl", None
+
+    monkeypatch.setattr(packs.socket, "getaddrinfo", _slow_getaddrinfo)
+    monkeypatch.setattr(packs, "_stage_remote_https_pack", _fake_stage)
+
+    # Direct raw calls enforce async validation without preflight.
+    ticks = 0
+    stop = asyncio.Event()
+
+    async def _heartbeat() -> None:
+        nonlocal ticks
+        while not stop.is_set():
+            await asyncio.sleep(0.01)
+            ticks += 1
+
+    hb_task = asyncio.create_task(_heartbeat())
+    try:
+        await packs.install_pack(mock_client, timeout_ms=1234, request={"source": url}, policy=policy)
+        await packs.update_pack(
+            mock_client,
+            timeout_ms=1234,
+            pack_id="cribl-duo",
+            request=packs.PackUpdateRequest(source=url),
+            policy=policy,
+        )
+    finally:
+        stop.set()
+        await hb_task
+
+    assert dns_calls == 2
+    assert ticks >= 6
+
+    # Pre-validated wrappers skip duplicate validation and DNS.
+    validated_install = await packs.validate_pack_install_request_async({"source": url}, policy=policy)
+    validated_update = await packs.validate_pack_update_request_async(
+        pack_id="cribl-duo",
+        request=packs.PackUpdateRequest(source=url),
+        policy=policy,
+    )
+    assert dns_calls == 4
+
+    await packs.install_pack(mock_client, timeout_ms=1234, request=validated_install, policy=policy)
+    await packs.update_pack(
+        mock_client,
+        timeout_ms=1234,
+        pack_id="cribl-duo",
+        request=validated_update,
+        policy=policy,
+    )
+    assert dns_calls == 4
+
+    # Mismatched pack_id on ValidatedPackUpdateRequest is rejected.
+    with pytest.raises(ValueError, match="does not match"):
+        await packs.update_pack(
+            mock_client,
+            timeout_ms=1234,
+            pack_id="other-pack",
+            request=validated_update,
+            policy=policy,
+        )

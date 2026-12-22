@@ -1,6 +1,8 @@
 """Unit tests for Pack MCP tool wrappers."""
 
+import asyncio
 import socket
+import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from types import SimpleNamespace
@@ -618,3 +620,119 @@ async def test_upload_pack_tool_rejects_traversal_symlinks_oversized_and_unconfi
         request_body=b"ok",
         timeout_ms=10000,
     )
+
+
+async def test_install_and_update_pack_tools_offload_dns_and_validate_once(
+    deps: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """install_pack and update_pack tools must offload CIDR DNS and validate each request once."""
+    deps.config = CriblConfig(
+        url="https://cribl.example.com/api/v1",
+        username="user",
+        password="pass",
+        allowed_pack_source_hosts=("10.20.0.0/16",),
+    )
+    deps.resolve_config.return_value = deps.config
+    url = "https://artifacts.example/pack.crbl"
+    dns_calls = 0
+
+    def _slow_getaddrinfo(_host: str, port: int, **_kwargs: object) -> list[tuple[object, ...]]:
+        nonlocal dns_calls
+        dns_calls += 1
+        time.sleep(0.1)
+        return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("10.20.1.5", port))]
+
+    async def _fake_stage(*_args: object, **_kwargs: object) -> tuple[str, None]:
+        return "staged-pack.crbl", None
+
+    monkeypatch.setattr(packs_ops.socket, "getaddrinfo", _slow_getaddrinfo)
+    monkeypatch.setattr(packs_ops, "_stage_remote_https_pack", _fake_stage)
+
+    app = FastMCP("test-packs-async-dns")
+    register_pack_tools(app, deps=deps)
+
+    ticks = 0
+    stop = asyncio.Event()
+
+    async def _heartbeat() -> None:
+        nonlocal ticks
+        while not stop.is_set():
+            await asyncio.sleep(0.01)
+            ticks += 1
+
+    async with Client(app) as client:
+        hb_task = asyncio.create_task(_heartbeat())
+        try:
+            install_res = await client.call_tool(
+                "install_pack",
+                {"server": "local", "request": {"id": "demo-pack", "source": url}},
+            )
+            install_dns_calls = dns_calls
+            update_res = await client.call_tool(
+                "update_pack",
+                {"server": "local", "pack_id": "demo-pack", "source": url},
+            )
+            total_dns_calls = dns_calls
+        finally:
+            stop.set()
+            await hb_task
+
+    assert cast("dict[str, Any]", install_res.data)["install"]["status"] == "ok"
+    assert cast("dict[str, Any]", update_res.data)["update"]["status"] == "ok"
+    assert install_dns_calls == 1
+    assert total_dns_calls == 2
+    assert ticks >= 8
+
+
+async def test_install_pack_tool_cidr_rejection_offloads_dns_without_token_acquisition(
+    deps: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Rejected CIDR-allowlisted hostnames must resolve off the event loop before token acquisition."""
+    deps.config = CriblConfig(
+        url="https://cribl.example.com/api/v1",
+        username="user",
+        password="pass",
+        allowed_pack_source_hosts=("10.20.0.0/16",),
+    )
+    deps.resolve_config.return_value = deps.config
+    dns_calls = 0
+
+    def _slow_disallowed_dns(_host: str, port: int, **_kwargs: object) -> list[tuple[object, ...]]:
+        nonlocal dns_calls
+        dns_calls += 1
+        time.sleep(0.1)
+        return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("169.254.169.254", port))]
+
+    monkeypatch.setattr(packs_ops.socket, "getaddrinfo", _slow_disallowed_dns)
+
+    app = FastMCP("test-packs-async-reject")
+    register_pack_tools(app, deps=deps)
+
+    ticks = 0
+    stop = asyncio.Event()
+
+    async def _heartbeat() -> None:
+        nonlocal ticks
+        while not stop.is_set():
+            await asyncio.sleep(0.01)
+            ticks += 1
+
+    async with Client(app) as client:
+        hb_task = asyncio.create_task(_heartbeat())
+        try:
+            result = await client.call_tool(
+                "install_pack",
+                {"server": "local", "request": {"id": "demo-pack", "source": "https://blocked.example/pack.crbl"}},
+            )
+        finally:
+            stop.set()
+            await hb_task
+
+    assert cast("dict[str, Any]", result.data)["install"]["status"] == "validation_error"
+    assert "not in allowed_pack_source_hosts" in cast("dict[str, Any]", result.data)["install"]["message"]
+    assert dns_calls == 1
+    assert ticks >= 4
+    deps.token_manager.get_security.assert_not_awaited()
+    deps.create_cp.assert_not_called()
