@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import json
+import threading
 import warnings
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
@@ -388,3 +389,61 @@ def test_separate_event_loops_receive_isolated_pools_without_warnings() -> None:
     assert clients[0] is not clients[1]
     resource_warnings = [w for w in caught if issubclass(w.category, ResourceWarning)]
     assert resource_warnings == []
+
+
+async def test_connect_to_server_offloads_config_resolution_to_worker_thread(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """connect_to_server should resolve config via resolve_async off the event loop thread."""
+    config = _config(server_name="golden.oak")
+    security = Security(bearer_auth="token")
+    manager = SimpleNamespace(get_security=AsyncMock(return_value=security))
+    client = MagicMock()
+    loop = asyncio.get_running_loop()
+    loop_thread_id = threading.get_ident()
+    resolve_thread_ids: list[int] = []
+    entered_resolve = asyncio.Event()
+    release_resolve = threading.Event()
+
+    @asynccontextmanager
+    async def _create_control_plane(
+        cp_config: CriblConfig,
+        *,
+        security: object | None = None,
+    ) -> AsyncGenerator[MagicMock]:
+        assert cp_config is config
+        assert security is not None
+        yield client
+
+    def _blocking_resolve(server: str | None) -> CriblConfig:
+        assert server == "golden.oak"
+        resolve_thread_ids.append(threading.get_ident())
+        loop.call_soon_threadsafe(entered_resolve.set)
+        assert release_resolve.wait(timeout=2.0)
+        return config
+
+    monkeypatch.setattr(cribl_client_module.CriblConfig, "resolve", staticmethod(_blocking_resolve))
+    monkeypatch.setattr(cribl_client_module, "get_token_manager", lambda _cfg: manager)
+    monkeypatch.setattr(cribl_client_module, "create_control_plane", _create_control_plane)
+
+    async def _open_connection() -> str:
+        async with cribl_client_module.connect_to_server("golden.oak") as resolved:
+            assert resolved.config is config
+            assert resolved.client is client
+            return resolved.server_name
+
+    connect_task = asyncio.create_task(_open_connection())
+    await asyncio.wait_for(entered_resolve.wait(), timeout=2.0)
+
+    concurrent_ticks = 0
+    for _ in range(5):
+        await asyncio.sleep(0.005)
+        concurrent_ticks += 1
+
+    assert not connect_task.done()
+    release_resolve.set()
+
+    assert await connect_task == "golden.oak"
+    assert resolve_thread_ids
+    assert resolve_thread_ids[0] != loop_thread_id
+    assert concurrent_ticks == 5

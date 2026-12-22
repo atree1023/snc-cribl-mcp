@@ -26,7 +26,7 @@ from ..operations.packs import (
     validate_pack_update_request,
     validate_pack_upload_request,
 )
-from .common import resolve_tool_deps
+from .common import resolve_tool_deps_async
 from .params import (
     AllowCustomFunctions,
     PackCounts,
@@ -128,7 +128,7 @@ async def _run_pack_operation(
     """Resolve dependencies, run one Pack operation, and wrap the response."""
     await ctx.info(call.log_message)
 
-    resolved_deps = resolve_tool_deps(deps, call.server)
+    resolved_deps = await resolve_tool_deps_async(deps, call.server)
     policy = _pack_security_policy(resolved_deps)
     validation_payload = _validate_requested_scope(call)
     if validation_payload is not None:

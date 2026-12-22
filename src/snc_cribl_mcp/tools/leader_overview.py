@@ -5,6 +5,7 @@ from typing import Any
 
 from fastmcp import Context, FastMCP
 
+from .common import resolve_tool_deps_async
 from .params import Server
 
 
@@ -31,15 +32,14 @@ def register(app: FastMCP, *, deps: SimpleNamespace) -> None:
         },
     )
     async def get_leader_overview(ctx: Context, server: Server = None) -> dict[str, Any]:
-        config = deps.resolve_config(server)
-        token_manager = deps.get_token_manager(config)
-        security = await token_manager.get_security()
-        async with deps.create_cp(config, security=security) as client:
-            return await deps.collect_leader_overview(
+        resolved_deps = await resolve_tool_deps_async(deps, server)
+        security = await resolved_deps.token_manager.get_security()
+        async with resolved_deps.create_cp(resolved_deps.config, security=security) as client:
+            return await resolved_deps.collect_leader_overview(
                 client,
-                config=config,
+                config=resolved_deps.config,
                 security=security,
-                products=deps.products,
+                products=resolved_deps.products,
                 ctx=ctx,
             )
 

@@ -1,14 +1,20 @@
 """Unit tests for config.toml parsing and validation helpers."""
 
+import asyncio
 import textwrap
+import threading
+import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from pydantic import ValidationError
 
 import snc_cribl_mcp.config as config_module
 from snc_cribl_mcp.config import CriblConfig, server_env_fragment
+from snc_cribl_mcp.tools.common import resolve_tool_deps_async
 
 
 def _write_config(path: Path, content: str) -> None:
@@ -786,3 +792,150 @@ def test_cribl_config_accepts_url_alias_and_base_url_name() -> None:
 def test_server_env_fragment_normalizes_values(raw_value: str, expected: str) -> None:
     """server_env_fragment should normalize names into uppercase env-safe fragments."""
     assert server_env_fragment(raw_value) == expected
+
+
+async def test_resolve_async_runs_on_worker_thread_without_blocking_event_loop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CriblConfig.resolve_async should offload blocking keyring I/O off the event loop."""
+    config_path = tmp_path / "config.toml"
+    _write_config(
+        config_path,
+        """
+        [golden.oak]
+        url = "https://cribl.example.com"
+        """,
+    )
+    monkeypatch.setattr(config_module, "CONFIG_PATH", config_path)
+    monkeypatch.setattr(config_module, "_get_local_username", lambda: "alice")
+    config_module.clear_config_cache()
+
+    loop = asyncio.get_running_loop()
+    loop_thread_id = threading.get_ident()
+    keyring_thread_ids: list[int] = []
+    entered_keyring = asyncio.Event()
+    release_keyring = threading.Event()
+
+    def _slow_keyring(service_name: str, username: str) -> str:
+        assert service_name == "snc-cribl-mcp:golden.oak"
+        assert username == "alice"
+        keyring_thread_ids.append(threading.get_ident())
+        loop.call_soon_threadsafe(entered_keyring.set)
+        assert release_keyring.wait(timeout=2.0)
+        return "keyring-secret"
+
+    monkeypatch.setattr(config_module.keyring, "get_password", _slow_keyring)
+
+    resolve_task = asyncio.create_task(CriblConfig.resolve_async("golden.oak"))
+    await asyncio.wait_for(entered_keyring.wait(), timeout=2.0)
+
+    ticks = 0
+    for _ in range(5):
+        await asyncio.sleep(0.005)
+        ticks += 1
+
+    assert not resolve_task.done()
+    release_keyring.set()
+    resolved = await resolve_task
+
+    assert resolved.server_name == "golden.oak"
+    assert resolved.username == "alice"
+    assert resolved.password == "keyring-secret"
+    assert keyring_thread_ids
+    assert keyring_thread_ids[0] != loop_thread_id
+    assert ticks == 5
+
+
+async def test_resolve_async_propagates_resolution_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Errors raised by CriblConfig.resolve should propagate unchanged through resolve_async."""
+    config_path = tmp_path / "config.toml"
+    _write_config(
+        config_path,
+        """
+        [alpha]
+        url = "https://alpha.example.com"
+        username = "user"
+        password = "pass"
+        """,
+    )
+    monkeypatch.setattr(config_module, "CONFIG_PATH", config_path)
+    config_module.clear_config_cache()
+
+    with pytest.raises(RuntimeError, match="Server 'missing' not configured"):
+        await CriblConfig.resolve_async("missing")
+
+
+async def test_resolve_tool_deps_async_supports_async_and_sync_resolvers() -> None:
+    """resolve_tool_deps_async should await async resolvers and accept sync stubs directly."""
+    config = CriblConfig(
+        url="https://cribl.example.com/api/v1",
+        username="user",
+        password="pass",
+    )
+    token_manager = object()
+
+    async_resolver = AsyncMock(return_value=config)
+    async_deps = SimpleNamespace(
+        resolve_config=async_resolver,
+        get_token_manager=MagicMock(return_value=token_manager),
+    )
+    resolved_async = await resolve_tool_deps_async(async_deps, "prod")
+    assert resolved_async.config is config
+    assert resolved_async.token_manager is token_manager
+    async_resolver.assert_awaited_once_with("prod")
+
+    sync_resolver = MagicMock(return_value=config)
+    sync_deps = SimpleNamespace(
+        resolve_config=sync_resolver,
+        get_token_manager=MagicMock(return_value=token_manager),
+    )
+    resolved_sync = await resolve_tool_deps_async(sync_deps, "dev")
+    assert resolved_sync.config is config
+    assert resolved_sync.token_manager is token_manager
+    sync_resolver.assert_called_once_with("dev")
+
+
+async def test_resolve_async_avoids_event_loop_stall_during_slow_keyring(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A slow blocking keyring lookup should not stall a concurrent timer coroutine."""
+    config_path = tmp_path / "config.toml"
+    _write_config(
+        config_path,
+        """
+        [golden.oak]
+        url = "https://cribl.example.com"
+        """,
+    )
+    monkeypatch.setattr(config_module, "CONFIG_PATH", config_path)
+    monkeypatch.setattr(config_module, "_get_local_username", lambda: "alice")
+    config_module.clear_config_cache()
+
+    block_seconds = 0.12
+
+    def _blocking_keyring(_service_name: str, _username: str) -> str:
+        time.sleep(block_seconds)
+        return "delayed-secret"
+
+    monkeypatch.setattr(config_module.keyring, "get_password", _blocking_keyring)
+
+    resolve_task = asyncio.create_task(CriblConfig.resolve_async("golden.oak"))
+    max_gap = 0.0
+    ticks = 0
+    previous = time.perf_counter()
+    while not resolve_task.done():
+        await asyncio.sleep(0.01)
+        now = time.perf_counter()
+        max_gap = max(max_gap, now - previous)
+        previous = now
+        ticks += 1
+
+    resolved = await resolve_task
+    assert resolved.password == "delayed-secret"
+    assert ticks >= 3
+    assert max_gap < block_seconds
