@@ -2,8 +2,8 @@
 
 import asyncio
 import json
-from collections.abc import Generator
-from contextlib import contextmanager
+from collections.abc import AsyncGenerator, Generator
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -337,7 +337,17 @@ class TestModuleErrorBoundaries:
             selector="default",
             matched_by="id",
         )
-        monkeypatch.setattr(group_sync, "_resolve_group", AsyncMock(return_value=resolved_group))
+        pair = (
+            SimpleNamespace(server_name="source", config=SimpleNamespace(timeout_ms=1000), client=object()),
+            SimpleNamespace(server_name="target", config=SimpleNamespace(timeout_ms=1000), client=object()),
+        )
+
+        @asynccontextmanager
+        async def _pair(_source: str, _target: str) -> AsyncGenerator[tuple[SimpleNamespace, SimpleNamespace]]:
+            yield pair
+
+        monkeypatch.setattr(group_sync, "connect_server_pair", _pair)
+        monkeypatch.setattr(group_sync, "_resolve_group_selector", AsyncMock(return_value=resolved_group))
         monkeypatch.setattr(group_sync, "validate_resource_sync", AsyncMock(side_effect=api_err))
 
         result = await group_sync.validate_group_config_sync(

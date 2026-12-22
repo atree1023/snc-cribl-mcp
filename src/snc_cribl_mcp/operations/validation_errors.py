@@ -18,6 +18,8 @@ from fastmcp import Context
 from pydantic import ValidationError
 
 from ..models.json_types import JsonValue
+from .redaction import is_sensitive_field_name as _is_sensitive_field_name
+from .redaction import redact_all_values as _redact_all_values
 from .redaction import redact_sensitive_values as _redact_sensitive_values
 
 MAX_JSON_VALUE_LENGTH = 500
@@ -224,12 +226,19 @@ def _extract_field_value(
     if resolved_item is None:
         return None
     try:
-        current: JsonValue = resolved_item.get(type_field) if type_field and type_field in resolved_item else resolved_item
+        current: JsonValue
+        if type_field and type_field in resolved_item:
+            current = resolved_item[type_field]
+            has_sensitive_key = _is_sensitive_field_name(type_field)
+        else:
+            current = resolved_item
+            has_sensitive_key = False
 
         # Navigate the field path, stopping one level before the error field
         path_to_navigate = field_path[:-1] if field_path else []
         for part in path_to_navigate:
             if isinstance(current, dict) and part in current:
+                has_sensitive_key = has_sensitive_key or _is_sensitive_field_name(part)
                 current = current[part]
             elif isinstance(current, list):
                 idx = int(part)
@@ -241,7 +250,9 @@ def _extract_field_value(
     except KeyError, TypeError, IndexError, ValueError:
         return None
     else:
-        return current
+        if current is not None and has_sensitive_key:
+            return cast("JsonValue", _redact_all_values(current))
+        return cast("JsonValue", current)
 
 
 def _format_json_value(value: object, max_length: int = MAX_JSON_VALUE_LENGTH) -> str:
