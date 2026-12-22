@@ -1089,7 +1089,6 @@ class _StrictGroupsEnvelope(BaseModel):
 class TestReportResponseValidationError:
     """Tests for shared ResponseValidationError formatting and MCP notification redaction."""
 
-    @pytest.mark.asyncio
     async def test_report_redacts_secrets_from_ctx_error_and_preserves_diagnostics(self) -> None:
         """MCP error notifications must omit raw secrets while keeping actionable context."""
         secrets = {

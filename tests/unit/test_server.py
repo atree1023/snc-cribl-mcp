@@ -246,7 +246,6 @@ class TestCriblConfig:
 class TestTokenManager:
     """Tests for TokenManager token handling and refresh logic."""
 
-    @pytest.mark.asyncio
     async def test_get_security_with_existing_token(self) -> None:
         """Test getting a token when one is already cached."""
         config = CriblConfig(
@@ -260,7 +259,6 @@ class TestTokenManager:
         security = await manager.get_security()
         assert security.bearer_auth == "cached-token"
 
-    @pytest.mark.asyncio
     async def test_get_security_fetches_new_token(
         self,
     ) -> None:
@@ -282,7 +280,6 @@ class TestTokenManager:
 
         mock_request.assert_awaited_once()
 
-    @pytest.mark.asyncio
     async def test_get_security_caches_fetched_token(
         self,
     ) -> None:
@@ -304,7 +301,6 @@ class TestTokenManager:
         assert security1.bearer_auth == security2.bearer_auth == "cached-token"
         mock_request.assert_awaited_once()
 
-    @pytest.mark.asyncio
     async def test_fetch_new_token_missing_credentials(self) -> None:
         """Test that fetching a new token without credentials raises an error."""
         config = CriblConfig(
@@ -320,7 +316,6 @@ class TestTokenManager:
         with pytest.raises(RuntimeError, match="Username/password or client_id/client_secret"):
             await manager.get_security()
 
-    @pytest.mark.asyncio
     async def test_fetch_new_token_empty_response(
         self,
     ) -> None:
@@ -342,7 +337,6 @@ class TestTokenManager:
 class TestCreateControlPlane:
     """Tests for the create_control_plane context manager."""
 
-    @pytest.mark.asyncio
     async def test_creates_client_with_token(self) -> None:
         """Test creating a control plane client with bearer token."""
         config = CriblConfig(
@@ -354,7 +348,6 @@ class TestCreateControlPlane:
         async with create_control_plane(config, security=security) as client:
             assert client is not None
 
-    @pytest.mark.asyncio
     async def test_creates_client_without_token(self) -> None:
         """Test creating a control plane client without bearer token."""
         config = CriblConfig(
@@ -382,7 +375,6 @@ class TestSerializeConfigGroup:
 class TestCollectProductGroups:
     """Tests for collect_product_groups function."""
 
-    @pytest.mark.asyncio
     async def test_collect_groups_success(
         self,
         sample_config_group: dict[str, Any],
@@ -411,7 +403,6 @@ class TestCollectProductGroups:
         assert result["reported_count"] == 1
         assert len(result["items"]) == 1
 
-    @pytest.mark.asyncio
     async def test_collect_groups_supports_current_sdk_result_wrapper(
         self,
         sample_config_group: dict[str, Any],
@@ -434,7 +425,6 @@ class TestCollectProductGroups:
         assert result["count"] == 1
         assert result["items"] == [sample_config_group]
 
-    @pytest.mark.asyncio
     async def test_collect_groups_empty_items(self) -> None:
         """Test collecting groups when items list is None."""
         mock_client = MagicMock()
@@ -458,7 +448,6 @@ class TestCollectProductGroups:
         assert result["count"] == 0
         assert result["items"] == []
 
-    @pytest.mark.asyncio
     async def test_collect_groups_count_none(self) -> None:
         """Test collecting groups when response.count is None (omits reported_count)."""
         mock_client = MagicMock()
@@ -483,7 +472,6 @@ class TestCollectProductGroups:
         assert result["items"] == []
         assert "reported_count" not in result
 
-    @pytest.mark.asyncio
     async def test_collect_groups_404_not_found(self) -> None:
         """Test handling of HTTP 404 for unavailable product."""
         mock_client = MagicMock()
@@ -511,7 +499,6 @@ class TestCollectProductGroups:
         assert "404" in result["message"]
         mock_ctx.warning.assert_called_once()
 
-    @pytest.mark.asyncio
     async def test_collect_groups_api_error_non_404(self) -> None:
         """Test handling of non-404 API errors."""
         mock_client = MagicMock()
@@ -534,7 +521,6 @@ class TestCollectProductGroups:
                 ctx=mock_ctx,
             )
 
-    @pytest.mark.asyncio
     async def test_collect_groups_network_error(self) -> None:
         """Test handling of network errors."""
         mock_client = MagicMock()
@@ -554,7 +540,6 @@ class TestCollectProductGroups:
                 ctx=mock_ctx,
             )
 
-    @pytest.mark.asyncio
     async def test_collect_groups_cribl_error(self) -> None:
         """Test handling of generic Cribl SDK errors."""
         mock_client = MagicMock()
@@ -576,7 +561,6 @@ class TestCollectProductGroups:
                 ctx=mock_ctx,
             )
 
-    @pytest.mark.asyncio
     async def test_collect_groups_validation_error_returns_structured_error(self) -> None:
         """Test that SDK validation errors return a structured error response."""
         mock_client = MagicMock()
@@ -630,7 +614,6 @@ class TestCollectProductGroups:
 class TestListGroupsTool:
     """Tests for the list_groups MCP tool."""
 
-    @pytest.mark.asyncio
     async def test_list_groups_success(
         self,
         sample_config_group: dict[str, Any],
@@ -676,7 +659,6 @@ class TestListGroupsTool:
             assert data["groups"]["stream"]["status"] == "ok"
             assert data["groups"]["edge"]["status"] == "ok"
 
-    @pytest.mark.asyncio
     async def test_list_groups_with_unavailable_product(
         self,
         sample_config_group: dict[str, Any],
@@ -726,7 +708,6 @@ class TestListGroupsTool:
             assert data["groups"]["stream"]["status"] == "ok"
             assert data["groups"]["edge"]["status"] == "unavailable"
 
-    @pytest.mark.asyncio
     async def test_list_groups_json_format(
         self,
         sample_config_group: dict[str, Any],
@@ -766,7 +747,6 @@ class TestListGroupsTool:
             assert isinstance(data, dict)
             assert "groups" in data
 
-    @pytest.mark.asyncio
     async def test_list_groups_runs_products_concurrently_and_preserves_order(self) -> None:
         """list_groups_impl must collect STREAM and EDGE concurrently in deterministic key order."""
         mock_ctx = MagicMock(spec=Context)
@@ -884,7 +864,6 @@ class TestMainFunction:
 class TestAppLifespan:
     """Tests for the FastMCP server lifespan resource cleanup."""
 
-    @pytest.mark.asyncio
     async def test_lifespan_closes_pooled_http_clients_on_shutdown(self) -> None:
         """Exiting the FastMCP lifespan must close pooled HTTP clients for the active loop."""
         config = CriblConfig(
@@ -908,7 +887,6 @@ class TestAppLifespan:
 class TestValidationErrorNotificationRedaction:
     """Regression tests ensuring MCP error notifications never leak sensitive fields."""
 
-    @pytest.mark.asyncio
     async def test_collect_product_groups_redacts_secrets_in_ctx_error(self) -> None:
         """collect_product_groups must emit a redacted ctx.error notification on SDK schema drift."""
         secret = "CANARY-GROUP-SECRET-65432"
@@ -958,7 +936,6 @@ class TestValidationErrorNotificationRedaction:
         assert "groups" in logged
         assert "stream" in logged
 
-    @pytest.mark.asyncio
     async def test_list_groups_mcp_client_redacts_secret_in_output_and_log_notifications(self) -> None:
         """End-to-end FastMCP client check for schema-invalid groups response containing an apiKey."""
         canary = "CANARY-SECRET-APIKEY-98765"

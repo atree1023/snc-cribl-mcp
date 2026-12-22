@@ -91,7 +91,6 @@ class TestSerializeModel:
         assert result == {}
 
 
-@pytest.mark.asyncio
 async def test_collect_product_routes_success(mock_ctx: Context, security: Security) -> None:
     """It should read each group's routing table over direct HTTP and aggregate results."""
     requests: list[httpx.Request] = []
@@ -129,7 +128,6 @@ async def test_collect_product_routes_success(mock_ctx: Context, security: Secur
     client.routes.list_async.assert_not_called()
 
 
-@pytest.mark.asyncio
 async def test_collect_product_routes_preserves_fields_missing_from_sdk_models(
     mock_ctx: Context,
     security: Security,
@@ -159,7 +157,6 @@ async def test_collect_product_routes_preserves_fields_missing_from_sdk_models(
     assert item["groups"]["grp"]["disabled"] is True
 
 
-@pytest.mark.asyncio
 async def test_collect_product_routes_scopes_to_requested_group(mock_ctx: Context, security: Security) -> None:
     """A group_id should restrict collection to that group's routing table."""
     requests: list[httpx.Request] = []
@@ -182,7 +179,6 @@ async def test_collect_product_routes_scopes_to_requested_group(mock_ctx: Contex
     assert [str(request.url) for request in requests] == ["https://example/api/v1/m/g2/routes"]
 
 
-@pytest.mark.asyncio
 async def test_collect_product_routes_404_per_group(mock_ctx: Context, security: Security) -> None:
     """404 on a group's routes should be treated as empty for that group."""
     transport = _transport(lambda _request: httpx.Response(404, json={"message": "Not found"}))
@@ -202,7 +198,6 @@ async def test_collect_product_routes_404_per_group(mock_ctx: Context, security:
     assert getattr(mock_ctx.warning, "await_count", 0) >= 1
 
 
-@pytest.mark.asyncio
 async def test_collect_product_routes_api_error_non_404(mock_ctx: Context, security: Security) -> None:
     """Non-404 API errors should be raised as RuntimeError naming the group."""
     transport = _transport(lambda _request: httpx.Response(500, json={"message": "Boom"}))
@@ -217,7 +212,6 @@ async def test_collect_product_routes_api_error_non_404(mock_ctx: Context, secur
             )
 
 
-@pytest.mark.asyncio
 async def test_collect_product_routes_network_error(mock_ctx: Context, security: Security) -> None:
     """Network failures should be raised as RuntimeError."""
 
@@ -236,7 +230,6 @@ async def test_collect_product_routes_network_error(mock_ctx: Context, security:
             )
 
 
-@pytest.mark.asyncio
 async def test_collect_product_routes_invalid_json(mock_ctx: Context, security: Security) -> None:
     """A non-JSON body should be raised as RuntimeError instead of returning partial data."""
     transport = _transport(lambda _request: httpx.Response(200, text="<html>proxy error</html>"))
@@ -251,7 +244,6 @@ async def test_collect_product_routes_invalid_json(mock_ctx: Context, security: 
             )
 
 
-@pytest.mark.asyncio
 async def test_collect_product_routes_unavailable_product_returns_unavailable(
     mock_ctx: Context,
     security: Security,
@@ -274,7 +266,6 @@ async def test_collect_product_routes_unavailable_product_returns_unavailable(
     assert result["groups"] == []
 
 
-@pytest.mark.asyncio
 async def test_collect_product_routes_network_error_on_groups(mock_ctx: Context, security: Security) -> None:
     """Network error while listing groups should raise RuntimeError."""
     mock_client = MagicMock()
@@ -290,7 +281,6 @@ async def test_collect_product_routes_network_error_on_groups(mock_ctx: Context,
         )
 
 
-@pytest.mark.asyncio
 async def test_collect_product_routes_api_error_non_404_on_groups(mock_ctx: Context, security: Security) -> None:
     """Non-404 API error while listing groups should raise RuntimeError."""
     mock_client = MagicMock()
@@ -307,7 +297,6 @@ async def test_collect_product_routes_api_error_non_404_on_groups(mock_ctx: Cont
         )
 
 
-@pytest.mark.asyncio
 async def test_collect_product_routes_skips_groups_without_id(mock_ctx: Context, security: Security) -> None:
     """Groups without id or groupId should be skipped."""
     transport = _transport(lambda _request: httpx.Response(200, json={"items": [_routing_table("r1")], "count": 1}))

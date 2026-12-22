@@ -47,7 +47,6 @@ def mock_ctx() -> Context:
     return cast("Context", ctx)
 
 
-@pytest.mark.asyncio
 async def test_copy_resource_config_tool_forwards_arguments(mock_ctx: Context) -> None:
     """The tool should validate inputs and forward normalized arguments to the implementation."""
     impl = AsyncMock(return_value={"copied_count": 1})
@@ -87,7 +86,6 @@ async def test_copy_resource_config_tool_forwards_arguments(mock_ctx: Context) -
     )
 
 
-@pytest.mark.asyncio
 async def test_copy_resource_config_tool_requires_source_group_for_group_scoped_resources(
     mock_ctx: Context,
 ) -> None:
@@ -106,7 +104,6 @@ async def test_copy_resource_config_tool_requires_source_group_for_group_scoped_
         )
 
 
-@pytest.mark.asyncio
 async def test_copy_resource_config_tool_rejects_group_selectors_for_groups(
     mock_ctx: Context,
 ) -> None:
@@ -126,7 +123,6 @@ async def test_copy_resource_config_tool_rejects_group_selectors_for_groups(
         )
 
 
-@pytest.mark.asyncio
 async def test_copy_resource_config_tool_forwards_product_scoped_groups(mock_ctx: Context) -> None:
     """Group copies without selectors should be forwarded as product-scoped operations."""
     impl = AsyncMock(return_value={"updated_count": 1})
@@ -164,7 +160,6 @@ async def test_copy_resource_config_tool_forwards_product_scoped_groups(mock_ctx
     )
 
 
-@pytest.mark.asyncio
 async def test_copy_resource_config_tool_forwards_filters_and_dry_run(mock_ctx: Context) -> None:
     """The tool should forward item filters and dry-run controls to the implementation."""
     impl = AsyncMock(return_value={"dry_run": True, "planned_count": 2})
@@ -206,7 +201,6 @@ async def test_copy_resource_config_tool_forwards_filters_and_dry_run(mock_ctx: 
     )
 
 
-@pytest.mark.asyncio
 async def test_copy_resource_config_tool_requires_and_forwards_reviewed_plan(mock_ctx: Context) -> None:
     """Execution should require and forward the exact dry-run plan digest."""
     impl = AsyncMock(return_value={"copied_count": 1})

@@ -68,7 +68,6 @@ def mock_ctx() -> Context:
     return cast("Context", ctx)
 
 
-@pytest.mark.asyncio
 async def test_list_destinations_tool_success(deps_base: SimpleNamespace, mock_ctx: Context) -> None:
     """The tool should aggregate destinations across products and return formatted JSON."""
     # Set up token manager
@@ -133,7 +132,6 @@ async def test_list_destinations_tool_success(deps_base: SimpleNamespace, mock_c
     assert edge["total_count"] == 2
 
 
-@pytest.mark.asyncio
 async def test_list_destinations_tool_handles_unavailable_product(
     deps_base: SimpleNamespace,
     mock_ctx: Context,

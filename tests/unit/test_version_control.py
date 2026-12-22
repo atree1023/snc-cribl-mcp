@@ -444,7 +444,6 @@ def test_status_diff_and_remote_helpers_cover_response_shapes() -> None:
     assert bounded_error["message_truncated"] is True
 
 
-@pytest.mark.asyncio
 async def test_group_git_status_uses_one_coherent_local_change_snapshot(monkeypatch: pytest.MonkeyPatch) -> None:
     """Inventory metadata must not contradict the Git status in one response."""
     state = _group_payload("default", product=ProductsCore.STREAM, local_changes=1)
@@ -461,7 +460,6 @@ async def test_group_git_status_uses_one_coherent_local_change_snapshot(monkeypa
     assert target_result["git"]["clean"] is True
 
 
-@pytest.mark.asyncio
 async def test_large_change_plan_and_execution_results_are_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
     """Large replications should return one capped path preview and no raw mutation payloads."""
     state = _group_payload("default", product=ProductsCore.STREAM)
@@ -528,7 +526,6 @@ def test_deployment_order_is_parent_first_and_validates_hierarchy() -> None:
         )
 
 
-@pytest.mark.asyncio
 async def test_collect_status_supports_one_subfleet_without_parent_access(monkeypatch: pytest.MonkeyPatch) -> None:
     """A targeted read should not require the parent Fleet to be in the selected result."""
     child = _group_payload("child", product=ProductsCore.EDGE, local_changes=0, inherits="hidden-parent")
@@ -544,7 +541,6 @@ async def test_collect_status_supports_one_subfleet_without_parent_access(monkey
         await vc.collect_group_git_status("test", product="all", group="child")
 
 
-@pytest.mark.asyncio
 async def test_collect_status_omits_internal_search_groups(monkeypatch: pytest.MonkeyPatch) -> None:
     """Stream status should cover worker groups without mutating internal Search groups."""
     workers = _group_payload("workers", product=ProductsCore.STREAM, local_changes=0)
@@ -559,7 +555,6 @@ async def test_collect_status_omits_internal_search_groups(monkeypatch: pytest.M
     assert result["targets"][0]["target"]["id"] == "workers"
 
 
-@pytest.mark.asyncio
 async def test_collect_status_reads_current_sdk_group_result_wrapper(monkeypatch: pytest.MonkeyPatch) -> None:
     """Git status inventory should not turn SDK 0.11 group wrappers into zero targets."""
     workers = _group_payload("workers", product=ProductsCore.STREAM, local_changes=0)
@@ -578,7 +573,6 @@ async def test_collect_status_reads_current_sdk_group_result_wrapper(monkeypatch
     assert result["targets"][0]["target"]["id"] == "workers"
 
 
-@pytest.mark.asyncio
 async def test_collect_status_exhausts_sdk_group_pages(monkeypatch: pytest.MonkeyPatch) -> None:
     """Version-control target discovery should include groups from every SDK page."""
     first = _group_payload("first", product=ProductsCore.STREAM, local_changes=0)
@@ -593,7 +587,6 @@ async def test_collect_status_exhausts_sdk_group_pages(monkeypatch: pytest.Monke
     assert [entry["target"]["id"] for entry in result["targets"]] == ["first", "second"]
 
 
-@pytest.mark.asyncio
 async def test_collect_diff_uses_deployed_baseline_and_full_pending_guard(monkeypatch: pytest.MonkeyPatch) -> None:
     """Diff reads should compare with configVersion and hash the complete pending diff."""
     state = _group_payload("default", product=ProductsCore.STREAM)
@@ -628,7 +621,6 @@ async def test_collect_diff_uses_deployed_baseline_and_full_pending_guard(monkey
         )
 
 
-@pytest.mark.asyncio
 async def test_commit_group_requires_reviewed_plan_and_reports_push_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     """Commit-only execution should enforce plan drift and preserve a successful commit on push failure."""
     state = _group_payload("default", product=ProductsCore.STREAM)
@@ -673,7 +665,6 @@ async def test_commit_group_requires_reviewed_plan_and_reports_push_failure(monk
     assert "commit_response" not in result
 
 
-@pytest.mark.asyncio
 async def test_commit_group_uses_selected_file_diff_for_line_counts(monkeypatch: pytest.MonkeyPatch) -> None:
     """Selective commits should report only the reviewed files' pre-commit line counts."""
     state = _group_payload("default", product=ProductsCore.STREAM)
@@ -705,7 +696,6 @@ async def test_commit_group_uses_selected_file_diff_for_line_counts(monkeypatch:
     assert result["commit"]["line_changes"] == {"total": 3, "insertions": 2, "deletions": 1}
 
 
-@pytest.mark.asyncio
 async def test_deploy_explicit_version_commits_leader_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
     """Explicit deploy should use the requested hash and make a scoped Leader metadata commit."""
     state = _group_payload("default", product=ProductsCore.STREAM, local_changes=0)
@@ -752,7 +742,6 @@ async def test_deploy_explicit_version_commits_leader_metadata(monkeypatch: pyte
         )
 
 
-@pytest.mark.asyncio
 async def test_commit_and_deploy_group_runs_complete_workflow(monkeypatch: pytest.MonkeyPatch) -> None:
     """Single-target workflow should commit, deploy, sync the Leader, and push in order."""
     state = _group_payload("fleet", product=ProductsCore.EDGE)
@@ -783,7 +772,6 @@ async def test_commit_and_deploy_group_runs_complete_workflow(monkeypatch: pytes
     assert harness.push_count == 1
 
 
-@pytest.mark.asyncio
 async def test_commit_and_deploy_group_ignores_leader_metadata_before_deploy(monkeypatch: pytest.MonkeyPatch) -> None:
     """Ordinary Leader deployment metadata must not block group deployment."""
     state = _group_payload("default", product=ProductsCore.STREAM)
@@ -811,7 +799,6 @@ async def test_commit_and_deploy_group_ignores_leader_metadata_before_deploy(mon
     assert not harness.global_dirty
 
 
-@pytest.mark.asyncio
 async def test_targeted_subfleet_blocks_until_parent_is_committed_and_deployed(monkeypatch: pytest.MonkeyPatch) -> None:
     """A specific subfleet workflow should not leapfrog pending parent configuration."""
     parent = _group_payload("parent", product=ProductsCore.EDGE, local_changes=1)
@@ -839,7 +826,6 @@ async def test_targeted_subfleet_blocks_until_parent_is_committed_and_deployed(m
         )
 
 
-@pytest.mark.asyncio
 async def test_commit_and_deploy_all_rechecks_descendants_and_deploys_parent_first(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -902,7 +888,6 @@ async def test_commit_and_deploy_all_rechecks_descendants_and_deploys_parent_fir
     assert harness.push_count == 0
 
 
-@pytest.mark.asyncio
 async def test_leader_git_diff_exposes_only_deployment_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
     """The read-only Leader diff should close the groups.yml blocker inspection loop."""
     harness = _Harness()
@@ -916,7 +901,6 @@ async def test_leader_git_diff_exposes_only_deployment_metadata(monkeypatch: pyt
     assert result["summary"]["paths"] == ["local/cribl/groups.yml"]
 
 
-@pytest.mark.asyncio
 async def test_commit_and_deploy_all_manifest_scope_includes_only_requested_edge_descendants(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -959,7 +943,6 @@ async def test_commit_and_deploy_all_manifest_scope_includes_only_requested_edge
     assert "unrelated" not in harness.commit_order
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("ancestor_state", ["dirty", "undeployed", "unreadable"])
 async def test_manifest_scope_blocks_unsettled_external_ancestors(monkeypatch: pytest.MonkeyPatch, ancestor_state: str) -> None:
     """Child-only scope must still require the entire external parent chain to be settled."""
@@ -999,7 +982,6 @@ async def test_manifest_scope_blocks_unsettled_external_ancestors(monkeypatch: p
     assert harness.push_count == 0
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("invalid_hierarchy", ["missing", "cycle"])
 async def test_manifest_scope_rejects_invalid_full_hierarchy(monkeypatch: pytest.MonkeyPatch, invalid_hierarchy: str) -> None:
     """Filtering must not hide an actually missing parent or a cycle in its ancestor chain."""
@@ -1015,7 +997,6 @@ async def test_manifest_scope_rejects_invalid_full_hierarchy(monkeypatch: pytest
     assert harness.commit_order == harness.deploy_order == []
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("ancestor_drift", "push_outcome"),
     [
@@ -1168,7 +1149,6 @@ async def test_manifest_child_only_receipt_uses_full_hierarchy(  # ruff: ignore[
         assert harness.push_count == 0
 
 
-@pytest.mark.asyncio
 async def test_commit_and_deploy_all_uses_precommit_diff_line_counts_across_targets(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1199,7 +1179,6 @@ async def test_commit_and_deploy_all_uses_precommit_diff_line_counts_across_targ
         assert commit_result["commit"]["line_changes"]["deletions"] == commit_result["changes"]["deleted_lines"]
 
 
-@pytest.mark.asyncio
 async def test_commit_and_deploy_all_stops_before_deploy_after_commit_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     """Default all-target failure handling should avoid starting a partial deployment phase."""
     first = _group_payload("a", product=ProductsCore.STREAM)
@@ -1223,7 +1202,6 @@ async def test_commit_and_deploy_all_stops_before_deploy_after_commit_failure(mo
     assert harness.deploy_order == []
 
 
-@pytest.mark.asyncio
 async def test_commit_and_deploy_all_skips_descendants_after_parent_failures(monkeypatch: pytest.MonkeyPatch) -> None:
     """Continue-on-error mode must keep failed Edge parents ahead of, and block, descendants."""
     parent = _group_payload("parent", product=ProductsCore.EDGE)
@@ -1260,7 +1238,6 @@ async def test_commit_and_deploy_all_skips_descendants_after_parent_failures(mon
     assert result["deploy_results"][0]["control_plane_version_confirmed"] is True
 
 
-@pytest.mark.asyncio
 async def test_commit_and_deploy_all_skips_descendant_deploy_after_parent_deploy_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1297,7 +1274,6 @@ async def test_commit_and_deploy_all_skips_descendant_deploy_after_parent_deploy
     assert harness.deploy_order == ["sibling"]
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("messages", [["raw remote push output"], []])
 async def test_push_accepts_real_sdk_string_response(httpx_mock: HTTPXMock, messages: list[str]) -> None:
     """The installed SDK must parse successful HTTP push responses without model-item serialization."""
@@ -1405,7 +1381,6 @@ async def test_sdk_commit_deploy_keeps_remote_push_separate(
             assert harness.push_count == 1
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("status_code", [401, 500])
 async def test_push_preserves_real_sdk_errors(httpx_mock: HTTPXMock, status_code: int) -> None:
     """Rejected and failed pushes must still propagate the SDK error instead of reporting success."""
@@ -1424,7 +1399,6 @@ async def test_push_preserves_real_sdk_errors(httpx_mock: HTTPXMock, status_code
     assert len(httpx_mock.get_requests()) == 1
 
 
-@pytest.mark.asyncio
 async def test_commit_group_reports_string_push_success(monkeypatch: pytest.MonkeyPatch) -> None:
     """A commit-only workflow must mark a successful CountedString push as completed."""
     harness = _Harness((ProductsCore.STREAM, _group_payload("default", product=ProductsCore.STREAM)))
@@ -1453,7 +1427,6 @@ async def test_commit_group_reports_string_push_success(monkeypatch: pytest.Monk
     assert harness.global_ahead == 0
 
 
-@pytest.mark.asyncio
 async def test_push_config_git_preflight_and_execution(monkeypatch: pytest.MonkeyPatch) -> None:
     """Remote push should be review-gated and block unsafe remote states."""
     harness = _Harness()
@@ -1490,7 +1463,6 @@ async def test_push_config_git_preflight_and_execution(monkeypatch: pytest.Monke
         )
 
 
-@pytest.mark.asyncio
 async def test_noop_paths_and_plan_validation(monkeypatch: pytest.MonkeyPatch) -> None:
     """Clean and already deployed targets should return no-op results without mutations."""
     state = _group_payload(
@@ -1886,7 +1858,6 @@ def _inject_workflow_failure(harness: _Harness, failure: str | None) -> None:
     harness.client.versions.commits.create_async.side_effect = _commit
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("failure", "expected_order", "error_phase"),
     [
@@ -1956,7 +1927,6 @@ async def test_groups_first_sequence_and_partial_failures(
     assert (harness.global_ahead == 0) is (failure != "push")
 
 
-@pytest.mark.asyncio
 async def test_groups_first_run_leaves_nothing_pending(monkeypatch: pytest.MonkeyPatch) -> None:
     """After a clean run every selected fleet runs its own commit and the next plan is a no-op."""
     parent = _group_payload("parent", product=ProductsCore.EDGE)
@@ -1978,7 +1948,6 @@ async def test_groups_first_run_leaves_nothing_pending(monkeypatch: pytest.Monke
     assert followup["push_action"] == "noop"
 
 
-@pytest.mark.asyncio
 async def test_leader_commit_plan_guards_paths_beyond_preview(monkeypatch: pytest.MonkeyPatch) -> None:
     """A Leader edit beyond the public preview still invalidates the reviewed plan."""
     harness = _Harness((ProductsCore.STREAM, _group_payload("default", product=ProductsCore.STREAM)))
@@ -1996,7 +1965,6 @@ async def test_leader_commit_plan_guards_paths_beyond_preview(monkeypatch: pytes
     harness.client.versions.commits.create_async.assert_not_awaited()
 
 
-@pytest.mark.asyncio
 async def test_leader_files_changed_during_the_run_are_left_pending(monkeypatch: pytest.MonkeyPatch) -> None:
     """Only content that was reviewed is committed; later edits are reported, never swept in."""
     harness = _Harness((ProductsCore.STREAM, _group_payload("default", product=ProductsCore.STREAM)))
@@ -2021,7 +1989,6 @@ async def test_leader_files_changed_during_the_run_are_left_pending(monkeypatch:
     assert harness.global_extra_paths == ["local/cribl/settings.yml", "local/cribl/late.yml"]
 
 
-@pytest.mark.asyncio
 async def test_mappings_only_selection_commits_leader_and_deploys_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
     """An empty deployment selection still commits and pushes the reviewed Leader files."""
     unrelated = _group_payload("unrelated", product=ProductsCore.EDGE)
@@ -2041,7 +2008,6 @@ async def test_mappings_only_selection_commits_leader_and_deploys_nothing(monkey
     assert unrelated["git"]["localChanges"] == 1
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("ahead", [0, 2])
 async def test_stale_leader_metadata_is_committed_without_any_deployment(monkeypatch: pytest.MonkeyPatch, ahead: int) -> None:
     """A Leader left dirty by an earlier run is repaired even when every group is already deployed."""
@@ -2065,7 +2031,6 @@ async def test_stale_leader_metadata_is_committed_without_any_deployment(monkeyp
     assert harness.global_ahead == 0
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("ahead", [0, 3])
 async def test_push_runs_only_when_there_is_something_to_push(monkeypatch: pytest.MonkeyPatch, ahead: int) -> None:
     """A settled Leader is a no-op; earlier unpushed commits are still pushed."""
@@ -2084,7 +2049,6 @@ async def test_push_runs_only_when_there_is_something_to_push(monkeypatch: pytes
     assert harness.mutation_order == (["push"] if ahead else [])
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("failure", "reason"),
     [
@@ -2115,7 +2079,6 @@ async def test_all_target_push_preflight_blocks_before_any_mutation(
     assert bool(local["blocked_reasons"]) is (failure == "conflict")
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["no_diff", "too_big"])
 async def test_unreviewable_leader_file_blocks_the_workflow(monkeypatch: pytest.MonkeyPatch, kind: str) -> None:
     """A pending Leader file whose content cannot be reviewed blocks before any mutation."""
@@ -2159,7 +2122,6 @@ def test_same_version_matches_abbreviated_and_full_commit_hashes(left: str | Non
     assert vc._same_version(left, right) is same
 
 
-@pytest.mark.asyncio
 async def test_full_hash_deployed_version_is_not_reported_as_pending(monkeypatch: pytest.MonkeyPatch) -> None:
     """A group deployed at the full form of its abbreviated commit is in sync, not awaiting deployment."""
     full = "0b9d4787fef77e2a56bbdddb9cee4d4621f04e11"
@@ -2175,7 +2137,6 @@ async def test_full_hash_deployed_version_is_not_reported_as_pending(monkeypatch
     assert plan["leader_commit"]["action"] == "noop"
 
 
-@pytest.mark.asyncio
 async def test_leader_commit_ignores_unrelated_files_returned_for_an_untracked_selection(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2705,7 +2666,6 @@ async def test_scoped_diff_excludes_unrelated_changes_before_paging_and_hashing(
         assert first["pending_diff_sha256"] != second["pending_diff_sha256"]
 
 
-@pytest.mark.asyncio
 async def test_all_plan_blocks_push_only_conflicted_leader_without_duplicate_reasons(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2737,7 +2697,6 @@ async def test_all_plan_blocks_push_only_conflicted_leader_without_duplicate_rea
     assert local_plan["blocked_reasons"] == []
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("scenario", ["dirty", "undeployed", "unreadable", "missing", "cycle"])
 async def test_edge_ancestor_preflight_parity_between_single_target_and_manifest(
     monkeypatch: pytest.MonkeyPatch, scenario: str
@@ -2795,7 +2754,6 @@ async def test_edge_ancestor_preflight_parity_between_single_target_and_manifest
         assert [item["target"]["id"] for item in single_ancestors] == ["root", "mid"]
 
 
-@pytest.mark.asyncio
 async def test_push_config_git_emits_canonical_leader_blocked_reason_order(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

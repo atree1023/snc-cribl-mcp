@@ -56,7 +56,6 @@ def test_system_settings_http_client_requires_httpx_client() -> None:
         sdk_http_client(cast("CriblControlPlane", client))
 
 
-@pytest.mark.asyncio
 async def test_system_settings_resolved_security_prefers_provider() -> None:
     """Direct settings calls should use fresh security when a provider exists."""
     fresh_security = Security(bearer_auth="fresh-token")
@@ -78,7 +77,6 @@ def test_first_settings_item_rejects_missing_and_malformed_payloads() -> None:
         system_settings_module._first_settings_item({"items": ["not-an-object"]})
 
 
-@pytest.mark.asyncio
 async def test_patch_system_settings_uses_direct_patch_api() -> None:
     """System settings patching should send the raw settings payload to the direct endpoint."""
     requests: list[httpx.Request] = []
@@ -99,7 +97,6 @@ async def test_patch_system_settings_uses_direct_patch_api() -> None:
     assert requests[0].headers["Authorization"] == "Bearer token"
 
 
-@pytest.mark.asyncio
 async def test_get_system_settings_uses_direct_api_and_preserves_sparse_payload() -> None:
     """Direct reads should keep valid live payloads that the SDK model rejects."""
     requests: list[httpx.Request] = []
@@ -123,7 +120,6 @@ async def test_get_system_settings_uses_direct_api_and_preserves_sparse_payload(
     assert requests[0].headers["Authorization"] == "Bearer token"
 
 
-@pytest.mark.asyncio
 async def test_validate_system_settings_sync_reports_difference(monkeypatch: pytest.MonkeyPatch) -> None:
     """Validation should compare the single global settings payload."""
     source = _resolved("source")
@@ -144,7 +140,6 @@ async def test_validate_system_settings_sync_reports_difference(monkeypatch: pyt
     assert result["items"][0]["differing_paths"] == ["workers.count"]
 
 
-@pytest.mark.asyncio
 async def test_replicate_system_settings_updates_target_and_validates(monkeypatch: pytest.MonkeyPatch) -> None:
     """Replication should patch the raw target settings and validate afterward."""
     source = _resolved("source")
@@ -167,7 +162,6 @@ async def test_replicate_system_settings_updates_target_and_validates(monkeypatc
     patch_system_settings.assert_awaited_once_with(target, _settings(1))
 
 
-@pytest.mark.asyncio
 async def test_replicate_system_settings_skips_when_already_in_sync(monkeypatch: pytest.MonkeyPatch) -> None:
     """Already matching settings should not be patched."""
     source = _resolved("source")
@@ -190,7 +184,6 @@ async def test_replicate_system_settings_skips_when_already_in_sync(monkeypatch:
     patch_system_settings.assert_not_awaited()
 
 
-@pytest.mark.asyncio
 async def test_replicate_system_settings_can_skip_post_write_validation(monkeypatch: pytest.MonkeyPatch) -> None:
     """validate_after=false should not fetch target settings after the write."""
     source = _resolved("source")
@@ -213,7 +206,6 @@ async def test_replicate_system_settings_can_skip_post_write_validation(monkeypa
     assert get_system_settings.await_count == 2
 
 
-@pytest.mark.asyncio
 async def test_replicate_system_settings_reports_post_write_validation_error(monkeypatch: pytest.MonkeyPatch) -> None:
     """A failed post-write validation should not hide the successful patch."""
     source = _resolved("source")
@@ -235,7 +227,6 @@ async def test_replicate_system_settings_reports_post_write_validation_error(mon
     assert result["validation_error"] == {"type": "RuntimeError", "message": "settings unavailable"}
 
 
-@pytest.mark.asyncio
 async def test_replicate_system_settings_respects_overwrite_false(monkeypatch: pytest.MonkeyPatch) -> None:
     """Overwrite=false should skip mutation when settings differ."""
     source = _resolved("source")

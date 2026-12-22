@@ -74,7 +74,6 @@ async def _wait(manager: VersionControlJobManager, job_id: str) -> dict[str, Any
     raise AssertionError(msg)
 
 
-@pytest.mark.asyncio
 @pytest.mark.usefixtures("job_servers")
 async def test_manifest_tools_register_plan_validate_and_submit(  # ruff: ignore[too-many-locals]
     monkeypatch: pytest.MonkeyPatch,

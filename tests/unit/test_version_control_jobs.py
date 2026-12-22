@@ -88,7 +88,6 @@ async def _wait_for_terminal(manager: VersionControlJobManager, job_id: str) -> 
     raise AssertionError(msg)
 
 
-@pytest.mark.asyncio
 async def test_blocking_mutation_runs_off_event_loop_and_returns_bounded_result() -> None:
     """A blocking SDK operation should not prevent job status polling."""
     manager = VersionControlJobManager()
@@ -134,7 +133,6 @@ async def test_blocking_mutation_runs_off_event_loop_and_returns_bounded_result(
     assert completed["completed_at"] is not None
 
 
-@pytest.mark.asyncio
 async def test_jobs_serialize_per_server_and_report_worker_errors() -> None:
     """Mutations for one Leader should run in order while failures remain pollable."""
     manager = VersionControlJobManager()
@@ -194,7 +192,6 @@ async def test_jobs_serialize_per_server_and_report_worker_errors() -> None:
     }
 
 
-@pytest.mark.asyncio
 async def test_job_registry_validates_queries_and_prunes_completed_history() -> None:
     """The process-local registry should remain bounded and reject invalid lookups."""
     with pytest.raises(ValueError, match="at least 1"):
@@ -226,7 +223,6 @@ async def test_job_registry_validates_queries_and_prunes_completed_history() -> 
         await manager.get(limit=0)
 
 
-@pytest.mark.asyncio
 async def test_durable_jobs_restore_progress_details_and_interrupted_request(tmp_path: Path) -> None:
     """Restart recovery should preserve request/detail state and mark active jobs resumable."""
     database = tmp_path / "jobs.sqlite3"
@@ -272,7 +268,6 @@ async def test_durable_jobs_restore_progress_details_and_interrupted_request(tmp
     restored.close()
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("fail", [False, True])
 async def test_long_poll_returns_early_on_terminal_without_blocking_reads(*, fail: bool) -> None:
     """A single call waits for completion/failure while immediate reads remain responsive."""
@@ -301,7 +296,6 @@ async def test_long_poll_returns_early_on_terminal_without_blocking_reads(*, fai
     assert await asyncio.wait_for(manager.get(job_id=accepted["job_id"], wait_seconds=120), timeout=0.2) == result
 
 
-@pytest.mark.asyncio
 async def test_long_poll_timeout_and_cancellation_leave_job_running() -> None:
     """Waiting can time out or be cancelled without cancelling the durable mutation."""
     manager = VersionControlJobManager()

@@ -73,7 +73,6 @@ def test_sync_diff_and_group_text_helpers_cover_edge_cases() -> None:
         )
 
 
-@pytest.mark.asyncio
 async def test_resolve_group_selector_handles_validation_errors_and_passthrough(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -369,7 +368,6 @@ def test_semantic_change_summary_classifies_config_paths_and_ignores_key_order()
     assert sync_module._semantic_change_summary("sources", source, dict(reversed(list(source.items()))))["total_count"] == 0
 
 
-@pytest.mark.asyncio
 async def test_maybe_get_item_returns_none_only_for_http_404(monkeypatch: pytest.MonkeyPatch) -> None:
     """Single-item lookup should translate HTTP 404 to None and re-raise other errors."""
     not_found = CriblControlPlaneError("missing", httpx.Response(404, text="missing"))
@@ -412,7 +410,6 @@ def test_copy_error_helpers_include_status_codes_and_validate_target_group() -> 
         sync_module._require_resolved_target_group_id(None)
 
 
-@pytest.mark.asyncio
 async def test_resolved_security_uses_fresh_provider_when_available() -> None:
     """Direct-HTTP sync helpers should prefer a resolved client's fresh security provider."""
     fresh_security = Security(bearer_auth="fresh-token")
@@ -423,7 +420,6 @@ async def test_resolved_security_uses_fresh_provider_when_available() -> None:
     assert await resolve_optional_security(cast("ResolvedControlPlane", SimpleNamespace(security=None))) is None
 
 
-@pytest.mark.asyncio
 async def test_validate_resource_sync_collection_reports_differences(monkeypatch: pytest.MonkeyPatch) -> None:
     """Collection validation should classify in-sync, missing, and changed items."""
 
@@ -473,7 +469,6 @@ async def test_validate_resource_sync_collection_reports_differences(monkeypatch
     assert "target" not in result["items"][0]
 
 
-@pytest.mark.asyncio
 async def test_validate_resource_sync_filters_collection_with_boolean_pattern(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -524,7 +519,6 @@ async def test_validate_resource_sync_filters_collection_with_boolean_pattern(
     }
 
 
-@pytest.mark.asyncio
 async def test_copy_resource_config_creates_missing_target_item(monkeypatch: pytest.MonkeyPatch) -> None:
     """Copy should create a missing target item and validate it afterward."""
 
@@ -558,7 +552,6 @@ async def test_copy_resource_config_creates_missing_target_item(monkeypatch: pyt
     create_resource.assert_awaited_once()
 
 
-@pytest.mark.asyncio
 async def test_copy_resource_config_appends_routes_when_requested(monkeypatch: pytest.MonkeyPatch) -> None:
     """Route copies can use append mode instead of replace mode."""
 
@@ -598,7 +591,6 @@ async def test_copy_resource_config_appends_routes_when_requested(monkeypatch: p
     update_resource.assert_not_awaited()
 
 
-@pytest.mark.asyncio
 async def test_copy_resource_config_skips_existing_item_when_overwrite_disabled(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -633,7 +625,6 @@ async def test_copy_resource_config_skips_existing_item_when_overwrite_disabled(
     update_resource.assert_not_awaited()
 
 
-@pytest.mark.asyncio
 async def test_copy_resource_config_continues_after_per_item_write_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -686,7 +677,6 @@ async def test_copy_resource_config_continues_after_per_item_write_failure(
     maybe_get_item.assert_not_awaited()
 
 
-@pytest.mark.asyncio
 async def test_copy_resource_config_dry_run_filters_and_reports_planned_actions(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -750,7 +740,6 @@ async def test_copy_resource_config_dry_run_filters_and_reports_planned_actions(
     maybe_get_item.assert_not_awaited()
 
 
-@pytest.mark.asyncio
 async def test_copy_resource_config_skips_semantically_identical_reordered_target(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -799,7 +788,6 @@ async def test_copy_resource_config_skips_semantically_identical_reordered_targe
     maybe_get_item.assert_not_awaited()
 
 
-@pytest.mark.asyncio
 async def test_copy_resource_config_executes_only_exact_reviewed_plan(monkeypatch: pytest.MonkeyPatch) -> None:
     """Copy execution should reject stale state and accept the exact dry-run digest."""
 
@@ -853,7 +841,6 @@ async def test_copy_resource_config_executes_only_exact_reviewed_plan(monkeypatc
     maybe_get_item.assert_not_awaited()
 
 
-@pytest.mark.asyncio
 async def test_copy_resource_config_preserves_success_when_validation_lookup_fails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -904,7 +891,6 @@ async def test_copy_resource_config_preserves_success_when_validation_lookup_fai
     maybe_get_item.assert_not_awaited()
 
 
-@pytest.mark.asyncio
 async def test_copy_resource_config_validates_batch_with_same_list_shape_as_sync_validation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -952,7 +938,6 @@ async def test_copy_resource_config_validates_batch_with_same_list_shape_as_sync
     maybe_get_item.assert_not_awaited()
 
 
-@pytest.mark.asyncio
 async def test_validate_resource_sync_resolves_distinct_group_selectors(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1004,7 +989,6 @@ async def test_validate_resource_sync_resolves_distinct_group_selectors(
     assert list_resource.await_args_list[3].kwargs["group_id"] == "default"
 
 
-@pytest.mark.asyncio
 async def test_validate_resource_sync_single_item_reports_missing_on_both(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1037,7 +1021,6 @@ async def test_validate_resource_sync_single_item_reports_missing_on_both(
     ]
 
 
-@pytest.mark.asyncio
 async def test_validate_resource_sync_single_item_can_include_payloads(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1078,7 +1061,6 @@ async def test_validate_resource_sync_single_item_can_include_payloads(
     assert result["items"][0]["target"]["description"] == "Target Group"
 
 
-@pytest.mark.asyncio
 async def test_validate_resource_sync_diff_only_payloads_survive_large_in_sync_items(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1139,7 +1121,6 @@ async def test_validate_resource_sync_diff_only_payloads_survive_large_in_sync_i
     assert full_items_by_id["changed-1"]["target"]["description"] == "Target Group"
 
 
-@pytest.mark.asyncio
 async def test_validate_resource_sync_truncates_large_collection_response(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1182,7 +1163,6 @@ async def test_validate_resource_sync_truncates_large_collection_response(
     assert all("source" not in item and "target" not in item for item in result["items"])
 
 
-@pytest.mark.asyncio
 async def test_copy_resource_config_resolves_target_group_selector_before_write(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1228,7 +1208,6 @@ async def test_copy_resource_config_resolves_target_group_selector_before_write(
     assert create_resource.await_args.kwargs["group_id"] == "default"
 
 
-@pytest.mark.asyncio
 async def test_copy_resource_config_updates_existing_target_item(monkeypatch: pytest.MonkeyPatch) -> None:
     """Existing targets should be updated when overwrite is enabled."""
 
@@ -1275,7 +1254,6 @@ async def test_copy_resource_config_updates_existing_target_item(monkeypatch: py
     update_resource.assert_awaited_once()
 
 
-@pytest.mark.asyncio
 async def test_copy_resource_config_updates_product_scoped_group(monkeypatch: pytest.MonkeyPatch) -> None:
     """Product-scoped group copies should not attempt group selector resolution."""
 
@@ -1310,7 +1288,6 @@ async def test_copy_resource_config_updates_product_scoped_group(monkeypatch: py
     assert update_resource.await_args.kwargs["group_id"] is None
 
 
-@pytest.mark.asyncio
 async def test_copy_resource_config_reports_missing_route_target_as_unsupported(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1347,7 +1324,6 @@ async def test_copy_resource_config_reports_missing_route_target_as_unsupported(
     ]
 
 
-@pytest.mark.asyncio
 async def test_copy_resource_config_reports_generic_unsupported_create(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1407,7 +1383,6 @@ class _InFlightTracker:
             self.current -= 1
 
 
-@pytest.mark.asyncio
 async def test_copy_resource_config_batch_snapshot_and_bounded_parallel_writes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1503,7 +1478,6 @@ async def test_copy_resource_config_batch_snapshot_and_bounded_parallel_writes(
     assert elapsed < 15 * delay_seconds
 
 
-@pytest.mark.asyncio
 async def test_copy_resource_config_batch_lookups_overlaps_upload_and_write(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1612,7 +1586,6 @@ async def test_copy_resource_config_batch_lookups_overlaps_upload_and_write(
         assert events.index(("upload", lookup_id)) < events.index(("write", lookup_id))
 
 
-@pytest.mark.asyncio
 async def test_validate_resource_sync_parallelizes_group_resolution_and_reads(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1707,7 +1680,6 @@ async def test_validate_resource_sync_parallelizes_group_resolution_and_reads(
     assert peak_gets == 2
 
 
-@pytest.mark.asyncio
 async def test_copy_resource_config_single_item_parallel_read_and_target_error_isolation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1778,7 +1750,6 @@ async def test_copy_resource_config_single_item_parallel_read_and_target_error_i
     ]
 
 
-@pytest.mark.asyncio
 async def test_copy_resource_config_batch_target_list_failure_records_inspect_errors(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

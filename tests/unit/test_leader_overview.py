@@ -209,7 +209,6 @@ def _build_overview_client(config: CriblConfig, async_client: httpx.AsyncClient)
     return client
 
 
-@pytest.mark.asyncio
 async def test_collect_leader_overview_success(config: CriblConfig, mock_ctx: Context) -> None:
     """Leader overview should combine health, version, node counts, groups, and runtime statuses."""
     async_client = httpx.AsyncClient(transport=httpx.MockTransport(_system_info_handler))
@@ -243,7 +242,6 @@ async def test_collect_leader_overview_success(config: CriblConfig, mock_ctx: Co
     assert edge["groups_with_nodes"][0]["destinations"]["health_counts"] == {"yellow": 1}
 
 
-@pytest.mark.asyncio
 async def test_group_runtime_status_retries_transient_network_errors(
     mock_ctx: Context,
     monkeypatch: pytest.MonkeyPatch,
@@ -275,7 +273,6 @@ async def test_group_runtime_status_retries_transient_network_errors(
     cast("AsyncMock", mock_ctx.warning).assert_awaited_once()
 
 
-@pytest.mark.asyncio
 async def test_group_runtime_status_exhaustion_is_structured_and_nonempty(
     mock_ctx: Context,
     monkeypatch: pytest.MonkeyPatch,
@@ -320,7 +317,6 @@ def test_active_group_count_accepts_sdk_snake_case_and_group_name_matches() -> N
     assert leader_overview_module._active_group_count(group, {"by_group": {"linux": 9}}) == 9
 
 
-@pytest.mark.asyncio
 async def test_node_inventory_recovers_raw_items_after_sdk_schema_validation_error(mock_ctx: Context) -> None:
     """Valid node data should remain usable when an optional SDK field has schema drift."""
     with pytest.raises(ValidationError) as caught:
@@ -375,7 +371,6 @@ async def test_node_inventory_recovers_raw_items_after_sdk_schema_validation_err
     assert result["schema_validation"]["error_count"] == 1
 
 
-@pytest.mark.asyncio
 async def test_collect_leader_overview_marks_unavailable_product(config: CriblConfig, mock_ctx: Context) -> None:
     """If a product's groups endpoint is unavailable, the overview should keep that product visible."""
     async_client = httpx.AsyncClient(transport=httpx.MockTransport(_system_info_handler))
@@ -404,7 +399,6 @@ async def test_collect_leader_overview_marks_unavailable_product(config: CriblCo
     assert result["products"]["edge"]["count"] == 0
 
 
-@pytest.mark.asyncio
 async def test_leader_overview_tool_registers_and_invokes_dependencies(config: CriblConfig, mock_ctx: Context) -> None:
     """The tool wrapper should resolve config, open the SDK client, and delegate to the operation."""
     security = Security(bearer_auth="test-token")
@@ -441,7 +435,6 @@ async def test_leader_overview_tool_registers_and_invokes_dependencies(config: C
     )
 
 
-@pytest.mark.asyncio
 async def test_collect_paginated_items_parallel_bounds_concurrency_and_preserves_order() -> None:
     """Parallel offset pagination should cap in-flight fetches and preserve deterministic item order."""
     page_size = 5
@@ -476,7 +469,6 @@ async def test_collect_paginated_items_parallel_bounds_concurrency_and_preserves
     assert 1 < max_active <= leader_overview_module.PAGINATION_MAX_CONCURRENCY
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("node_count", [500, 2000])
 async def test_node_inventory_skips_trailing_empty_page_on_exact_page_multiples(
     mock_ctx: Context,
@@ -530,7 +522,6 @@ async def test_node_inventory_skips_trailing_empty_page_on_exact_page_multiples(
     assert not next_called
 
 
-@pytest.mark.asyncio
 async def test_collect_paginated_items_falls_back_to_sequential_next_without_total_count() -> None:
     """Missing total_count should fall back to sequential next() pagination without calling fetch_page."""
     fetch_page = AsyncMock()
@@ -548,7 +539,6 @@ async def test_collect_paginated_items_falls_back_to_sequential_next_without_tot
     fetch_page.assert_not_awaited()
 
 
-@pytest.mark.asyncio
 async def test_collect_paginated_items_handles_live_growth_on_final_full_page() -> None:
     """When a full final page reports a higher total_count, additional offsets should be fetched."""
     requested_offsets: list[int] = []
@@ -574,7 +564,6 @@ async def test_collect_paginated_items_handles_live_growth_on_final_full_page() 
     assert requested_offsets == [2, 4]
 
 
-@pytest.mark.asyncio
 async def test_collect_group_statuses_paginates_in_parallel_and_preserves_error_shapes(mock_ctx: Context) -> None:
     """Group status collection should use parallel offset fetches and preserve error shapes on page failures."""
     client = MagicMock()
@@ -641,7 +630,6 @@ async def test_collect_group_statuses_paginates_in_parallel_and_preserves_error_
     assert error_result["status_code"] == 403
 
 
-@pytest.mark.asyncio
 async def test_node_inventory_parallel_page_failure_preserves_error_shape(mock_ctx: Context) -> None:
     """A failure on a parallel node page fetch should produce the same error dict as page 1."""
     api_error_500 = CriblControlPlaneError(message="Server error", body=None, raw_response=MagicMock(status_code=500))
@@ -669,7 +657,6 @@ async def test_node_inventory_parallel_page_failure_preserves_error_shape(mock_c
     assert "stream nodes" in result["message"]
 
 
-@pytest.mark.asyncio
 async def test_collect_product_overview_overlaps_groups_summary_and_nodes(
     config: CriblConfig,
     mock_ctx: Context,
@@ -723,7 +710,6 @@ async def test_collect_product_overview_overlaps_groups_summary_and_nodes(
     assert product_result["node_counts"]["total"] == 1
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("failure_mode", ["unavailable", "runtime_error"])
 async def test_collect_product_overview_cancels_sibling_tasks_when_groups_fail(
     config: CriblConfig,
@@ -787,7 +773,6 @@ async def test_collect_product_overview_cancels_sibling_tasks_when_groups_fail(
     assert sorted(cancelled) == ["nodes", "summary"]
 
 
-@pytest.mark.asyncio
 async def test_leader_overview_validation_errors_redact_secrets_in_ctx_error(
     config: CriblConfig,
     mock_ctx: Context,

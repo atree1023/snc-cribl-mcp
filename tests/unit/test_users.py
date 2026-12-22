@@ -145,7 +145,6 @@ def test_resolve_user_password_rejects_disallowed_password_env_without_reading_e
     assert canary_value not in str(exc_info.value)
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("bad_env", "overwrite"),
     [
@@ -254,7 +253,6 @@ def test_extract_single_user_handles_empty_malformed_and_non_object_items() -> N
     assert users_module._extract_single_user({"items": ["not-an-object"]}) is None
 
 
-@pytest.mark.asyncio
 async def test_user_request_json_requires_httpx_client_and_uses_fresh_security() -> None:
     """Direct user API calls should validate the SDK HTTP client and refresh security when possible."""
     bad_resolved = SimpleNamespace(
@@ -290,7 +288,6 @@ async def test_user_request_json_requires_httpx_client_and_uses_fresh_security()
     resolved.get_security.assert_awaited_once()
 
 
-@pytest.mark.asyncio
 async def test_get_user_reraises_non_404_http_errors() -> None:
     """Only 404 local-user lookups should be translated to None."""
     async with httpx.AsyncClient(
@@ -327,7 +324,6 @@ def test_build_user_payload_applies_optional_overrides_and_strips_secrets() -> N
     }
 
 
-@pytest.mark.asyncio
 async def test_sync_user_replicates_profile_and_uses_env_password(monkeypatch: pytest.MonkeyPatch) -> None:
     """Replicating a missing target user should fetch source metadata and supply a password."""
     monkeypatch.setenv("SNC_CRIBL_MCP_USER_TEST_USER_PASSWORD", "env-secret")
@@ -416,7 +412,6 @@ async def test_sync_user_replicates_profile_and_uses_env_password(monkeypatch: p
     assert "password" not in result["user"]
 
 
-@pytest.mark.asyncio
 async def test_sync_user_strips_compound_and_nested_secrets_from_outbound_and_response(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -548,7 +543,6 @@ async def test_sync_user_strips_compound_and_nested_secrets_from_outbound_and_re
     }
 
 
-@pytest.mark.asyncio
 async def test_sync_user_requires_password_when_creating_missing_target(monkeypatch: pytest.MonkeyPatch) -> None:
     """Creating a user without a source still requires password material."""
     async with httpx.AsyncClient(
@@ -567,7 +561,6 @@ async def test_sync_user_requires_password_when_creating_missing_target(monkeypa
             )
 
 
-@pytest.mark.asyncio
 async def test_sync_user_preserves_existing_target_fields_when_patching_without_source(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -620,7 +613,6 @@ async def test_sync_user_preserves_existing_target_fields_when_patching_without_
     assert result["user"]["disabled"] is True
 
 
-@pytest.mark.asyncio
 async def test_sync_user_overwrite_false_skips_existing_target(monkeypatch: pytest.MonkeyPatch) -> None:
     """Existing users should be left untouched when overwrite is disabled."""
 
@@ -646,7 +638,6 @@ async def test_sync_user_overwrite_false_skips_existing_target(monkeypatch: pyte
     assert result["target_user"] == {"username": "test-user", "id": "test-user"}
 
 
-@pytest.mark.asyncio
 async def test_sync_user_source_missing_raises(monkeypatch: pytest.MonkeyPatch) -> None:
     """Replication should fail clearly when the source user is absent."""
     async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _request: httpx.Response(404))) as http_client:
@@ -668,7 +659,6 @@ async def test_sync_user_source_missing_raises(monkeypatch: pytest.MonkeyPatch) 
             )
 
 
-@pytest.mark.asyncio
 async def test_sync_user_missing_explicit_password_env_lists_checked_name(monkeypatch: pytest.MonkeyPatch) -> None:
     """A missing explicit allowlisted password env var should be surfaced in the create error."""
     monkeypatch.delenv("CRIBL_USER_MISSING_PASSWORD", raising=False)
@@ -689,7 +679,6 @@ async def test_sync_user_missing_explicit_password_env_lists_checked_name(monkey
             )
 
 
-@pytest.mark.asyncio
 async def test_sync_user_to_target_can_skip_post_write_validation(monkeypatch: pytest.MonkeyPatch) -> None:
     """validate_after=false should avoid the post-write user lookup."""
     target = SimpleNamespace(
@@ -723,7 +712,6 @@ async def test_sync_user_to_target_can_skip_post_write_validation(monkeypatch: p
     assert get_user.await_count == 1
 
 
-@pytest.mark.asyncio
 async def test_sync_user_to_target_preserves_write_when_validation_fails(monkeypatch: pytest.MonkeyPatch) -> None:
     """Post-write validation errors should be reported without discarding the write result."""
     target = SimpleNamespace(

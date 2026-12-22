@@ -47,7 +47,6 @@ def mock_ctx() -> Context:
     return cast("Context", ctx)
 
 
-@pytest.mark.asyncio
 async def test_collect_product_sources_success(mock_ctx: Context) -> None:
     """It should list sources for each group via the product-scoped client and aggregate results."""
     # Mock groups list
@@ -97,7 +96,6 @@ async def test_collect_product_sources_success(mock_ctx: Context) -> None:
     assert result["groups"][0]["reported_count"] == 2
 
 
-@pytest.mark.asyncio
 async def test_collect_product_sources_404_per_group(mock_ctx: Context) -> None:
     """404 on a group's sources should be treated as empty for that group."""
     mock_client = MagicMock()
@@ -127,7 +125,6 @@ async def test_collect_product_sources_404_per_group(mock_ctx: Context) -> None:
     assert getattr(mock_ctx.warning, "await_count", 0) >= 1
 
 
-@pytest.mark.asyncio
 async def test_collect_product_sources_api_error_non_404(mock_ctx: Context) -> None:
     """Non-404 API errors should be raised as RuntimeError."""
     mock_client = MagicMock()
@@ -151,7 +148,6 @@ async def test_collect_product_sources_api_error_non_404(mock_ctx: Context) -> N
         )
 
 
-@pytest.mark.asyncio
 async def test_collect_product_sources_network_error(mock_ctx: Context) -> None:
     """Network failures should be raised as RuntimeError."""
     mock_client = MagicMock()
@@ -174,7 +170,6 @@ async def test_collect_product_sources_network_error(mock_ctx: Context) -> None:
         )
 
 
-@pytest.mark.asyncio
 async def test_collect_product_sources_unavailable_product_returns_unavailable(mock_ctx: Context) -> None:
     """If listing groups returns 404, the function should return an 'unavailable' status."""
     mock_client = MagicMock()
@@ -193,7 +188,6 @@ async def test_collect_product_sources_unavailable_product_returns_unavailable(m
     assert result["groups"] == []
 
 
-@pytest.mark.asyncio
 async def test_collect_product_sources_network_error_on_groups(mock_ctx: Context) -> None:
     """Network error while listing groups should raise RuntimeError."""
     mock_client = MagicMock()
@@ -208,7 +202,6 @@ async def test_collect_product_sources_network_error_on_groups(mock_ctx: Context
         )
 
 
-@pytest.mark.asyncio
 async def test_collect_product_sources_api_error_non_404_on_groups(mock_ctx: Context) -> None:
     """Non-404 API error while listing groups should raise RuntimeError."""
     mock_client = MagicMock()
@@ -224,7 +217,6 @@ async def test_collect_product_sources_api_error_non_404_on_groups(mock_ctx: Con
         )
 
 
-@pytest.mark.asyncio
 async def test_collect_product_sources_skips_groups_without_id(mock_ctx: Context) -> None:
     """Groups without id or groupId should be skipped."""
     mock_client = MagicMock()
@@ -255,7 +247,6 @@ async def test_collect_product_sources_skips_groups_without_id(mock_ctx: Context
     assert result["total_count"] == 1
 
 
-@pytest.mark.asyncio
 async def test_collect_product_sources_validation_error_returns_structured_error(mock_ctx: Context) -> None:
     """SDK validation errors should return a structured error response, not raise."""
     mock_client = MagicMock()
@@ -324,7 +315,6 @@ async def test_collect_product_sources_validation_error_returns_structured_error
     assert "SDK could not validate" in result["message"]
 
 
-@pytest.mark.asyncio
 async def test_collect_product_sources_validation_error_extracts_object_id(mock_ctx: Context) -> None:
     """SDK validation errors should return structured error with helpful info."""
     mock_client = MagicMock()
@@ -393,7 +383,6 @@ async def test_collect_product_sources_validation_error_extracts_object_id(mock_
 # =============================================================================
 
 
-@pytest.mark.asyncio
 async def test_collect_product_sources_with_collectors_merged(mock_ctx: Context) -> None:
     """Regular sources and SDK collectors should be merged."""
     mock_client = MagicMock()
@@ -430,7 +419,6 @@ async def test_collect_product_sources_with_collectors_merged(mock_ctx: Context)
     assert result["groups"][0]["count"] == 2
 
 
-@pytest.mark.asyncio
 async def test_collect_product_sources_group_scope_limits_both_source_reads(mock_ctx: Context) -> None:
     """A group scope must restrict regular sources and collector jobs to that one group."""
     mock_client = MagicMock()
@@ -464,7 +452,6 @@ async def test_collect_product_sources_group_scope_limits_both_source_reads(mock
     assert result["total_count"] == 2
 
 
-@pytest.mark.asyncio
 async def test_collect_product_sources_collector_failure_returns_regular_only(mock_ctx: Context) -> None:
     """When collectors fail but regular sources succeed, return regular sources only."""
     mock_client = MagicMock()
@@ -492,7 +479,6 @@ async def test_collect_product_sources_collector_failure_returns_regular_only(mo
     assert result["total_count"] == 1
 
 
-@pytest.mark.asyncio
 async def test_collect_product_sources_collector_validation_error_returns_regular_only(mock_ctx: Context) -> None:
     """Collector SDK validation errors should fall back to regular sources only."""
     mock_client = MagicMock()
@@ -547,7 +533,6 @@ async def test_collect_product_sources_collector_validation_error_returns_regula
     assert result["total_count"] == 1
 
 
-@pytest.mark.asyncio
 async def test_collect_product_sources_legacy_sdk_raises_runtime_error(mock_ctx: Context) -> None:
     """Older SDK builds without collectors support should fail loudly."""
     groups_response = MagicMock(items=[MagicMock()])
@@ -573,7 +558,6 @@ async def test_collect_product_sources_legacy_sdk_raises_runtime_error(mock_ctx:
     assert getattr(mock_ctx.warning, "await_count", 0) == 0
 
 
-@pytest.mark.asyncio
 async def test_collect_product_sources_regular_failure_propagates_and_cancels_collectors(mock_ctx: Context) -> None:
     """Regular source failures should bubble up as RuntimeError and cancel in-flight collectors."""
     mock_client = MagicMock()
@@ -609,7 +593,6 @@ async def test_collect_product_sources_regular_failure_propagates_and_cancels_co
     assert collector_cancelled is True
 
 
-@pytest.mark.asyncio
 async def test_collect_product_sources_single_group_discovery_and_concurrent_fetches(mock_ctx: Context) -> None:
     """Group discovery must run once and regular + collector per-group fetches must run concurrently."""
     mock_client = MagicMock()
@@ -649,7 +632,6 @@ async def test_collect_product_sources_single_group_discovery_and_concurrent_fet
     mock_client.collectors.list_async.assert_awaited_once()
 
 
-@pytest.mark.asyncio
 async def test_collect_product_sources_short_circuits_on_404_without_fetching_sources_or_collectors(
     mock_ctx: Context,
 ) -> None:
@@ -673,7 +655,6 @@ async def test_collect_product_sources_short_circuits_on_404_without_fetching_so
     mock_client.collectors.list_async.assert_not_awaited()
 
 
-@pytest.mark.asyncio
 async def test_collect_product_sources_short_circuits_on_group_validation_error_and_empty_groups(
     mock_ctx: Context,
 ) -> None:
@@ -729,7 +710,6 @@ async def test_collect_product_sources_short_circuits_on_group_validation_error_
     empty_client.collectors.list_async.assert_not_awaited()
 
 
-@pytest.mark.asyncio
 async def test_collect_product_sources_collector_only_groups(mock_ctx: Context) -> None:
     """Groups that only exist in collectors should be included in merged result."""
     mock_client = MagicMock()

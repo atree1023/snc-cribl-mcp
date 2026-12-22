@@ -62,7 +62,6 @@ async def _wait_for_job(manager: VersionControlJobManager, job_id: str) -> dict[
     raise AssertionError(msg)
 
 
-@pytest.mark.asyncio
 async def test_read_tools_forward_status_and_diff_arguments(mock_ctx: Context) -> None:
     """Read-only wrappers should preserve product scope and diff controls."""
     status_impl = AsyncMock(return_value={"targets": []})
@@ -116,7 +115,6 @@ async def test_read_tools_forward_status_and_diff_arguments(mock_ctx: Context) -
     }
 
 
-@pytest.mark.asyncio
 async def test_mutation_tools_forward_review_and_workflow_arguments(mock_ctx: Context) -> None:
     """Mutation wrappers should forward plan hashes and workflow switches exactly."""
     commit_impl = AsyncMock(return_value={"status": "committed"})
@@ -262,7 +260,6 @@ async def test_mutation_tools_forward_review_and_workflow_arguments(mock_ctx: Co
     }
 
 
-@pytest.mark.asyncio
 async def test_commit_and_deploy_all_pushes_by_default_and_records_the_leader_commit(mock_ctx: Context) -> None:
     """The all-target workflow ends with a push unless told otherwise; its job detail keeps the Leader commit."""
     leader_commit = {"status": "committed", "commit": "abc1234", "file_count": 1, "files": ["local/cribl/groups.yml"]}
@@ -327,7 +324,6 @@ async def test_commit_and_deploy_all_pushes_by_default_and_records_the_leader_co
     assert detail["progress"]["current_phase"] == "leader_commit"
 
 
-@pytest.mark.asyncio
 async def test_mutation_dry_run_returns_plan_inline_without_creating_job(mock_ctx: Context) -> None:
     """Planning should remain synchronous so its digest is available for review."""
     commit_impl = AsyncMock(return_value={"status": "planned", "plan": {"plan_sha256": "review"}})
@@ -368,7 +364,6 @@ async def test_mutation_dry_run_returns_plan_inline_without_creating_job(mock_ct
     )
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("tool_name", "arguments"),
     [
@@ -451,7 +446,6 @@ async def test_mcp_version_control_tools_reject_unsafe_git_paths(
     connect_mock.assert_not_called()
 
 
-@pytest.mark.asyncio
 async def test_get_config_deployment_job_schema_guides_configured_leader_target() -> None:
     """MCP tool and target parameter descriptions must guide callers to use the configured Leader name."""
     async with Client(mcp_app) as client:

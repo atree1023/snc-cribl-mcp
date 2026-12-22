@@ -46,7 +46,6 @@ def mock_ctx() -> Context:
     return cast("Context", ctx)
 
 
-@pytest.mark.asyncio
 async def test_group_sync_tools_forward_replicate_and_validate_arguments(mock_ctx: Context) -> None:
     """Group workflow tools should parse products and forward all workflow options."""
     replicate_impl = AsyncMock(return_value={"copied_count": 2})
@@ -105,7 +104,6 @@ async def test_group_sync_tools_forward_replicate_and_validate_arguments(mock_ct
     assert app.annotations["validate_group_config"] == {"title": "Validate group or fleet sync", "readOnlyHint": True}
 
 
-@pytest.mark.asyncio
 async def test_system_settings_tools_forward_arguments(mock_ctx: Context) -> None:
     """System settings workflow tools should forward mutation and validation options."""
     replicate_impl = AsyncMock(return_value={"action": "updated"})
@@ -134,7 +132,6 @@ async def test_system_settings_tools_forward_arguments(mock_ctx: Context) -> Non
     validate_impl.assert_awaited_once_with("source", "target", include_payloads=True)
 
 
-@pytest.mark.asyncio
 async def test_sync_user_tool_forwards_arguments(mock_ctx: Context) -> None:
     """The sync_user tool should forward profile fields and write options by keyword."""
     impl = AsyncMock(return_value={"action": "created"})

@@ -54,7 +54,6 @@ def _config_with_unique_base_url() -> CriblConfig:
     )
 
 
-@pytest.mark.asyncio
 async def test_get_security_returns_existing() -> None:
     """It should return the cached bearer token without network calls."""
     manager = TokenManager(_config_with_credentials())
@@ -64,7 +63,6 @@ async def test_get_security_returns_existing() -> None:
     assert security.bearer_auth == "tok"
 
 
-@pytest.mark.asyncio
 async def test_fetch_new_token_success() -> None:
     """It should fetch a new token when none exists and then cache it."""
     manager = TokenManager(_config_with_credentials())
@@ -82,7 +80,6 @@ async def test_fetch_new_token_success() -> None:
     mock_request.assert_awaited_once()
 
 
-@pytest.mark.asyncio
 async def test_fetch_new_token_missing_credentials_raises() -> None:
     """Missing credentials at fetch time should raise a RuntimeError."""
     manager = TokenManager(_config_with_credentials())
@@ -94,7 +91,6 @@ async def test_fetch_new_token_missing_credentials_raises() -> None:
         await manager.get_security()
 
 
-@pytest.mark.asyncio
 async def test_fetch_new_token_empty_response_raises() -> None:
     """An empty token in the auth response should raise a RuntimeError."""
     manager = TokenManager(_config_with_credentials())
@@ -106,7 +102,6 @@ async def test_fetch_new_token_empty_response_raises() -> None:
         await manager.get_security()
 
 
-@pytest.mark.asyncio
 async def test_fetch_new_token_expired_response_raises() -> None:
     """Tokens that are already expired should be rejected immediately."""
     manager = TokenManager(_config_with_credentials())
@@ -119,7 +114,6 @@ async def test_fetch_new_token_expired_response_raises() -> None:
         await manager.get_security()
 
 
-@pytest.mark.asyncio
 async def test_request_token_missing_token_raises() -> None:
     """Missing token attribute should raise a RuntimeError."""
     manager = TokenManager(_config_with_credentials())
@@ -142,7 +136,6 @@ async def test_request_token_missing_token_raises() -> None:
             await manager._request_token(username="user", password="pass")
 
 
-@pytest.mark.asyncio
 async def test_request_token_nested_result_token() -> None:
     """Nested result.token should be accepted from SDK response wrappers."""
     manager = TokenManager(_config_with_credentials())
@@ -168,7 +161,6 @@ async def test_request_token_nested_result_token() -> None:
     assert token == "nested-token"
 
 
-@pytest.mark.asyncio
 async def test_fetch_oauth_token_success() -> None:
     """OAuth client credentials should fetch and cache tokens."""
     manager = TokenManager(_config_with_oauth())
@@ -181,7 +173,6 @@ async def test_fetch_oauth_token_success() -> None:
         assert security2.bearer_auth == "oauth-token"
 
 
-@pytest.mark.asyncio
 async def test_fetch_oauth_token_empty_response_raises() -> None:
     """Empty OAuth token responses should raise a RuntimeError."""
     manager = TokenManager(_config_with_oauth())
@@ -209,7 +200,6 @@ def test_resolve_oauth_expiration_falls_back_to_jwt() -> None:
     assert result == future
 
 
-@pytest.mark.asyncio
 async def test_request_oauth_token_parses_expires_in() -> None:
     """OAuth token request should parse numeric expires_in values."""
     manager = TokenManager(_config_with_oauth())
@@ -260,7 +250,6 @@ async def test_request_oauth_token_rejects_invalid_access_token(httpx_mock: HTTP
     assert manager._token_expires_at is None
 
 
-@pytest.mark.asyncio
 async def test_request_oauth_token_invalid_expires_in_logs() -> None:
     """Invalid expires_in values should log a warning and return None."""
     manager = TokenManager(_config_with_oauth())
@@ -287,7 +276,6 @@ async def test_request_oauth_token_invalid_expires_in_logs() -> None:
     assert expires_in is None
 
 
-@pytest.mark.asyncio
 async def test_request_oauth_token_without_expires_in() -> None:
     """Missing expires_in should return None for expiration."""
     manager = TokenManager(_config_with_oauth())
@@ -310,7 +298,6 @@ async def test_request_oauth_token_without_expires_in() -> None:
     assert expires_in is None
 
 
-@pytest.mark.asyncio
 async def test_request_oauth_token_with_logging_logs_exception() -> None:
     """OAuth token logging wrapper should log and re-raise exceptions."""
     manager = TokenManager(_config_with_oauth())
@@ -394,7 +381,6 @@ def test_get_token_manager_evicts_empty_oldest_bucket_after_bound(monkeypatch: p
         assert len(token_manager_module._TOKEN_MANAGERS) == 1
 
 
-@pytest.mark.asyncio
 async def test_expired_cached_token_without_refresh_credentials_raises_specific_error() -> None:
     """Expired cached tokens without refresh credentials should use a catchable error type."""
     manager = TokenManager(_config_with_credentials())

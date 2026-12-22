@@ -35,7 +35,6 @@ def _config(server_name: str | None = "resolved") -> CriblConfig:
     )
 
 
-@pytest.mark.asyncio
 async def test_connect_to_server_resolves_security_and_yields_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
     """connect_to_server should resolve config, fetch security, and yield metadata."""
     config = _config()
@@ -71,7 +70,6 @@ async def test_connect_to_server_resolves_security_and_yields_metadata(monkeypat
     manager.get_security.assert_awaited_once()
 
 
-@pytest.mark.asyncio
 async def test_connect_to_server_uses_requested_name_when_config_name_missing(monkeypatch: pytest.MonkeyPatch) -> None:
     """The requested server name should be used when config has no server_name."""
     config = _config(server_name=None)
@@ -100,7 +98,6 @@ async def test_connect_to_server_uses_requested_name_when_config_name_missing(mo
         assert resolved.server_name == "golden.oak"
 
 
-@pytest.mark.asyncio
 async def test_connect_server_pair_yields_source_and_target(monkeypatch: pytest.MonkeyPatch) -> None:
     """connect_server_pair should compose two resolved connection contexts."""
     config = _config()
@@ -125,7 +122,6 @@ async def test_connect_server_pair_yields_source_and_target(monkeypatch: pytest.
     assert entered == ["source", "target"]
 
 
-@pytest.mark.asyncio
 async def test_resolved_control_plane_get_security_returns_static_security() -> None:
     """Resolved metadata should reuse the initial security when no provider is present."""
     security = Security(bearer_auth="initial-token")
@@ -139,7 +135,6 @@ async def test_resolved_control_plane_get_security_returns_static_security() -> 
     assert await resolved.get_security() is security
 
 
-@pytest.mark.asyncio
 async def test_resolved_control_plane_get_security_uses_provider() -> None:
     """Resolved metadata should ask the provider for fresh security when available."""
     initial_security = Security(bearer_auth="initial-token")
@@ -165,7 +160,6 @@ def _make_jwt(expires_at: datetime) -> str:
     return f"{header}.{payload}.{signature}"
 
 
-@pytest.mark.asyncio
 async def test_create_control_plane_reuses_pooled_http_client_without_closing(monkeypatch: pytest.MonkeyPatch) -> None:
     """Repeated create_control_plane calls must reuse one open httpx.AsyncClient."""
     created_clients: list[httpx.AsyncClient] = []
@@ -197,7 +191,6 @@ async def test_create_control_plane_reuses_pooled_http_client_without_closing(mo
         await aclose_http_clients()
 
 
-@pytest.mark.asyncio
 async def test_cold_on_prem_connect_to_server_shares_single_pooled_client(monkeypatch: pytest.MonkeyPatch) -> None:
     """A cold on-prem connect_to_server call must share one pooled client across auth and SDK calls."""
     created_clients: list[httpx.AsyncClient] = []
@@ -257,7 +250,6 @@ async def test_cold_on_prem_connect_to_server_shares_single_pooled_client(monkey
         await aclose_http_clients()
 
 
-@pytest.mark.asyncio
 async def test_pool_separates_distinct_tls_and_timeout_settings() -> None:
     """Different verify_ssl or timeout_ms values must receive distinct pooled clients."""
     try:
@@ -274,7 +266,6 @@ async def test_pool_separates_distinct_tls_and_timeout_settings() -> None:
         await aclose_http_clients()
 
 
-@pytest.mark.asyncio
 async def test_oauth_token_request_reuses_shared_pool_and_leaves_client_open(httpx_mock: HTTPXMock) -> None:
     """OAuth token fetches should use the shared pool and keep the pooled client open."""
     httpx_mock.add_response(
@@ -303,7 +294,6 @@ async def test_oauth_token_request_reuses_shared_pool_and_leaves_client_open(htt
         await aclose_http_clients()
 
 
-@pytest.mark.asyncio
 async def test_pool_applies_explicit_httpx_limits(monkeypatch: pytest.MonkeyPatch) -> None:
     """Pooled clients must be constructed with explicit bounded httpx.Limits."""
     captured_limits: list[object] = []
@@ -326,7 +316,6 @@ async def test_pool_applies_explicit_httpx_limits(monkeypatch: pytest.MonkeyPatc
         await aclose_http_clients()
 
 
-@pytest.mark.asyncio
 async def test_pool_evicts_and_closes_lru_clients_when_bound_exceeded(monkeypatch: pytest.MonkeyPatch) -> None:
     """Exceeding the per-loop pool size should evict and close the least recently used client."""
     monkeypatch.setattr(http_pool_module, "_HTTP_CLIENT_POOL_MAXSIZE", 2)
@@ -348,7 +337,6 @@ async def test_pool_evicts_and_closes_lru_clients_when_bound_exceeded(monkeypatc
         await aclose_http_clients()
 
 
-@pytest.mark.asyncio
 async def test_pool_replaces_manually_closed_client_transparently() -> None:
     """A cached client that was closed externally must be replaced with a fresh open client."""
     try:
@@ -363,7 +351,6 @@ async def test_pool_replaces_manually_closed_client_transparently() -> None:
         await aclose_http_clients()
 
 
-@pytest.mark.asyncio
 async def test_aclose_http_clients_closes_all_and_clears_loop_pool() -> None:
     """aclose_http_clients should close all clients on the active loop and clear its pool."""
     first = await get_http_client(verify_ssl=True, timeout_ms=10000)

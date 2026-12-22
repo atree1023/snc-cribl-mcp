@@ -47,7 +47,6 @@ def mock_ctx() -> Context:
     return cast("Context", ctx)
 
 
-@pytest.mark.asyncio
 async def test_list_variables_tool_aggregates_direct_http_results(mock_ctx: Context) -> None:
     """The variables tool should use direct HTTP collection with bearer auth."""
     config = CriblConfig(url="https://cribl.example.com/api/v1", username="user", password="pass")

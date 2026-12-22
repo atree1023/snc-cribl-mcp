@@ -77,7 +77,6 @@ def mock_ctx() -> Context:
     return cast("Context", ctx)
 
 
-@pytest.mark.asyncio
 async def test_list_pipelines_tool_success(deps_base: SimpleNamespace, mock_ctx: Context) -> None:
     """The tool should aggregate pipelines across products and return formatted JSON."""
     token_manager = SimpleNamespace(get_security=AsyncMock(return_value=object()))
@@ -135,7 +134,6 @@ async def test_list_pipelines_tool_success(deps_base: SimpleNamespace, mock_ctx:
     assert pipelines["edge"]["total_count"] == 2
 
 
-@pytest.mark.asyncio
 async def test_list_pipelines_tool_with_pipeline_id(deps_base: SimpleNamespace, mock_ctx: Context) -> None:
     """The tool should pass pipeline_id through to the collector."""
     token_manager = SimpleNamespace(get_security=AsyncMock(return_value=object()))
@@ -187,7 +185,6 @@ async def test_list_pipelines_tool_with_pipeline_id(deps_base: SimpleNamespace, 
     assert pipelines["edge"]["total_count"] == 1
 
 
-@pytest.mark.asyncio
 async def test_list_pipelines_tool_handles_unavailable_product(
     deps_base: SimpleNamespace,
     mock_ctx: Context,
@@ -238,7 +235,6 @@ async def test_list_pipelines_tool_handles_unavailable_product(
     assert pipelines["edge"]["status"] == "unavailable"
 
 
-@pytest.mark.asyncio
 async def test_list_pipelines_tool_resolves_server_param(
     deps_base: SimpleNamespace,
     mock_ctx: Context,

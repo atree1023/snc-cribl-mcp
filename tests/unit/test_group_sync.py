@@ -31,7 +31,6 @@ def test_coerce_content_kinds_validates_and_deduplicates() -> None:
         group_sync_module._coerce_content_kinds(["nope"])
 
 
-@pytest.mark.asyncio
 async def test_replicate_group_config_copies_group_then_contents(monkeypatch: pytest.MonkeyPatch) -> None:
     """The group workflow should resolve the source and copy sections in requested order."""
 
@@ -66,7 +65,6 @@ async def test_replicate_group_config_copies_group_then_contents(monkeypatch: py
     assert copy_resource.await_args_list[1].kwargs["target_group_id"] == "default"
 
 
-@pytest.mark.asyncio
 async def test_replicate_group_config_rejects_group_level_rename(monkeypatch: pytest.MonkeyPatch) -> None:
     """Group settings copy should reject target ids that differ from the source id."""
     monkeypatch.setattr(group_sync_module, "_resolve_group", AsyncMock(side_effect=[_group("default"), _group("renamed")]))
@@ -81,7 +79,6 @@ async def test_replicate_group_config_rejects_group_level_rename(monkeypatch: py
         )
 
 
-@pytest.mark.asyncio
 async def test_replicate_group_config_allows_target_selector_that_resolves_to_same_group(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -106,7 +103,6 @@ async def test_replicate_group_config_allows_target_selector_that_resolves_to_sa
     assert copy_resource.await_args_list[1].kwargs["target_group_id"] == "Default Worker Group"
 
 
-@pytest.mark.asyncio
 async def test_resolve_target_group_id_uses_target_selector(monkeypatch: pytest.MonkeyPatch) -> None:
     """Target group selectors should be resolved on the target leader when provided."""
     resolve_group = AsyncMock(side_effect=[_group("source-id"), _group("target-id")])
@@ -124,7 +120,6 @@ async def test_resolve_target_group_id_uses_target_selector(monkeypatch: pytest.
     resolve_group.assert_awaited_with("target", "Target Workers", ProductsCore.STREAM)
 
 
-@pytest.mark.asyncio
 async def test_replicate_group_config_can_skip_group_settings_and_append_only_routes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -163,7 +158,6 @@ def test_default_group_content_kinds_lock_expected_replication_order() -> None:
     )
 
 
-@pytest.mark.asyncio
 async def test_validate_group_config_reports_per_section_errors(monkeypatch: pytest.MonkeyPatch) -> None:
     """Validation should preserve errors for one content section without hiding the rest."""
 
@@ -196,7 +190,6 @@ async def test_validate_group_config_reports_per_section_errors(monkeypatch: pyt
     assert result["content_results"]["lookups"]["error"]["message"] == "target lookup endpoint unavailable"
 
 
-@pytest.mark.asyncio
 async def test_validate_group_config_reports_group_level_target_mismatch(monkeypatch: pytest.MonkeyPatch) -> None:
     """Validation should report unsupported group-level target ID drift."""
     validate_resource = AsyncMock(return_value={"resource_kind": "sources", "in_sync": True})
@@ -218,7 +211,6 @@ async def test_validate_group_config_reports_group_level_target_mismatch(monkeyp
     assert result["content_results"]["sources"]["in_sync"] is True
 
 
-@pytest.mark.asyncio
 async def test_validate_group_config_can_skip_group_settings(monkeypatch: pytest.MonkeyPatch) -> None:
     """Group validation should support content-only comparisons."""
     validate_resource = AsyncMock(return_value={"resource_kind": "sources", "in_sync": True})

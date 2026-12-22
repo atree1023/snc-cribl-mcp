@@ -75,7 +75,6 @@ class TestTokenManagerJWTParsing:
 class TestTokenManagerCaching:
     """Tests for token caching behavior."""
 
-    @pytest.mark.asyncio
     async def test_cached_token_returned_when_not_expired(self) -> None:
         """Cached token should be returned without network call when still valid."""
         manager = TokenManager(_config_with_credentials())
@@ -87,7 +86,6 @@ class TestTokenManagerCaching:
 
         assert security.bearer_auth == "preexisting-token"
 
-    @pytest.mark.asyncio
     async def test_cached_token_near_expiration_still_used(self) -> None:
         """Token near expiration (> 3 seconds) should still be used."""
         manager = TokenManager(_config_with_credentials())
@@ -99,7 +97,6 @@ class TestTokenManagerCaching:
 
         assert security.bearer_auth == "preexisting-token"
 
-    @pytest.mark.asyncio
     async def test_expired_cached_token_without_refresh_credentials_raises(self) -> None:
         """Expired token without credentials should raise instead of returning stale auth."""
         manager = TokenManager(_config_with_credentials())
@@ -116,7 +113,6 @@ class TestTokenManagerCaching:
 class TestTokenManagerLocking:
     """Tests for async lock behavior."""
 
-    @pytest.mark.asyncio
     async def test_ensure_lock_creates_new_lock_on_new_loop(self) -> None:
         """A new lock should be created when called from a different event loop."""
         manager = TokenManager(_config_with_credentials())
@@ -133,7 +129,6 @@ class TestTokenManagerLocking:
 class TestTokenManagerRequestToken:
     """Tests for the _request_token method."""
 
-    @pytest.mark.asyncio
     async def test_request_token_success(self) -> None:
         """Successful token request should return the token."""
         manager = TokenManager(_config_with_credentials())
@@ -155,7 +150,6 @@ class TestTokenManagerRequestToken:
 
             assert token == "new-token"
 
-    @pytest.mark.asyncio
     async def test_fetch_and_cache_token_handles_unparseable_jwt(self) -> None:
         """If JWT parsing fails, token should still be cached with default expiration."""
         manager = TokenManager(_config_with_credentials())
@@ -173,7 +167,6 @@ class TestTokenManagerRequestToken:
             # Should log warning about unparseable token
             mock_logger.warning.assert_called()
 
-    @pytest.mark.asyncio
     async def test_fetch_and_cache_token_handles_json_decode_error(self) -> None:
         """If JWT payload is not valid JSON, token should still be cached."""
         manager = TokenManager(_config_with_credentials())
@@ -188,7 +181,6 @@ class TestTokenManagerRequestToken:
             assert security.bearer_auth == "bad-json-token"
             mock_logger.warning.assert_called()
 
-    @pytest.mark.asyncio
     async def test_fetch_token_exception_logged_and_raised(self) -> None:
         """Authentication failures should be logged and re-raised."""
         manager = TokenManager(_config_with_credentials())
@@ -206,7 +198,6 @@ class TestTokenManagerRequestToken:
 class TestTokenManagerRefresh:
     """Tests for token refresh logic."""
 
-    @pytest.mark.asyncio
     async def test_token_refresh_when_near_expiration(self) -> None:
         """Token should be refreshed when within 3 seconds of expiration."""
         manager = TokenManager(_config_with_credentials())

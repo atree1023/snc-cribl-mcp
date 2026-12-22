@@ -47,7 +47,6 @@ def mock_ctx() -> Context:
     return cast("Context", ctx)
 
 
-@pytest.mark.asyncio
 async def test_validate_resource_sync_tool_forwards_group_resource_arguments(mock_ctx: Context) -> None:
     """Group validation should not require source_group and should parse product values."""
     impl = AsyncMock(return_value={"in_sync": True})
@@ -82,7 +81,6 @@ async def test_validate_resource_sync_tool_forwards_group_resource_arguments(moc
     )
 
 
-@pytest.mark.asyncio
 async def test_validate_resource_sync_tool_rejects_group_selectors_for_groups(mock_ctx: Context) -> None:
     """Group validation should reject source_group and target_group parameters."""
     impl = AsyncMock(return_value={})
@@ -100,7 +98,6 @@ async def test_validate_resource_sync_tool_rejects_group_selectors_for_groups(mo
         )
 
 
-@pytest.mark.asyncio
 async def test_validate_resource_sync_tool_rejects_invalid_product_value(mock_ctx: Context) -> None:
     """Unexpected product strings should raise a clear error instead of defaulting to Edge."""
     impl = AsyncMock(return_value={})
@@ -118,7 +115,6 @@ async def test_validate_resource_sync_tool_rejects_invalid_product_value(mock_ct
         )
 
 
-@pytest.mark.asyncio
 async def test_validate_resource_sync_tool_requires_source_group_for_group_scoped_resources(
     mock_ctx: Context,
 ) -> None:
@@ -137,7 +133,6 @@ async def test_validate_resource_sync_tool_requires_source_group_for_group_scope
         )
 
 
-@pytest.mark.asyncio
 async def test_validate_resource_sync_tool_forwards_group_scoped_resources(
     mock_ctx: Context,
 ) -> None:
@@ -175,7 +170,6 @@ async def test_validate_resource_sync_tool_forwards_group_scoped_resources(
     )
 
 
-@pytest.mark.asyncio
 async def test_validate_resource_sync_tool_forwards_item_filters(mock_ctx: Context) -> None:
     """The tool should forward wildcard and regex item filters."""
     impl = AsyncMock(return_value={"in_sync": False, "matched_count": 2})

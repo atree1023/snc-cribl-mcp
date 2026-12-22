@@ -94,7 +94,6 @@ def deps() -> SimpleNamespace:
     )
 
 
-@pytest.mark.asyncio
 async def test_get_config_objects_tool_returns_shaped_pipelines(
     deps: SimpleNamespace,
     mock_ctx: Context,
@@ -116,7 +115,6 @@ async def test_get_config_objects_tool_returns_shaped_pipelines(
     assert data["objects"][0]["id"] == "parse_firewall"
 
 
-@pytest.mark.asyncio
 async def test_get_config_objects_tool_rejects_unknown_kind(
     deps: SimpleNamespace,
     mock_ctx: Context,
@@ -132,7 +130,6 @@ async def test_get_config_objects_tool_rejects_unknown_kind(
         )
 
 
-@pytest.mark.asyncio
 async def test_get_config_objects_tool_rejects_unregistered_kind(
     deps: SimpleNamespace,
     mock_ctx: Context,
@@ -148,7 +145,6 @@ async def test_get_config_objects_tool_rejects_unregistered_kind(
         )
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("kind", "collector_attr"),
     [
@@ -189,7 +185,6 @@ async def test_get_config_objects_tool_passes_security_to_direct_http_collectors
     assert collector.await_args.kwargs["product"] == ProductsCore.EDGE
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("kind", "collector_attr"),
     [
@@ -222,7 +217,6 @@ async def test_get_config_objects_tool_pushes_group_scope_down_to_collectors(
     assert data["objects"][0]["group_id"] == "Linux"
 
 
-@pytest.mark.asyncio
 async def test_get_config_objects_tool_omits_group_scope_when_unset_or_product_scoped(
     deps: SimpleNamespace,
     mock_ctx: Context,
@@ -244,7 +238,6 @@ async def test_get_config_objects_tool_omits_group_scope_when_unset_or_product_s
     assert "group_id" not in groups.await_args.kwargs
 
 
-@pytest.mark.asyncio
 async def test_get_config_objects_runs_products_concurrently_when_product_omitted(
     deps: SimpleNamespace,
     mock_ctx: Context,
