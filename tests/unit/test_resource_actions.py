@@ -316,6 +316,13 @@ def test_private_resource_helpers_reject_unsupported_shapes() -> None:
     with pytest.raises(ValueError, match="requires a group_id"):
         resource_actions_module._direct_collection_url(client, spec, None)
 
+    with pytest.raises(ValueError, match="does not support 'group'-scoped resource kind 'variables'"):
+        resource_actions_module._base_call_kwargs(spec, timeout_ms=1000, product=ProductsCore.STREAM)
+
+    group_spec = resource_actions_module.get_resource_spec("groups")
+    with pytest.raises(ValueError, match="requires a product"):
+        resource_actions_module._base_call_kwargs(group_spec, timeout_ms=1000)
+
 
 def test_response_items_ignores_malformed_payload_shapes() -> None:
     """Direct HTTP item extraction should tolerate non-standard response bodies."""
@@ -750,6 +757,7 @@ def _autospec_sdk_client() -> SimpleNamespace:
 def test_resource_specs_match_the_installed_sdk_surface() -> None:
     """Every SDK-backed action must exist on the installed SDK; HTTP kinds must not name a component."""
     assert set(_SDK_KINDS) == {"groups"}
+    assert set(resource_actions_module._METHOD_NAME_BY_ACTION) == {"create", "get", "list", "update"}
     for kind, spec in resource_actions_module.RESOURCE_SPECS.items():
         if spec.transport == "http":
             assert spec.client_attr is None, kind

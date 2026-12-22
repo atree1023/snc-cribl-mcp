@@ -64,7 +64,6 @@ _SOURCE_MANAGED_FIELDS = _CONNECTOR_MANAGED_FIELDS | {
 
 _DUMMY_CLIENT = CriblControlPlane(server_url="https://example.invalid")
 _METHOD_NAME_BY_ACTION: dict[CrudAction, str] = {
-    "append": "append_async",
     "create": "create_async",
     "get": "get_async",
     "list": "list_async",
@@ -346,27 +345,19 @@ def _component(client: CriblControlPlane, kind: ResourceKind) -> object:
 
 
 def _base_call_kwargs(
-    client: CriblControlPlane,
     spec: ResourceSpec,
     *,
     timeout_ms: int,
     product: ProductsCore | None = None,
-    group_id: str | None = None,
 ) -> dict[str, Any]:
-    """Build shared SDK kwargs for product- or group-scoped operations."""
-    kwargs: dict[str, Any] = {"timeout_ms": timeout_ms}
-    if spec.scope == "product":
-        if product is None:
-            msg = f"Resource kind '{spec.kind}' requires a product."
-            raise ValueError(msg)
-        kwargs["product"] = product
-        return kwargs
-
-    if group_id is None:
-        msg = f"Resource kind '{spec.kind}' requires a group_id."
+    """Build shared SDK kwargs for product-scoped operations."""
+    if spec.scope != "product":
+        msg = f"SDK transport does not support '{spec.scope}'-scoped resource kind '{spec.kind}'."
         raise ValueError(msg)
-    kwargs["server_url"] = get_group_url(client, group_id)
-    return kwargs
+    if product is None:
+        msg = f"Resource kind '{spec.kind}' requires a product."
+        raise ValueError(msg)
+    return {"timeout_ms": timeout_ms, "product": product}
 
 
 def _serialize_items(response: object, *, context: str = "SDK response") -> list[dict[str, Any]]:
@@ -669,7 +660,7 @@ async def list_resource(
 
     component = _component(client, kind)
     method = getattr(component, _METHOD_NAME_BY_ACTION["list"])
-    response = await method(**_base_call_kwargs(client, spec, timeout_ms=timeout_ms, product=product, group_id=group_id))
+    response = await method(**_base_call_kwargs(spec, timeout_ms=timeout_ms, product=product))
     raw_items, _reported_count = await collect_paginated_sdk_response_items(
         response,
         context=f"{kind} list response",
@@ -706,7 +697,7 @@ async def get_resource(
     method = getattr(component, _METHOD_NAME_BY_ACTION["get"])
     response = await method(
         id=item_id,
-        **_base_call_kwargs(client, spec, timeout_ms=timeout_ms, product=product, group_id=group_id),
+        **_base_call_kwargs(spec, timeout_ms=timeout_ms, product=product),
     )
     items = _serialize_items(response, context=f"{kind} get response")
     if not items:
@@ -744,7 +735,7 @@ async def create_resource(
     component = _component(client, kind)
     method = getattr(component, _METHOD_NAME_BY_ACTION["create"])
     response = await method(
-        **_base_call_kwargs(client, spec, timeout_ms=timeout_ms, product=product, group_id=group_id),
+        **_base_call_kwargs(spec, timeout_ms=timeout_ms, product=product),
         **_build_create_kwargs(kind, item),
     )
     return _serialize_items(response, context=f"{kind} create response")
@@ -782,7 +773,7 @@ async def update_resource(
     component = _component(client, kind)
     method = getattr(component, _METHOD_NAME_BY_ACTION["update"])
     response = await method(
-        **_base_call_kwargs(client, spec, timeout_ms=timeout_ms, product=product, group_id=group_id),
+        **_base_call_kwargs(spec, timeout_ms=timeout_ms, product=product),
         **_build_update_kwargs(kind, item_id, item),
     )
     return _serialize_items(response, context=f"{kind} update response")
