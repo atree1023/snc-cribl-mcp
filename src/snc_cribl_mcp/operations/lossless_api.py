@@ -1,16 +1,17 @@
 """Lossless, paginated JSON for configuration that the generated SDK models omit."""
 
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from cribl_control_plane import CriblControlPlane
 from cribl_control_plane.errors import CriblControlPlaneError, ResponseValidationError
 from cribl_control_plane.models.security import Security
-from pydantic import BaseModel, ConfigDict, RootModel, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, RootModel, ValidationError
 
 from ..client.cribl_client import sdk_http_client
 from .common import encode_path_segment, get_auth_headers
 
 CONNECTOR_ENDPOINTS = {"sources": "system/inputs", "destinations": "system/outputs"}
+DEFAULT_PAGE_LIMIT = 250
 
 
 class ConfigJSON(RootModel[dict[str, Any]]):
@@ -24,6 +25,33 @@ class ConfigResponse(BaseModel):
 
     items: list[ConfigJSON]
     count: int
+    offset: int | None = None
+    limit: int | None = None
+    total_count: Annotated[int | None, Field(alias="totalCount")] = None
+
+
+def _should_stop_pagination(page: ConfigResponse, *, offset: int) -> bool:
+    """Return whether response pagination metadata proves no further pages remain."""
+    return (page.total_count is not None and offset >= page.total_count) or (
+        page.limit is not None and page.limit > 0 and len(page.items) < page.limit
+    )
+
+
+def _append_unique_page_items(
+    items: list[ConfigJSON],
+    seen_ids: set[str],
+    page_items: list[ConfigJSON],
+    *,
+    resource: str,
+) -> None:
+    """Validate unique non-empty IDs on a page and append items to the collection."""
+    for entry in page_items:
+        object_id = entry.root.get("id")
+        if not isinstance(object_id, str) or not object_id or object_id in seen_ids:
+            msg = f"{resource} pagination returned a missing or repeated ID. Refusing an incomplete collection."
+            raise RuntimeError(msg)
+        seen_ids.add(object_id)
+    items.extend(page_items)
 
 
 def config_security(client: CriblControlPlane, security: Security | None) -> Security:
@@ -56,6 +84,7 @@ async def request_config(
     http_client = sdk_http_client(client)
     security = config_security(client, security)
 
+    is_collection_get = method == "GET" and item_id is None
     items: list[ConfigJSON] = []
     seen_ids: set[str] = set()
     offset = 0
@@ -64,7 +93,7 @@ async def request_config(
             method,
             url,
             headers=get_auth_headers(security),
-            params={"offset": offset} if offset else None,
+            params={"offset": offset, "limit": DEFAULT_PAGE_LIMIT} if is_collection_get else None,
             json=item,
             timeout=timeout_ms / 1000,
         )
@@ -79,18 +108,14 @@ async def request_config(
             # Keep the shared collector's structured and redacted failure contract.
             msg = f"Invalid {resource} response"
             raise ResponseValidationError(msg, response, exc) from exc
-        if method != "GET" or item_id is not None:
+        if not is_collection_get:
             return page
         if not page.items:
             return ConfigResponse(items=items, count=len(items))
-        for entry in page.items:
-            object_id = entry.root.get("id")
-            if not isinstance(object_id, str) or not object_id or object_id in seen_ids:
-                msg = f"{resource} pagination returned a missing or repeated ID. Refusing an incomplete collection."
-                raise RuntimeError(msg)
-            seen_ids.add(object_id)
-        items.extend(page.items)
+        _append_unique_page_items(items, seen_ids, page.items, resource=resource)
         offset += len(page.items)
+        if _should_stop_pagination(page, offset=offset):
+            return ConfigResponse(items=items, count=len(items))
 
 
 async def collect_connectors(

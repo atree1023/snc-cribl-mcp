@@ -9,6 +9,7 @@ from pytest_httpx import HTTPXMock
 
 from snc_cribl_mcp.client.cribl_client import create_control_plane
 from snc_cribl_mcp.config import CriblConfig
+from snc_cribl_mcp.operations.lossless_api import DEFAULT_PAGE_LIMIT
 from snc_cribl_mcp.operations.resource_actions import create_resource, list_resource, update_resource
 
 
@@ -48,8 +49,8 @@ async def test_sdk_014_connector_round_trip(
     base = "https://cribl.test/api/v1"
     url = f"{base}/m/test-group/system/{endpoint}"
     response = {"count": 1, "items": [item]}
-    httpx_mock.add_response(method="GET", url=url, json=response)
-    httpx_mock.add_response(method="GET", url=f"{url}?offset=1", json={"count": 0, "items": []})
+    httpx_mock.add_response(method="GET", url=f"{url}?offset=0&limit={DEFAULT_PAGE_LIMIT}", json=response)
+    httpx_mock.add_response(method="GET", url=f"{url}?offset=1&limit={DEFAULT_PAGE_LIMIT}", json={"count": 0, "items": []})
     httpx_mock.add_response(method="POST", url=url, json=response)
     httpx_mock.add_response(method="PATCH", url=f"{url}/{item['id']}", json=response)
     config = CriblConfig(url=base, username="user", password="pass")
