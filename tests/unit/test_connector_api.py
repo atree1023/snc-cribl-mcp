@@ -12,6 +12,7 @@ from cribl_control_plane.models.security import Security
 from fastmcp import Context
 
 from snc_cribl_mcp.operations.destinations import collect_product_destinations
+from snc_cribl_mcp.operations.lossless_api import DEFAULT_PAGE_LIMIT
 from snc_cribl_mcp.operations.resource_actions import (
     canonicalize_resource_item,
     create_resource,
@@ -70,14 +71,17 @@ async def test_connector_inventory_and_crud_preserve_complete_config(
         elif url.path.endswith("/lib/jobs"):
             items = []
         elif request.method in {"POST", "PATCH"}:
+            assert not url.params
             writes.append((request.method, url.path, json.loads(request.content)))
             items = [first]
         elif url.path == path:
-            offset = int(url.params.get("offset", "0"))
+            assert url.params["limit"] == str(DEFAULT_PAGE_LIMIT)
+            offset = int(url.params["offset"])
             pages.append(offset)
             items = [first, second][offset : offset + 1]
         else:
             assert url.path == f"{path}/demo:1"
+            assert not url.params
             items = [first]
         return httpx.Response(200, json={"count": len(items), "items": items})
 
@@ -153,3 +157,95 @@ async def test_malformed_connector_response_returns_a_redacted_validation_error(
     assert "sensitive-payload" not in json.dumps(report)
     ctx.error.assert_awaited_once()
     assert "sensitive-payload" not in str(ctx.error.await_args)
+
+
+@pytest.mark.parametrize("kind", ["sources", "destinations"])
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {"offset": 0, "limit": DEFAULT_PAGE_LIMIT, "totalCount": 1},
+        {"totalCount": 1},
+        {"limit": DEFAULT_PAGE_LIMIT},
+    ],
+)
+async def test_connector_single_page_stops_after_one_request(
+    kind: Literal["sources", "destinations"], metadata: dict[str, int]
+) -> None:
+    """Single-page connector collections with totalCount or echoed limit issue 1 HTTP request."""
+    endpoint = "inputs" if kind == "sources" else "outputs"
+    path = f"/api/v1/m/default/system/{endpoint}"
+    item = {"id": "demo:1", "type": "http", "optional": None}
+    requests: list[httpx.Request] = []
+
+    def _handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/groups"):
+            items = [] if request.url.params.get("offset", "0") != "0" else [{"id": "default"}]
+            return httpx.Response(200, json={"count": len(items), "items": items})
+        if request.url.path.endswith("/lib/jobs"):
+            return httpx.Response(200, json={"count": 0, "items": []})
+        assert request.url.path == path
+        requests.append(request)
+        return httpx.Response(200, json={"count": 1, "items": [item], **metadata})
+
+    ctx = MagicMock(spec=Context, warning=AsyncMock())
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(_handle)) as http_client,
+        CriblControlPlane(server_url=BASE, security=Security(bearer_auth="test"), async_client=http_client) as client,
+    ):
+        collect = collect_product_sources if kind == "sources" else collect_product_destinations
+        inventory = await collect(client, product=ProductsCore.STREAM, group_id="default", timeout_ms=1000, ctx=ctx)
+
+    assert inventory["groups"][0]["items"] == [item]
+    assert len(requests) == 1
+    assert dict(requests[0].url.params) == {"offset": "0", "limit": str(DEFAULT_PAGE_LIMIT)}
+
+
+@pytest.mark.parametrize("kind", ["sources", "destinations"])
+async def test_connector_exact_multiple_page_boundary_stops_on_total_count(kind: Literal["sources", "destinations"]) -> None:
+    """Exact-multiple page boundaries stop without a trailing empty-page request when totalCount is present."""
+    all_items = [{"id": f"item:{idx}", "type": "http"} for idx in range(4)]
+    requests: list[dict[str, str]] = []
+
+    def _handle(request: httpx.Request) -> httpx.Response:
+        requests.append(dict(request.url.params))
+        offset = int(request.url.params["offset"])
+        page_items = all_items[offset : offset + 2]
+        return httpx.Response(
+            200,
+            json={"count": len(page_items), "items": page_items, "offset": offset, "limit": 2, "totalCount": 4},
+        )
+
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(_handle)) as http_client,
+        CriblControlPlane(server_url=BASE, security=Security(bearer_auth="test"), async_client=http_client) as client,
+    ):
+        listed = await list_resource(client, kind, group_id="default", timeout_ms=1000)
+
+    assert listed == all_items
+    assert requests == [
+        {"offset": "0", "limit": str(DEFAULT_PAGE_LIMIT)},
+        {"offset": "2", "limit": str(DEFAULT_PAGE_LIMIT)},
+    ]
+
+
+async def test_malformed_pagination_metadata_returns_redacted_validation_error() -> None:
+    """Strict ConfigResponse validation rejects non-integer pagination metadata with redaction."""
+
+    def _handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/groups"):
+            items = [] if request.url.params.get("offset", "0") != "0" else [{"id": "default"}]
+            return httpx.Response(200, json={"count": len(items), "items": items})
+        return httpx.Response(200, json={"count": 1, "items": [{"id": "a"}], "totalCount": "secret-count"})
+
+    ctx = MagicMock(spec=Context, error=AsyncMock())
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(_handle)) as http_client,
+        CriblControlPlane(server_url=BASE, security=Security(bearer_auth="test"), async_client=http_client) as client,
+    ):
+        report = await collect_product_destinations(
+            client, product=ProductsCore.STREAM, group_id="default", timeout_ms=1000, ctx=ctx
+        )
+    assert report["status"] == "validation_error"
+    assert "secret-count" not in json.dumps(report)
+    ctx.error.assert_awaited_once()
+    assert "secret-count" not in str(ctx.error.await_args)
