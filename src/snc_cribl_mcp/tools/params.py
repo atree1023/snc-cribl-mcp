@@ -14,6 +14,7 @@ from ..operations.config_manifest import ValidationDetailScope
 from ..operations.config_objects import ConfigObjectDetail, ConfigObjectKind
 from ..operations.packs import PackObjectDetail, PackObjectKind
 from ..operations.resource_actions import ResourceKind
+from ..operations.sync import MAX_ITEM_REGEX_LENGTH, validate_exclude_item_regex, validate_item_regex
 from ..operations.version_control import (
     CompareTo,
     ProductScope,
@@ -187,11 +188,14 @@ type ItemPattern = Annotated[
 type ItemRegex = Annotated[
     str | None,
     Field(
+        max_length=MAX_ITEM_REGEX_LENGTH,
         description=(
-            "Regular expression searched anywhere in the item id (unanchored). When item_pattern is also set, an "
-            "item must match both."
+            "Regular expression searched anywhere in the item id (unanchored, max 256 characters; nested quantifiers, "
+            "overlapping quantified alternations, backreferences, and lookarounds are rejected). When item_pattern is "
+            "also set, an item must match both."
         ),
     ),
+    AfterValidator(validate_item_regex),
 ]
 type ExcludeItemPattern = Annotated[
     str | None,
@@ -199,7 +203,14 @@ type ExcludeItemPattern = Annotated[
 ]
 type ExcludeItemRegex = Annotated[
     str | None,
-    Field(description="Regular expression; items whose id matches are dropped even when included."),
+    Field(
+        max_length=MAX_ITEM_REGEX_LENGTH,
+        description=(
+            "Regular expression (max 256 characters; nested quantifiers, overlapping quantified alternations, "
+            "backreferences, and lookarounds are rejected); items whose id matches are dropped even when included."
+        ),
+    ),
+    AfterValidator(validate_exclude_item_regex),
 ]
 type CaseSensitive = Annotated[
     bool,

@@ -3,6 +3,7 @@
 import asyncio
 import json
 import re
+import re._parser as re_parser  # ruff: ignore[import-private-name]  # ty: ignore[import-not-found]
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -42,6 +43,24 @@ from .resource_actions import (
 _MAX_DIFF_PATHS = 25
 _MAX_VALIDATE_RESPONSE_BYTES = 900_000
 _DEFAULT_COPY_CONCURRENCY = 5
+MAX_ITEM_REGEX_LENGTH = 256
+_REGEX_GUIDANCE = "Use item_pattern wildcards or simpler regex syntax."
+_ASCII_UPPER_MIN = 65
+_ASCII_UPPER_MAX = 90
+_ASCII_LOWER_MIN = 97
+_ASCII_LOWER_MAX = 122
+_ASCII_CASE_OFFSET = 32
+_REPEAT_OPCODES = frozenset({re_parser.MAX_REPEAT, re_parser.MIN_REPEAT, re_parser.POSSESSIVE_REPEAT})
+_BACKREF_OPCODES = frozenset({re_parser.GROUPREF, re_parser.GROUPREF_EXISTS})
+_LOOKAROUND_OPCODES = frozenset({re_parser.ASSERT, re_parser.ASSERT_NOT})
+_CATEGORY_RANGES: dict[object, tuple[tuple[int, int], ...]] = {
+    re_parser.CATEGORY_DIGIT: ((48, 57),),
+    re_parser.CATEGORY_UNI_DIGIT: ((48, 57),),
+    re_parser.CATEGORY_SPACE: ((9, 13), (32, 32)),
+    re_parser.CATEGORY_UNI_SPACE: ((9, 13), (32, 32)),
+    re_parser.CATEGORY_WORD: ((48, 57), (65, 90), (95, 95), (97, 122)),
+    re_parser.CATEGORY_UNI_WORD: ((48, 57), (65, 90), (95, 95), (97, 122)),
+}
 _SELECTOR_TOKEN_RE = re.compile(r"\(|\)|\bAND\b|\bOR\b|\bNOT\b|[^\s()]+", re.IGNORECASE)
 type GroupMatchField = CommonGroupMatchField | Literal["passthrough"]
 type CompareKind = ResourceKind | Literal["raw"]
@@ -120,12 +139,238 @@ def _exact_predicate(expected: str) -> ItemPredicate:
     return _matches
 
 
+@dataclass(frozen=True, slots=True)
+class _LeadingChars:
+    """Represent the set of characters a regex branch can match at its first position."""
+
+    matches_any: bool = False
+    ranges: tuple[tuple[int, int], ...] = ()
+
+
+def _expand_case_ranges(lo: int, hi: int, *, ignore_case: bool) -> list[tuple[int, int]]:
+    """Expand a character codepoint range to include ASCII case equivalents when case-insensitive."""
+    ranges = [(lo, hi)]
+    if not ignore_case:
+        return ranges
+    if lo == hi:
+        char = chr(lo)
+        ranges.extend(
+            (ord(folded), ord(folded)) for folded in (char.lower(), char.upper()) if len(folded) == 1 and ord(folded) != lo
+        )
+        return ranges
+    if lo <= _ASCII_UPPER_MAX and hi >= _ASCII_UPPER_MIN:
+        ranges.append((max(lo, _ASCII_UPPER_MIN) + _ASCII_CASE_OFFSET, min(hi, _ASCII_UPPER_MAX) + _ASCII_CASE_OFFSET))
+    if lo <= _ASCII_LOWER_MAX and hi >= _ASCII_LOWER_MIN:
+        ranges.append((max(lo, _ASCII_LOWER_MIN) - _ASCII_CASE_OFFSET, min(hi, _ASCII_LOWER_MAX) - _ASCII_CASE_OFFSET))
+    return ranges
+
+
+def _merge_leading(parts: Iterable[_LeadingChars]) -> _LeadingChars:
+    """Combine multiple leading character matchers into their union."""
+    ranges: list[tuple[int, int]] = []
+    for part in parts:
+        if part.matches_any:
+            return _LeadingChars(matches_any=True)
+        ranges.extend(part.ranges)
+    return _LeadingChars(ranges=tuple(ranges))
+
+
+def _leading_overlaps(left: _LeadingChars, right: _LeadingChars) -> bool:
+    """Return True when two leading character matchers can match a common character."""
+    if left.matches_any or right.matches_any:
+        return True
+    return any(
+        left_lo <= right_hi and right_lo <= left_hi for left_lo, left_hi in left.ranges for right_lo, right_hi in right.ranges
+    )
+
+
+def _charset_leading(items: Iterable[tuple[object, object]], *, ignore_case: bool) -> _LeadingChars:
+    """Compute the leading character matcher for a regex character class."""
+    ranges: list[tuple[int, int]] = []
+    for item_op, item_av in items:
+        if item_op == re_parser.NEGATE:
+            return _LeadingChars(matches_any=True)
+        if item_op == re_parser.LITERAL:
+            codepoint = cast("int", item_av)
+            ranges.extend(_expand_case_ranges(codepoint, codepoint, ignore_case=ignore_case))
+        elif item_op == re_parser.RANGE:
+            lo, hi = cast("tuple[int, int]", item_av)
+            ranges.extend(_expand_case_ranges(lo, hi, ignore_case=ignore_case))
+        elif item_op == re_parser.CATEGORY and item_av in _CATEGORY_RANGES:
+            ranges.extend(_CATEGORY_RANGES[item_av])
+        else:
+            return _LeadingChars(matches_any=True)
+    return _LeadingChars(ranges=tuple(ranges))
+
+
+def _branch_leading(branches: Iterable[Iterable[tuple[object, object]]], *, ignore_case: bool) -> _LeadingChars | None:
+    """Compute the leading character matcher across all alternation branches, or None if any is nullable."""
+    branch_matchers: list[_LeadingChars] = []
+    for branch in branches:
+        leading = _subpattern_leading(branch, ignore_case=ignore_case)
+        if leading is None:
+            return None
+        branch_matchers.append(leading)
+    return _merge_leading(branch_matchers)
+
+
+def _node_leading(op: object, av: object, *, ignore_case: bool) -> _LeadingChars | None:
+    """Return the leading character matcher for one parsed regex node, or None if nullable."""
+    result: _LeadingChars | None = _LeadingChars(matches_any=True)
+    if op == re_parser.LITERAL:
+        codepoint = cast("int", av)
+        result = _LeadingChars(ranges=tuple(_expand_case_ranges(codepoint, codepoint, ignore_case=ignore_case)))
+    elif op == re_parser.IN:
+        result = _charset_leading(cast("Iterable[tuple[object, object]]", av), ignore_case=ignore_case)
+    elif op == re_parser.CATEGORY and av in _CATEGORY_RANGES:
+        result = _LeadingChars(ranges=_CATEGORY_RANGES[av])
+    elif op == re_parser.SUBPATTERN:
+        _, add_flags, del_flags, subpattern = cast("tuple[object, int, int, Iterable[tuple[object, object]]]", av)
+        next_ignore_case = (ignore_case or bool(add_flags & re.IGNORECASE)) and not bool(del_flags & re.IGNORECASE)
+        result = _subpattern_leading(subpattern, ignore_case=next_ignore_case)
+    elif op == re_parser.ATOMIC_GROUP:
+        result = _subpattern_leading(cast("Iterable[tuple[object, object]]", av), ignore_case=ignore_case)
+    elif op == re_parser.BRANCH:
+        _, branches = cast("tuple[object, list[Iterable[tuple[object, object]]]]", av)
+        result = _branch_leading(branches, ignore_case=ignore_case)
+    elif op in _REPEAT_OPCODES:
+        min_repeat, _, subpattern = cast("tuple[int, int, Iterable[tuple[object, object]]]", av)
+        result = None if min_repeat == 0 else _subpattern_leading(subpattern, ignore_case=ignore_case)
+    return result
+
+
+def _subpattern_leading(subpattern: Iterable[tuple[object, object]], *, ignore_case: bool) -> _LeadingChars | None:
+    """Return the leading character matcher for a parsed subpattern, or None if nullable."""
+    for op, av in subpattern:
+        if op == re_parser.AT:
+            continue
+        return _node_leading(op, av, ignore_case=ignore_case)
+    return None
+
+
+def _validate_quantified_branches(
+    branches: Iterable[Iterable[tuple[object, object]]],
+    *,
+    ignore_case: bool,
+    field_name: str,
+) -> None:
+    """Reject quantified alternations with empty/nullable or overlapping branches."""
+    seen: list[_LeadingChars] = []
+    for branch in branches:
+        leading = _subpattern_leading(branch, ignore_case=ignore_case)
+        if leading is None:
+            msg = f"{field_name} must not use quantified groups with empty or nullable alternation branches. {_REGEX_GUIDANCE}"
+            raise ValueError(msg)
+        if any(_leading_overlaps(previous, leading) for previous in seen):
+            msg = f"{field_name} must not use quantified groups with overlapping alternation branches. {_REGEX_GUIDANCE}"
+            raise ValueError(msg)
+        seen.append(leading)
+
+
+def _validate_regex_node(
+    op: object,
+    av: object,
+    *,
+    inside_repeat: bool,
+    ignore_case: bool,
+    field_name: str,
+) -> None:
+    """Validate one parsed regex AST node against backtracking constructs."""
+    if op in _BACKREF_OPCODES:
+        msg = f"{field_name} must not use backreferences or conditional group references. {_REGEX_GUIDANCE}"
+        raise ValueError(msg)
+    if op in _LOOKAROUND_OPCODES:
+        msg = f"{field_name} must not use lookaround assertions. {_REGEX_GUIDANCE}"
+        raise ValueError(msg)
+    if op in _REPEAT_OPCODES:
+        min_repeat, max_repeat, subpattern = cast("tuple[int, int, Iterable[tuple[object, object]]]", av)
+        if inside_repeat and (min_repeat != max_repeat or max_repeat > 1):
+            msg = f"{field_name} must not use nested quantifiers. {_REGEX_GUIDANCE}"
+            raise ValueError(msg)
+        _validate_regex_nodes(
+            subpattern,
+            inside_repeat=inside_repeat or max_repeat > 1,
+            ignore_case=ignore_case,
+            field_name=field_name,
+        )
+    elif op == re_parser.BRANCH:
+        _, branches = cast("tuple[object, list[Iterable[tuple[object, object]]]]", av)
+        for branch in branches:
+            _validate_regex_nodes(branch, inside_repeat=inside_repeat, ignore_case=ignore_case, field_name=field_name)
+        if inside_repeat:
+            _validate_quantified_branches(branches, ignore_case=ignore_case, field_name=field_name)
+    elif op == re_parser.SUBPATTERN:
+        _, add_flags, del_flags, subpattern = cast("tuple[object, int, int, Iterable[tuple[object, object]]]", av)
+        next_ignore_case = (ignore_case or bool(add_flags & re.IGNORECASE)) and not bool(del_flags & re.IGNORECASE)
+        _validate_regex_nodes(subpattern, inside_repeat=inside_repeat, ignore_case=next_ignore_case, field_name=field_name)
+    elif op == re_parser.ATOMIC_GROUP:
+        _validate_regex_nodes(
+            cast("Iterable[tuple[object, object]]", av),
+            inside_repeat=inside_repeat,
+            ignore_case=ignore_case,
+            field_name=field_name,
+        )
+
+
+def _validate_regex_nodes(
+    nodes: Iterable[tuple[object, object]],
+    *,
+    inside_repeat: bool,
+    ignore_case: bool,
+    field_name: str,
+) -> None:
+    """Walk a parsed regex AST and reject constructs prone to catastrophic backtracking."""
+    for op, av in nodes:
+        _validate_regex_node(op, av, inside_repeat=inside_repeat, ignore_case=ignore_case, field_name=field_name)
+
+
+def _validate_regex_safety(pattern: str, *, flags: int, field_name: str) -> None:
+    """Enforce length and complexity limits on a caller-supplied regex pattern."""
+    if len(pattern) > MAX_ITEM_REGEX_LENGTH:
+        msg = f"{field_name} must be at most {MAX_ITEM_REGEX_LENGTH} characters. {_REGEX_GUIDANCE}"
+        raise ValueError(msg)
+    try:
+        parsed = re_parser.parse(pattern, flags)
+    except re.error as exc:
+        msg = f"Invalid {field_name} regular expression: {exc}."
+        raise ValueError(msg) from exc
+    _validate_regex_nodes(
+        parsed,
+        inside_repeat=False,
+        ignore_case=bool(parsed.state.flags & re.IGNORECASE),
+        field_name=field_name,
+    )
+
+
+def validate_item_regex(pattern: str | None) -> str | None:
+    """Validate an optional item_regex tool parameter for length and backtracking safety."""
+    if pattern is None:
+        return None
+    if not pattern.strip():
+        msg = "item_regex must not be blank."
+        raise ValueError(msg)
+    _validate_regex_safety(pattern, flags=0, field_name="item_regex")
+    return pattern
+
+
+def validate_exclude_item_regex(pattern: str | None) -> str | None:
+    """Validate an optional exclude_item_regex tool parameter for length and backtracking safety."""
+    if pattern is None:
+        return None
+    if not pattern.strip():
+        msg = "exclude_item_regex must not be blank."
+        raise ValueError(msg)
+    _validate_regex_safety(pattern, flags=0, field_name="exclude_item_regex")
+    return pattern
+
+
 def _regex_predicate(pattern: str, *, case_sensitive: bool, field_name: str) -> ItemPredicate:
     """Compile one regular expression into an item-id predicate."""
     if not pattern.strip():
         msg = f"{field_name} must not be blank."
         raise ValueError(msg)
     flags = 0 if case_sensitive else re.IGNORECASE
+    _validate_regex_safety(pattern, flags=flags, field_name=field_name)
     try:
         compiled = re.compile(pattern, flags)
     except re.error as exc:
