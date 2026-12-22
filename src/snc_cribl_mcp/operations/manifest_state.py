@@ -8,6 +8,7 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any, cast
 
+from .redaction import sanitize_persisted_payload
 from .sqlite_state import SqliteConnectionLifecycle, canonical_json
 
 
@@ -82,7 +83,7 @@ class ManifestStateStore:
         if not isinstance(decoded, dict):
             msg = f"Stored {description} is invalid."
             raise TypeError(msg)
-        return cast("dict[str, Any]", decoded)
+        return sanitize_persisted_payload(cast("dict[str, Any]", decoded))
 
     def save_plan(
         self,
@@ -94,17 +95,20 @@ class ManifestStateStore:
         created_at: str,
         payload: dict[str, Any],
     ) -> None:
-        """Persist an immutable reviewed plan."""
+        """Persist an immutable reviewed plan with sensitive error fields redacted."""
+        sanitized_payload = sanitize_persisted_payload(payload)
         connection = self._ensure_connection()
-        with self._lock, connection:
-            connection.execute(
-                """
-                INSERT OR REPLACE INTO manifest_plans
-                    (plan_sha256, operation, intent_sha256, manifest_path, created_at, payload_json)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (plan_sha256, operation, intent_sha256, manifest_path, created_at, canonical_json(payload)),
-            )
+        with self._lock:
+            with connection:
+                connection.execute(
+                    """
+                    INSERT OR REPLACE INTO manifest_plans
+                        (plan_sha256, operation, intent_sha256, manifest_path, created_at, payload_json)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (plan_sha256, operation, intent_sha256, manifest_path, created_at, canonical_json(sanitized_payload)),
+                )
+            self._sqlite.enforce_permissions()
 
     def get_plan(self, plan_sha256: str, *, operation: str | None = None) -> dict[str, Any]:
         """Return a reviewed plan by digest and optionally enforce its operation."""
@@ -131,16 +135,19 @@ class ManifestStateStore:
         payload: dict[str, Any],
     ) -> None:
         """Persist an apply receipt used to authorize later commit/deploy."""
+        sanitized_payload = sanitize_persisted_payload(payload)
         connection = self._ensure_connection()
-        with self._lock, connection:
-            connection.execute(
-                """
-                INSERT OR REPLACE INTO manifest_receipts
-                    (receipt_sha256, job_id, intent_sha256, manifest_path, created_at, payload_json)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (receipt_sha256, job_id, intent_sha256, manifest_path, created_at, canonical_json(payload)),
-            )
+        with self._lock:
+            with connection:
+                connection.execute(
+                    """
+                    INSERT OR REPLACE INTO manifest_receipts
+                        (receipt_sha256, job_id, intent_sha256, manifest_path, created_at, payload_json)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (receipt_sha256, job_id, intent_sha256, manifest_path, created_at, canonical_json(sanitized_payload)),
+                )
+            self._sqlite.enforce_permissions()
 
     def latest_receipt(self, *, manifest_path: str, intent_sha256: str) -> dict[str, Any] | None:
         """Find the latest apply for exactly the same manifest and source snapshot."""

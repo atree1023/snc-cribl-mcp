@@ -2,6 +2,7 @@
 
 from typing import Any
 
+from .common import build_bounded_error_payload
 from .version_control_jobs import JobContext
 
 
@@ -105,5 +106,5 @@ class FleetJobProgress:
         self._persist(
             status="failed",
             target_details=updated_targets or None,
-            error={"type": type(exc).__name__, "message": str(exc)[:2000]},
+            error=build_bounded_error_payload(exc),
         )

@@ -14,6 +14,7 @@ from ..models.json_types import canonical_json_digest
 from . import edge_provisioning as edge
 from .common import build_bounded_error_payload, gather_bounded
 from .manifest_state import ManifestStateStore
+from .redaction import sanitize_exception_message
 from .resource_actions import (
     ResourceKind,
     append_resource,
@@ -505,7 +506,7 @@ async def _plan_snapshot_item(
                 "source_sha256": snapshot_item["source_sha256"],
                 "error": build_bounded_error_payload(exc),
             },
-            f"Could not inspect {group_id}/{kind}/{item_id}: {exc}",
+            f"Could not inspect {group_id}/{kind}/{item_id}: {sanitize_exception_message(exc)}",
         )
     else:
         return plan_item, reason
@@ -595,7 +596,11 @@ async def _bounded_map(
         try:
             result = await operation(value)
         except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - aggregate operations preserve partial target results
-            body = {"server": value, "blocked_reasons": [str(exc)], "error": build_bounded_error_payload(exc)}
+            body = {
+                "server": value,
+                "blocked_reasons": [sanitize_exception_message(exc)],
+                "error": build_bounded_error_payload(exc),
+            }
             result = {**body, "target_plan_sha256": canonical_json_digest(body)}
         if progress_callback is not None:
             await progress_callback("completed", value, result)

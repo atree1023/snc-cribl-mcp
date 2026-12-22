@@ -33,6 +33,7 @@ from cribl_control_plane.models.security import Security
 from fastmcp import Context
 
 from ..client.cribl_client import ResolvedControlPlane, resolve_security, sdk_http_client
+from .redaction import sanitize_exception_message
 from .validation_errors import SDKValidationError, report_response_validation_error
 
 logger = logging.getLogger("snc_cribl_mcp.operations.common")
@@ -154,17 +155,22 @@ def exception_detail(exc: BaseException) -> str:
 
 
 def build_bounded_error_payload(exc: Exception) -> dict[str, Any]:
-    """Return a bounded structured error payload with optional status code."""
-    message = str(exc)
+    """Return a bounded, sanitized structured error payload with optional status code."""
+    message = sanitize_exception_message(exc)
     payload: dict[str, Any] = {
         "type": type(exc).__name__,
         "message": message[:MAX_ERROR_MESSAGE_CHARS],
     }
     if len(message) > MAX_ERROR_MESSAGE_CHARS:
         payload["message_truncated"] = True
-    status_code = getattr(exc, "status_code", None)
-    if isinstance(status_code, int):
-        payload["status_code"] = status_code
+    for status_code in (
+        getattr(exc, "status_code", None),
+        getattr(getattr(exc, "raw_response", None), "status_code", None),
+        getattr(getattr(exc, "response", None), "status_code", None),
+    ):
+        if isinstance(status_code, int) and not isinstance(status_code, bool):
+            payload["status_code"] = status_code
+            break
     return payload
 
 
