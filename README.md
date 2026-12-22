@@ -750,9 +750,9 @@ pytest callbacks, and existing workflow orchestration complexity.
 during `uv run pytest`. Using only the Python standard library `ast` and `tomllib` modules,
 it walks `src/snc_cribl_mcp/` starting from the `[project.scripts]` entry point in
 `pyproject.toml` (`snc_cribl_mcp.server:main`) without importing `tests/`. Any new orphaned
-module or unreachable top-level function, class, type alias, or variable fails the test with its
-repo-relative path, line number, and fully qualified symbol name—even if a unit test imports
-it.
+module or unreachable top-level function, class, type alias, variable, or `__all__` re-export
+fails the test with its repo-relative path, line number, and fully qualified symbol name—even if
+a unit test imports it.
 
 - **Intentional test-only hooks (`TEST_HOOK_ALLOWLIST`)**: Keep this allowlist minimal and
   reserve it for deliberate test-reset hooks (such as `snc_cribl_mcp.config.clear_config_cache`).

@@ -3,9 +3,10 @@
 
 Walks production source modules starting from the package console-script entry
 point declared in ``pyproject.toml`` (``snc_cribl_mcp.server:main``) without
-importing or scanning ``tests/``. Reports orphaned modules and unreachable
-top-level functions, classes, type aliases, and variables with their
-repo-relative paths, line numbers, and fully qualified symbol names.
+importing or scanning ``tests/``. Reports orphaned modules, unreachable
+top-level functions, classes, type aliases, and variables, and unreachable
+``__all__`` re-exports with their repo-relative paths, line numbers, and
+fully qualified symbol names.
 """
 
 import argparse
