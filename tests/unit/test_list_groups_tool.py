@@ -49,7 +49,6 @@ def mock_ctx() -> Context:
     return cast("Context", ctx)
 
 
-@pytest.mark.asyncio
 async def test_list_groups_tool_registration(mock_ctx: Context) -> None:
     """The tool should register correctly and delegate to the implementation."""
     app = _FakeApp()

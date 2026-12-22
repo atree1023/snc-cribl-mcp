@@ -99,7 +99,6 @@ def test_manifest_content_orders_edge_parents_and_resource_dependencies_first() 
     ]
 
 
-@pytest.mark.asyncio
 async def test_replication_plan_and_execution_emit_durable_receipt(monkeypatch: pytest.MonkeyPatch) -> None:
     """A reviewed aggregate plan should execute once and save bounded target detail plus a receipt."""
     loaded = _loaded_manifest()
@@ -194,7 +193,6 @@ async def test_replication_plan_and_execution_emit_durable_receipt(monkeypatch: 
     assert receipt["targets"]["leader-a"]["groups"]["fleet"]["pending_diff_sha256"] == "diff-leader-a"
 
 
-@pytest.mark.asyncio
 async def test_replication_drift_can_skip_or_abort(monkeypatch: pytest.MonkeyPatch) -> None:
     """Per-target drift should skip only that target unless the manifest requests global abort."""
     loaded = _loaded_manifest(targets=["leader-a"])
@@ -243,7 +241,6 @@ async def test_replication_drift_can_skip_or_abort(monkeypatch: pytest.MonkeyPat
         )
 
 
-@pytest.mark.asyncio
 async def test_semantic_validation_tolerates_identity_differences(monkeypatch: pytest.MonkeyPatch) -> None:
     """Environment hostnames should be non-blocking while missing target objects remain blocking."""
     loaded = _loaded_manifest()
@@ -281,7 +278,6 @@ async def test_semantic_validation_tolerates_identity_differences(monkeypatch: p
     assert second["summary"]["update"] == 0
 
 
-@pytest.mark.asyncio
 async def test_validation_pages_differences_and_can_include_noops(monkeypatch: pytest.MonkeyPatch) -> None:
     """Validation detail should be pageable while action counts match replication semantics."""
     loaded = _loaded_manifest(targets=["leader-a"])
@@ -354,7 +350,6 @@ async def test_validation_pages_differences_and_can_include_noops(monkeypatch: p
         await operations.validate_config_manifest("wave.yaml", limit=101)
 
 
-@pytest.mark.asyncio
 async def test_commit_deploy_plan_and_execution_are_receipt_gated(monkeypatch: pytest.MonkeyPatch) -> None:
     """Commit/deploy should reuse only an exact apply receipt and reviewed inner plans."""
     loaded = _loaded_manifest()
@@ -459,7 +454,6 @@ async def test_commit_deploy_plan_and_execution_are_receipt_gated(monkeypatch: p
         )
 
 
-@pytest.mark.asyncio
 async def test_commit_deploy_honors_skip_for_leader_level_blockers(monkeypatch: pytest.MonkeyPatch) -> None:
     """An unreviewable Leader file should skip its leader, not fail the aggregate job."""
     loaded = _loaded_manifest(targets=["leader-a"])
@@ -541,7 +535,6 @@ async def test_commit_deploy_honors_skip_for_leader_level_blockers(monkeypatch: 
     assert execution_calls == 0
 
 
-@pytest.mark.asyncio
 async def test_check_manifest_receipt_validity_reports_stale_targets(monkeypatch: pytest.MonkeyPatch) -> None:
     """Operators should be able to detect a stale receipt before creating a commit/deploy plan."""
     loaded = _loaded_manifest(targets=["leader-a"])
@@ -585,7 +578,6 @@ async def test_check_manifest_receipt_validity_reports_stale_targets(monkeypatch
     assert result["targets"][0]["status"] == "stale"
 
 
-@pytest.mark.asyncio
 async def test_manifest_git_status_batches_thirty_leaders_with_partial_errors(monkeypatch: pytest.MonkeyPatch) -> None:
     """One bounded fan-out returns each Leader, selected fleet and descendant despite failures."""
     from snc_cribl_mcp.operations.version_control import GroupTarget  # ruff: ignore[import-outside-top-level]
@@ -628,7 +620,6 @@ async def test_manifest_git_status_batches_thirty_leaders_with_partial_errors(mo
         await operations.collect_manifest_git_status("wave.yaml", target="source")
 
 
-@pytest.mark.asyncio
 async def test_manifest_git_status_reads_subfleet_without_selecting_its_parent(monkeypatch: pytest.MonkeyPatch) -> None:
     """A manifest naming only a subfleet must not report its existing parent as an unknown fleet."""
     from snc_cribl_mcp.operations.version_control import GroupTarget  # ruff: ignore[import-outside-top-level]
@@ -665,7 +656,6 @@ async def test_manifest_git_status_reads_subfleet_without_selecting_its_parent(m
     assert [row["target"]["id"] for row in leader["targets"]] == ["appnodes", "appchild"]
 
 
-@pytest.mark.asyncio
 async def test_manifest_git_status_empty_scope_reports_only_leader(monkeypatch: pytest.MonkeyPatch) -> None:
     """Mappings-only manifests never expand to unrelated groups, and target filters narrow reads."""
     loaded = _loaded_manifest()

@@ -70,7 +70,6 @@ class TestSerializeModel:
         assert result == {}
 
 
-@pytest.mark.asyncio
 async def test_collect_product_pipelines_success(mock_ctx: Context) -> None:
     """It should list pipelines for each group via the SDK and aggregate results."""
     mock_client = MagicMock()
@@ -110,7 +109,6 @@ async def test_collect_product_pipelines_success(mock_ctx: Context) -> None:
     assert result["groups"][0]["count"] == 2
 
 
-@pytest.mark.asyncio
 async def test_collect_product_pipelines_with_pipeline_id(mock_ctx: Context) -> None:
     """It should fetch a single pipeline per group and skip 404s gracefully."""
     mock_client = MagicMock()
@@ -158,7 +156,6 @@ async def test_collect_product_pipelines_with_pipeline_id(mock_ctx: Context) -> 
     assert getattr(mock_ctx.warning, "await_count", 0) >= 1
 
 
-@pytest.mark.asyncio
 async def test_collect_product_pipelines_with_pipeline_id_serializes_single_model_response(mock_ctx: Context) -> None:
     """It should serialize get_async responses that return one SDK model."""
 
@@ -196,7 +193,6 @@ async def test_collect_product_pipelines_with_pipeline_id_serializes_single_mode
     ]
 
 
-@pytest.mark.asyncio
 async def test_collect_product_pipelines_serializes_function_conf(mock_ctx: Context) -> None:
     """Function configuration data should be preserved in serialized output."""
     mock_client = MagicMock()
@@ -263,7 +259,6 @@ async def test_collect_product_pipelines_serializes_function_conf(mock_ctx: Cont
     assert mask_func["conf"]["rules"][0]["matchRegex"] == "/password=[^&]+/"
 
 
-@pytest.mark.asyncio
 async def test_collect_product_pipelines_404_per_group(mock_ctx: Context) -> None:
     """404 on a group's pipelines should be treated as empty for that group."""
     mock_client = MagicMock()
@@ -291,7 +286,6 @@ async def test_collect_product_pipelines_404_per_group(mock_ctx: Context) -> Non
     assert getattr(mock_ctx.warning, "await_count", 0) >= 1
 
 
-@pytest.mark.asyncio
 async def test_collect_product_pipelines_network_error(mock_ctx: Context) -> None:
     """Network failures should be raised as RuntimeError."""
     mock_client = MagicMock()
@@ -312,7 +306,6 @@ async def test_collect_product_pipelines_network_error(mock_ctx: Context) -> Non
         )
 
 
-@pytest.mark.asyncio
 async def test_collect_product_pipelines_unavailable_product_returns_unavailable(mock_ctx: Context) -> None:
     """If listing groups returns 404, the function should return an 'unavailable' status."""
     mock_client = MagicMock()
@@ -335,7 +328,6 @@ async def test_collect_product_pipelines_unavailable_product_returns_unavailable
     assert result["groups"] == []
 
 
-@pytest.mark.asyncio
 async def test_collect_product_pipelines_network_error_on_groups(mock_ctx: Context) -> None:
     """Network error while listing groups should raise RuntimeError."""
     mock_client = MagicMock()
@@ -350,7 +342,6 @@ async def test_collect_product_pipelines_network_error_on_groups(mock_ctx: Conte
         )
 
 
-@pytest.mark.asyncio
 async def test_collect_product_pipelines_api_error_non_404_on_groups(mock_ctx: Context) -> None:
     """Non-404 API error while listing groups should raise RuntimeError."""
     mock_client = MagicMock()
@@ -370,7 +361,6 @@ async def test_collect_product_pipelines_api_error_non_404_on_groups(mock_ctx: C
         )
 
 
-@pytest.mark.asyncio
 async def test_collect_product_pipelines_skips_groups_without_id(mock_ctx: Context) -> None:
     """Groups without id or groupId should be skipped."""
     mock_client = MagicMock()

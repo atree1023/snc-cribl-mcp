@@ -67,7 +67,6 @@ def mock_ctx() -> Context:
     return cast("Context", ctx)
 
 
-@pytest.mark.asyncio
 async def test_list_routes_tool_success(deps_base: SimpleNamespace, mock_ctx: Context) -> None:
     """The tool should aggregate routes across products and return formatted JSON."""
     token_manager = SimpleNamespace(get_security=AsyncMock(return_value=Security(bearer_auth="fake-token")))
@@ -134,7 +133,6 @@ async def test_list_routes_tool_success(deps_base: SimpleNamespace, mock_ctx: Co
     assert edge_table["groups"]["grp"]["disabled"] is True
 
 
-@pytest.mark.asyncio
 async def test_list_routes_tool_handles_unavailable_product(
     deps_base: SimpleNamespace,
     mock_ctx: Context,

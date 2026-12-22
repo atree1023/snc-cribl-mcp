@@ -70,7 +70,6 @@ def mock_ctx() -> Context:
     return cast("Context", ctx)
 
 
-@pytest.mark.asyncio
 async def test_list_sources_tool_success(deps_base: SimpleNamespace, mock_ctx: Context) -> None:
     """The tool should aggregate sources across products and return formatted JSON."""
     # Set up token manager with proper Security mock
@@ -138,7 +137,6 @@ async def test_list_sources_tool_success(deps_base: SimpleNamespace, mock_ctx: C
     assert edge["total_count"] == 2
 
 
-@pytest.mark.asyncio
 async def test_list_sources_tool_handles_unavailable_product(
     deps_base: SimpleNamespace,
     mock_ctx: Context,
@@ -194,7 +192,6 @@ async def test_list_sources_tool_handles_unavailable_product(
     assert mock_client.groups.list_async.await_count == 2
 
 
-@pytest.mark.asyncio
 async def test_list_sources_runs_products_concurrently_and_preserves_order(
     deps_base: SimpleNamespace,
     mock_ctx: Context,

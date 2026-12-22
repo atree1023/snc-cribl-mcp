@@ -45,7 +45,6 @@ def mock_ctx() -> Context:
     return cast("Context", ctx)
 
 
-@pytest.mark.asyncio
 async def test_validate_config_objects_tool_returns_semantic_results(mock_ctx: Context) -> None:
     """The tool should force payload validation and classify semantic differences."""
     impl = AsyncMock(
@@ -104,7 +103,6 @@ async def test_validate_config_objects_tool_returns_semantic_results(mock_ctx: C
     )
 
 
-@pytest.mark.asyncio
 async def test_validate_config_objects_tool_rejects_missing_group(mock_ctx: Context) -> None:
     """Group-scoped semantic validation should require a source group."""
     impl = AsyncMock(return_value={})
@@ -121,7 +119,6 @@ async def test_validate_config_objects_tool_rejects_missing_group(mock_ctx: Cont
         )
 
 
-@pytest.mark.asyncio
 async def test_validate_config_objects_tool_rejects_group_selectors_for_groups(mock_ctx: Context) -> None:
     """Semantic group validation should reject group selector arguments."""
     impl = AsyncMock(return_value={})
@@ -139,7 +136,6 @@ async def test_validate_config_objects_tool_rejects_group_selectors_for_groups(m
         )
 
 
-@pytest.mark.asyncio
 async def test_validate_config_objects_tool_forwards_product_scoped_groups(mock_ctx: Context) -> None:
     """Group semantic validation should be forwarded when no group selectors are provided."""
     impl = AsyncMock(return_value={"items": [{"item_id": "default", "status": "in_sync"}]})
@@ -173,7 +169,6 @@ async def test_validate_config_objects_tool_forwards_product_scoped_groups(mock_
     )
 
 
-@pytest.mark.asyncio
 async def test_validate_config_objects_tool_forwards_item_filters(mock_ctx: Context) -> None:
     """Semantic validation should forward item filters to sync validation."""
     impl = AsyncMock(return_value={"items": []})

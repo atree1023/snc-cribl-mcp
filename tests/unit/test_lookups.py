@@ -72,7 +72,6 @@ class TestSerializeModel:
         assert result == {}
 
 
-@pytest.mark.asyncio
 async def test_collect_product_lookups_success(mock_ctx: Context, security: Security) -> None:
     """It should list lookups for each group via HTTP requests and aggregate results."""
     mock_client = MagicMock()
@@ -121,7 +120,6 @@ async def test_collect_product_lookups_success(mock_ctx: Context, security: Secu
     assert result["groups"][0]["reported_count"] == 2
 
 
-@pytest.mark.asyncio
 async def test_collect_product_lookups_404_per_group(mock_ctx: Context, security: Security) -> None:
     """404 on a group's lookups should be treated as empty for that group."""
     mock_client = MagicMock()
@@ -155,7 +153,6 @@ async def test_collect_product_lookups_404_per_group(mock_ctx: Context, security
     assert getattr(mock_ctx.warning, "await_count", 0) >= 1
 
 
-@pytest.mark.asyncio
 async def test_collect_product_lookups_http_error_per_group(mock_ctx: Context, security: Security) -> None:
     """HTTP errors on a group's lookups should raise RuntimeError."""
     mock_client = MagicMock()
@@ -181,7 +178,6 @@ async def test_collect_product_lookups_http_error_per_group(mock_ctx: Context, s
         )
 
 
-@pytest.mark.asyncio
 async def test_collect_product_lookups_unavailable_product(mock_ctx: Context, security: Security) -> None:
     """If listing groups returns 404, the function should return an 'unavailable' status."""
     mock_client = MagicMock()
@@ -205,7 +201,6 @@ async def test_collect_product_lookups_unavailable_product(mock_ctx: Context, se
     assert result["groups"] == []
 
 
-@pytest.mark.asyncio
 async def test_collect_product_lookups_api_error_non_404(mock_ctx: Context, security: Security) -> None:
     """Non-404 API errors on groups listing should raise RuntimeError."""
     mock_client = MagicMock()
@@ -226,7 +221,6 @@ async def test_collect_product_lookups_api_error_non_404(mock_ctx: Context, secu
         )
 
 
-@pytest.mark.asyncio
 async def test_collect_product_lookups_network_error_on_groups(mock_ctx: Context, security: Security) -> None:
     """Network errors while listing groups should raise RuntimeError."""
     mock_client = MagicMock()
@@ -242,7 +236,6 @@ async def test_collect_product_lookups_network_error_on_groups(mock_ctx: Context
         )
 
 
-@pytest.mark.asyncio
 async def test_collect_product_lookups_skips_groups_without_id(mock_ctx: Context, security: Security) -> None:
     """Groups without an id or groupId should be skipped."""
     mock_client = MagicMock()
@@ -276,7 +269,6 @@ async def test_collect_product_lookups_skips_groups_without_id(mock_ctx: Context
     assert result["groups"][0]["group_id"] == "g1"
 
 
-@pytest.mark.asyncio
 async def test_collect_product_lookups_with_groupid_field(mock_ctx: Context, security: Security) -> None:
     """Groups with groupId field instead of id should work."""
     mock_client = MagicMock()
@@ -306,7 +298,6 @@ async def test_collect_product_lookups_with_groupid_field(mock_ctx: Context, sec
     assert result["groups"][0]["group_id"] == "fleet1"
 
 
-@pytest.mark.asyncio
 async def test_collect_product_lookups_without_bearer_auth(mock_ctx: Context) -> None:
     """Test that lookups can be collected even without bearer auth in Security."""
     security_no_auth = Security()

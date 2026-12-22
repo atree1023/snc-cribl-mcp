@@ -67,7 +67,6 @@ def mock_ctx() -> Context:
     return cast("Context", ctx)
 
 
-@pytest.mark.asyncio
 async def test_list_lookups_tool_success(deps_base: SimpleNamespace, mock_ctx: Context) -> None:
     """The tool should aggregate lookups across products and return formatted JSON."""
     # Set up token manager
@@ -150,7 +149,6 @@ async def test_list_lookups_tool_success(deps_base: SimpleNamespace, mock_ctx: C
         assert call.kwargs["headers"]["Authorization"] == "Bearer fake-token"
 
 
-@pytest.mark.asyncio
 async def test_list_lookups_tool_handles_unavailable_product(
     deps_base: SimpleNamespace,
     mock_ctx: Context,

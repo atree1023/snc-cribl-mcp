@@ -160,7 +160,6 @@ def test_pack_api_error_payload_formats_validation_and_server_errors() -> None:
     assert error_payload["status_code"] == 500
 
 
-@pytest.mark.asyncio
 async def test_run_pack_api_call_reports_network_errors() -> None:
     """Pack SDK network failures should be returned as structured errors."""
 
@@ -304,7 +303,6 @@ def _install_pack_http_responder(mock_client: MagicMock) -> dict[str, dict[str, 
     return payloads
 
 
-@pytest.mark.asyncio
 async def test_collect_packs_forwards_with_parameter(mock_client: MagicMock) -> None:
     """Pack listing should forward optional count expansion and serialize items."""
     result = await packs.collect_packs(mock_client, timeout_ms=1234, with_="inputs,outputs")
@@ -318,7 +316,6 @@ async def test_collect_packs_forwards_with_parameter(mock_client: MagicMock) -> 
     }
 
 
-@pytest.mark.asyncio
 async def test_collect_packs_exhausts_sdk_pages_and_supports_collector_counts(mock_client: MagicMock) -> None:
     """SDK 0.11 Pack wrappers should be exhausted and forward the collector expansion."""
     second = _Page({"id": "second", "collectors": 2})
@@ -331,7 +328,6 @@ async def test_collect_packs_exhausts_sdk_pages_and_supports_collector_counts(mo
     assert [item["id"] for item in result["items"]] == ["first", "second"]
 
 
-@pytest.mark.asyncio
 async def test_get_pack_sdk_section_exhausts_all_pages(mock_client: MagicMock) -> None:
     """SDK-backed Pack sections should not truncate after their first page."""
     second = _Page({"id": "second", "type": "http"})
@@ -351,7 +347,6 @@ async def test_get_pack_sdk_section_exhausts_all_pages(mock_client: MagicMock) -
     assert [item["id"] for item in result["objects"]["items"]] == ["first", "second"]
 
 
-@pytest.mark.asyncio
 async def test_resolve_pack_group_scope_matches_group_name(mock_client: MagicMock) -> None:
     """Pack tools should resolve friendly group names before building group-scoped URLs."""
     mock_client.sdk_configuration = MagicMock(server_url="https://cribl.example.com/api/v1")
@@ -378,7 +373,6 @@ async def test_resolve_pack_group_scope_matches_group_name(mock_client: MagicMoc
     }
 
 
-@pytest.mark.asyncio
 async def test_collect_packs_forwards_group_server_url(mock_client: MagicMock) -> None:
     """Pack listing should pass group-scoped server_url when provided."""
     result = await packs.collect_packs(
@@ -396,7 +390,6 @@ async def test_collect_packs_forwards_group_server_url(mock_client: MagicMock) -
     assert result["items"] == [{"id": "cribl-okta", "source": "git+repo"}]
 
 
-@pytest.mark.asyncio
 async def test_collect_packs_returns_unavailable_for_404(mock_client: MagicMock) -> None:
     """Pack listing should return a structured unavailable payload for missing Pack APIs."""
     mock_client.packs.list_async = AsyncMock(
@@ -416,7 +409,6 @@ async def test_collect_packs_returns_unavailable_for_404(mock_client: MagicMock)
     }
 
 
-@pytest.mark.asyncio
 async def test_get_pack_returns_pack_contents_summary(mock_client: MagicMock) -> None:
     """Pack lookup should summarize the config content inside the Pack."""
     payloads = _install_pack_http_responder(mock_client)
@@ -452,7 +444,6 @@ async def test_get_pack_returns_pack_contents_summary(mock_client: MagicMock) ->
     assert mock_client.sdk_configuration.async_client.get.await_count == len(payloads)
 
 
-@pytest.mark.asyncio
 async def test_get_pack_rejects_aggregate_pagination(mock_client: MagicMock) -> None:
     """Cursor and limit should only be accepted for a concrete Pack section."""
     with pytest.raises(ValueError, match="cursor and limit"):
@@ -467,7 +458,6 @@ async def test_get_pack_rejects_aggregate_pagination(mock_client: MagicMock) -> 
     mock_client.packs.get_async.assert_not_awaited()
 
 
-@pytest.mark.asyncio
 async def test_get_pack_rejects_aggregate_full_detail(mock_client: MagicMock) -> None:
     """Raw payload detail should require selecting one Pack section or category."""
     with pytest.raises(ValueError, match="detail='full'"):
@@ -483,7 +473,6 @@ async def test_get_pack_rejects_aggregate_full_detail(mock_client: MagicMock) ->
     mock_client.packs.get_async.assert_not_awaited()
 
 
-@pytest.mark.asyncio
 async def test_get_pack_requires_security_for_http_backed_summary(mock_client: MagicMock) -> None:
     """Default Pack summaries should fail clearly when direct HTTP auth is unavailable."""
     with pytest.raises(ValueError, match="security is required"):
@@ -492,7 +481,6 @@ async def test_get_pack_requires_security_for_http_backed_summary(mock_client: M
     mock_client.packs.get_async.assert_not_awaited()
 
 
-@pytest.mark.asyncio
 async def test_get_pack_preserves_missing_metadata_status(mock_client: MagicMock) -> None:
     """A missing Pack metadata lookup should not be reported as a successful content summary."""
     mock_client.packs.get_async = AsyncMock(
@@ -515,7 +503,6 @@ async def test_get_pack_preserves_missing_metadata_status(mock_client: MagicMock
     mock_client.sdk_configuration.async_client.get.assert_not_awaited()
 
 
-@pytest.mark.asyncio
 async def test_get_pack_returns_single_full_sdk_backed_object(mock_client: MagicMock) -> None:
     """Pack lookup should drill into one object when kind and object_id are provided."""
     mock_client.packs.pipelines.get_async = AsyncMock(
@@ -547,7 +534,6 @@ async def test_get_pack_returns_single_full_sdk_backed_object(mock_client: Magic
     assert result["objects"]["items"][0]["payload"]["conf"]["functions"][0]["id"] == "lookup"
 
 
-@pytest.mark.asyncio
 async def test_get_pack_returns_single_full_http_backed_object(mock_client: MagicMock) -> None:
     """HTTP-backed object drill-down should preserve single-object JSON payloads."""
     base = "https://cribl.example.com/api/v1/m/worker-main/p/cribl-okta/system/lookups/http_status.csv"
@@ -575,7 +561,6 @@ async def test_get_pack_returns_single_full_http_backed_object(mock_client: Magi
     assert result["objects"]["items"][0]["payload"]["size"] == 817
 
 
-@pytest.mark.asyncio
 async def test_get_pack_reports_http_error_for_direct_endpoint(mock_client: MagicMock) -> None:
     """Direct HTTP Pack reads should surface non-404 status failures."""
     url = "https://cribl.example.com/api/v1/m/worker-main/p/cribl-okta/system/lookups"
@@ -596,7 +581,6 @@ async def test_get_pack_reports_http_error_for_direct_endpoint(mock_client: Magi
     assert result["objects"]["status_code"] == 500
 
 
-@pytest.mark.asyncio
 async def test_get_pack_reports_invalid_json_for_direct_endpoint(mock_client: MagicMock) -> None:
     """Direct HTTP Pack reads should surface invalid JSON responses."""
     url = "https://cribl.example.com/api/v1/m/worker-main/p/cribl-okta/system/lookups"
@@ -615,7 +599,6 @@ async def test_get_pack_reports_invalid_json_for_direct_endpoint(mock_client: Ma
     assert result["objects"]["error_type"] == "JSONDecodeError"
 
 
-@pytest.mark.asyncio
 async def test_get_pack_marks_all_unavailable_categories(mock_client: MagicMock) -> None:
     """Aggregate category groups should distinguish all-404 categories from empty categories."""
 
@@ -639,7 +622,6 @@ async def test_get_pack_marks_all_unavailable_categories(mock_client: MagicMock)
     assert result["objects"]["unavailable_count"] == len(result["objects"]["categories"])
 
 
-@pytest.mark.asyncio
 async def test_get_pack_preserves_missing_metadata_for_aggregate_kind(mock_client: MagicMock) -> None:
     """Aggregate Pack lookups should include object metadata when metadata lookup fails."""
     mock_client.packs.get_async = AsyncMock(
@@ -662,7 +644,6 @@ async def test_get_pack_preserves_missing_metadata_for_aggregate_kind(mock_clien
     assert result["objects"] == packs._group_pack_categories({}, detail="summary")
 
 
-@pytest.mark.asyncio
 async def test_get_pack_reports_network_error_for_direct_endpoint(mock_client: MagicMock) -> None:
     """Direct Pack reads should translate transport errors into MCP error payloads."""
     mock_client.sdk_configuration.async_client.get = AsyncMock(side_effect=httpx.ConnectError("offline"))
@@ -680,7 +661,6 @@ async def test_get_pack_reports_network_error_for_direct_endpoint(mock_client: M
     assert result["objects"]["error_type"] == "ConnectError"
 
 
-@pytest.mark.asyncio
 async def test_get_pack_paginates_concrete_sdk_section(mock_client: MagicMock) -> None:
     """Concrete sections should return cursor metadata when the result is truncated."""
     mock_client.packs.sources.list_async = AsyncMock(return_value=_counted_response({"id": "a"}, {"id": "b"}, {"id": "c"}))
@@ -699,7 +679,6 @@ async def test_get_pack_paginates_concrete_sdk_section(mock_client: MagicMock) -
     assert result["objects"]["next_cursor"] == "2"
 
 
-@pytest.mark.asyncio
 async def test_get_pack_reads_concrete_settings_category(mock_client: MagicMock) -> None:
     """Settings categories should use direct Pack HTTP endpoints."""
     url = "https://cribl.example.com/api/v1/m/worker-main/p/cribl-okta/system/settings/conf"
@@ -720,7 +699,6 @@ async def test_get_pack_reads_concrete_settings_category(mock_client: MagicMock)
     assert result["objects"]["items"] == [{"id": "conf", "refs": {}, "keys": ["api", "id"]}]
 
 
-@pytest.mark.asyncio
 async def test_get_pack_reads_settings_aggregate(mock_client: MagicMock) -> None:
     """The settings aggregate should group all direct settings categories."""
     _install_pack_http_responder(mock_client)
@@ -738,7 +716,6 @@ async def test_get_pack_reads_settings_aggregate(mock_client: MagicMock) -> None
     assert result["objects"]["categories"]["conf"]["items"][0]["id"] == "conf"
 
 
-@pytest.mark.asyncio
 async def test_get_pack_requires_concrete_knowledge_kind_for_object_id(mock_client: MagicMock) -> None:
     """Object drill-down under knowledge should require an explicit knowledge category."""
     with pytest.raises(ValueError, match="Use a concrete knowledge kind"):
@@ -753,7 +730,6 @@ async def test_get_pack_requires_concrete_knowledge_kind_for_object_id(mock_clie
     mock_client.packs.get_async.assert_not_awaited()
 
 
-@pytest.mark.asyncio
 async def test_get_pack_requires_concrete_settings_kind_for_object_id(mock_client: MagicMock) -> None:
     """Object drill-down under settings should require an explicit settings category."""
     with pytest.raises(ValueError, match="Use a concrete settings kind"):
@@ -768,7 +744,6 @@ async def test_get_pack_requires_concrete_settings_kind_for_object_id(mock_clien
     mock_client.packs.get_async.assert_not_awaited()
 
 
-@pytest.mark.asyncio
 async def test_get_pack_rejects_unsupported_kind(mock_client: MagicMock) -> None:
     """Unsupported Pack object kinds should fail before any API calls."""
     with pytest.raises(ValueError, match="Unsupported Pack object kind"):
@@ -782,7 +757,6 @@ async def test_get_pack_rejects_unsupported_kind(mock_client: MagicMock) -> None
     mock_client.packs.get_async.assert_not_awaited()
 
 
-@pytest.mark.asyncio
 async def test_install_pack_forwards_allowlisted_git_request_body(mock_client: MagicMock) -> None:
     """Pack install should forward an allowlisted git+https request mapping through to the SDK."""
     request = {"source": "git+https://github.com/criblpacks/cribl-duo-rest-io", "allow_custom_functions": False}
@@ -795,7 +769,6 @@ async def test_install_pack_forwards_allowlisted_git_request_body(mock_client: M
     assert result["items"] == [{"id": "cribl-duo", "source": "git+repo"}]
 
 
-@pytest.mark.asyncio
 async def test_install_pack_downloads_and_uploads_allowlisted_https_archive(
     mock_client: MagicMock,
     httpx_mock: HTTPXMock,
@@ -827,7 +800,6 @@ async def test_install_pack_downloads_and_uploads_allowlisted_https_archive(
     assert result["items"] == [{"id": "cribl-duo", "source": "git+repo"}]
 
 
-@pytest.mark.asyncio
 async def test_install_pack_rejects_unknown_request_fields(mock_client: MagicMock) -> None:
     """Pack install should fail fast for typoed top-level request fields."""
     with pytest.raises(ValueError, match="Unsupported Pack install request field"):
@@ -836,7 +808,6 @@ async def test_install_pack_rejects_unknown_request_fields(mock_client: MagicMoc
     mock_client.packs.install_async.assert_not_called()
 
 
-@pytest.mark.asyncio
 async def test_upload_pack_reads_file_and_forwards_filename(mock_client: MagicMock, tmp_path: Path) -> None:
     """Pack upload should stream the selected local file inside allowed_dir to the SDK."""
     pack_file = tmp_path / "cribl-duo-1.0.0.crbl"
@@ -855,7 +826,6 @@ async def test_upload_pack_reads_file_and_forwards_filename(mock_client: MagicMo
     assert result == {"status": "ok", "source": "cribl-duo-1.0.0.crbl"}
 
 
-@pytest.mark.asyncio
 async def test_upload_pack_supports_relative_path_and_uppercase_extension(mock_client: MagicMock, tmp_path: Path) -> None:
     """Pack upload should accept relative paths inside allowed_dir and case-insensitive .CRBL extensions."""
     nested = tmp_path / "nested"
@@ -878,7 +848,6 @@ async def test_upload_pack_supports_relative_path_and_uppercase_extension(mock_c
     assert result == {"status": "ok", "source": "cribl-duo-1.0.0.crbl"}
 
 
-@pytest.mark.asyncio
 async def test_upload_pack_rejects_missing_file(mock_client: MagicMock, tmp_path: Path) -> None:
     """Pack upload should fail clearly before calling the SDK for missing files."""
     missing = tmp_path / "missing.crbl"
@@ -889,7 +858,6 @@ async def test_upload_pack_rejects_missing_file(mock_client: MagicMock, tmp_path
     mock_client.packs.upload_async.assert_not_called()
 
 
-@pytest.mark.asyncio
 async def test_upload_pack_rejects_non_crbl_file(mock_client: MagicMock, tmp_path: Path) -> None:
     """Pack upload should reject existing files that are not Pack archives."""
     not_a_pack = tmp_path / "notes.txt"
@@ -901,7 +869,6 @@ async def test_upload_pack_rejects_non_crbl_file(mock_client: MagicMock, tmp_pat
     mock_client.packs.upload_async.assert_not_called()
 
 
-@pytest.mark.asyncio
 async def test_upload_pack_requires_configured_allowed_dir(mock_client: MagicMock, tmp_path: Path) -> None:
     """Pack upload should fail closed when allowed_dir is unset, blank, or missing."""
     pack_file = tmp_path / "valid.crbl"
@@ -919,7 +886,6 @@ async def test_upload_pack_requires_configured_allowed_dir(mock_client: MagicMoc
     mock_client.packs.upload_async.assert_not_called()
 
 
-@pytest.mark.asyncio
 async def test_upload_pack_rejects_traversal_outside_paths_and_directories(
     mock_client: MagicMock,
     tmp_path: Path,
@@ -968,7 +934,6 @@ async def test_upload_pack_rejects_traversal_outside_paths_and_directories(
     mock_client.packs.upload_async.assert_not_called()
 
 
-@pytest.mark.asyncio
 async def test_upload_pack_rejects_symlinks_and_symlinked_parents(mock_client: MagicMock, tmp_path: Path) -> None:
     """Pack upload should reject symlinks to external or internal files as well as symlinked parent dirs."""
     allowed_dir = tmp_path / "allowed"
@@ -1006,7 +971,6 @@ async def test_upload_pack_rejects_symlinks_and_symlinked_parents(mock_client: M
     mock_client.packs.upload_async.assert_not_called()
 
 
-@pytest.mark.asyncio
 async def test_upload_pack_enforces_max_bytes_before_sdk_call(mock_client: MagicMock, tmp_path: Path) -> None:
     """Pack upload should reject oversized files and invalid byte limits before calling the SDK."""
     pack_file = tmp_path / "sized.crbl"
@@ -1048,7 +1012,6 @@ def test_read_pack_file_bytes_rejects_toctou_symlink_and_non_regular_file(tmp_pa
         packs._read_pack_file_bytes(tmp_path / "gone.crbl", max_bytes=1024)
 
 
-@pytest.mark.asyncio
 async def test_update_pack_forwards_upgrade_options(mock_client: MagicMock, httpx_mock: HTTPXMock) -> None:
     """Pack upgrade should download and upload allowlisted https:// archives and forward SDK upgrade flags."""
     url = "https://example.com/cribl-duo.crbl"
@@ -1090,7 +1053,6 @@ async def test_update_pack_forwards_upgrade_options(mock_client: MagicMock, http
     assert result["items"] == [{"id": "cribl-duo", "source": "git+repo"}]
 
 
-@pytest.mark.asyncio
 async def test_update_pack_omits_unset_upgrade_options(mock_client: MagicMock) -> None:
     """Pack upgrade should default allow_custom_functions to False and omit other unset options."""
     result = await packs.update_pack(
@@ -1110,7 +1072,6 @@ async def test_update_pack_omits_unset_upgrade_options(mock_client: MagicMock) -
     assert result["items"] == [{"id": "cribl-duo", "source": "git+repo"}]
 
 
-@pytest.mark.asyncio
 async def test_delete_pack_forwards_pack_id(mock_client: MagicMock) -> None:
     """Pack uninstall should forward the SDK id parameter."""
     result = await packs.delete_pack(mock_client, timeout_ms=1234, pack_id="cribl-duo")
@@ -1119,7 +1080,6 @@ async def test_delete_pack_forwards_pack_id(mock_client: MagicMock) -> None:
     assert result["items"] == [{"id": "cribl-duo", "source": "git+repo"}]
 
 
-@pytest.mark.asyncio
 async def test_resolve_pack_group_scope_rejects_ambiguous_group_selector(mock_client: MagicMock) -> None:
     """Pack group resolution should fail clearly when a selector matches multiple groups."""
     first = MagicMock()
@@ -1137,7 +1097,6 @@ async def test_resolve_pack_group_scope_rejects_ambiguous_group_selector(mock_cl
         )
 
 
-@pytest.mark.asyncio
 async def test_resolve_pack_group_scope_rejects_blank_missing_and_idless_matches(mock_client: MagicMock) -> None:
     """Pack group resolution should fail clearly for invalid selectors and malformed group payloads."""
     with pytest.raises(ValueError, match="must not be blank"):
@@ -1281,7 +1240,6 @@ def test_validate_pack_source_respects_operator_allowlist(monkeypatch: pytest.Mo
         packs.validate_pack_source("https://user:pass@artifacts.internal.local/pack.crbl", policy=policy)
 
 
-@pytest.mark.asyncio
 async def test_install_pack_enforces_allow_custom_functions_and_empty_pack(mock_client: MagicMock) -> None:
     """install_pack should default allow_custom_functions to False, normalize camelCase, and reject True by default."""
     await packs.install_pack(mock_client, timeout_ms=1234, request={"id": "empty-pack"})
@@ -1334,7 +1292,6 @@ async def test_install_pack_enforces_allow_custom_functions_and_empty_pack(mock_
     )
 
 
-@pytest.mark.asyncio
 async def test_update_pack_rejects_disallowed_source_and_custom_functions(mock_client: MagicMock) -> None:
     """update_pack should reject disallowed sources and unauthorized custom functions before SDK calls."""
     with pytest.raises(ValueError, match="Unsupported Pack source URL scheme"):
@@ -1364,7 +1321,6 @@ async def test_update_pack_rejects_disallowed_source_and_custom_functions(mock_c
     mock_client.packs.update_async.assert_not_awaited()
 
 
-@pytest.mark.asyncio
 async def test_remote_https_pack_blocks_redirects_size_overflow_and_empty_body(
     mock_client: MagicMock,
     httpx_mock: HTTPXMock,
@@ -1417,7 +1373,6 @@ async def test_remote_https_pack_blocks_redirects_size_overflow_and_empty_body(
     mock_client.packs.update_async.assert_not_awaited()
 
 
-@pytest.mark.asyncio
 async def test_remote_https_pack_handles_http_errors_and_upload_failures(
     mock_client: MagicMock,
     httpx_mock: HTTPXMock,
@@ -1464,7 +1419,6 @@ async def test_remote_https_pack_handles_http_errors_and_upload_failures(
     mock_client.packs.update_async.assert_not_awaited()
 
 
-@pytest.mark.asyncio
 async def test_get_pack_full_bounds_concurrent_sdk_and_http_requests(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

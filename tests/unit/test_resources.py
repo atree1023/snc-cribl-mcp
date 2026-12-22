@@ -48,7 +48,6 @@ def mock_deps() -> SimpleNamespace:
     return deps
 
 
-@pytest.mark.asyncio
 async def test_register_resources(mock_deps: SimpleNamespace) -> None:
     """Test that resources are registered and callable."""
     app = FastMCP("test")
@@ -83,7 +82,6 @@ async def test_register_resources(mock_deps: SimpleNamespace) -> None:
     mock_deps.collect_product_groups.assert_called_once()
 
 
-@pytest.mark.asyncio
 async def test_get_sources_resource(mock_deps: SimpleNamespace) -> None:
     """Test the sources resource."""
     app = FastMCP("test")
@@ -99,7 +97,6 @@ async def test_get_sources_resource(mock_deps: SimpleNamespace) -> None:
     mock_deps.collect_product_sources.assert_called_once()
 
 
-@pytest.mark.asyncio
 async def test_get_destinations_resource(mock_deps: SimpleNamespace) -> None:
     """Test the destinations resource."""
     app = FastMCP("test")
@@ -115,7 +112,6 @@ async def test_get_destinations_resource(mock_deps: SimpleNamespace) -> None:
     mock_deps.collect_product_destinations.assert_called_once()
 
 
-@pytest.mark.asyncio
 async def test_get_pipelines_resource(mock_deps: SimpleNamespace) -> None:
     """Test the pipelines resource."""
     app = FastMCP("test")
@@ -131,7 +127,6 @@ async def test_get_pipelines_resource(mock_deps: SimpleNamespace) -> None:
     mock_deps.collect_product_pipelines.assert_called_once()
 
 
-@pytest.mark.asyncio
 async def test_get_routes_resource(mock_deps: SimpleNamespace) -> None:
     """Test the routes resource."""
     app = FastMCP("test")
@@ -149,7 +144,6 @@ async def test_get_routes_resource(mock_deps: SimpleNamespace) -> None:
     assert call_args.kwargs["security"] == "token"
 
 
-@pytest.mark.asyncio
 async def test_get_breakers_resource(mock_deps: SimpleNamespace) -> None:
     """Test the breakers resource."""
     app = FastMCP("test")
@@ -167,7 +161,6 @@ async def test_get_breakers_resource(mock_deps: SimpleNamespace) -> None:
     assert call_args.kwargs["security"] == "token"
 
 
-@pytest.mark.asyncio
 async def test_get_lookups_resource(mock_deps: SimpleNamespace) -> None:
     """Test the lookups resource."""
     app = FastMCP("test")
@@ -185,7 +178,6 @@ async def test_get_lookups_resource(mock_deps: SimpleNamespace) -> None:
     assert call_args.kwargs["security"] == "token"
 
 
-@pytest.mark.asyncio
 async def test_get_variables_resource(mock_deps: SimpleNamespace) -> None:
     """Test the variables resource."""
     app = FastMCP("test")
@@ -203,7 +195,6 @@ async def test_get_variables_resource(mock_deps: SimpleNamespace) -> None:
     assert call_args.kwargs["security"] == "token"
 
 
-@pytest.mark.asyncio
 async def test_get_packs_resource(mock_deps: SimpleNamespace) -> None:
     """Test the top-level Packs resource."""
     app = FastMCP("test")
@@ -221,7 +212,6 @@ async def test_get_packs_resource(mock_deps: SimpleNamespace) -> None:
     assert mock_deps.collect_packs.await_args.kwargs == {"timeout_ms": 1000}
 
 
-@pytest.mark.asyncio
 async def test_get_packs_resource_uses_top_level_collect_signature(mock_deps: SimpleNamespace) -> None:
     """The Packs resource should call collect_packs once at leader scope."""
     pack_model = MagicMock()
@@ -244,7 +234,6 @@ async def test_get_packs_resource_uses_top_level_collect_signature(mock_deps: Si
     assert data["packs"]["items"] == [{"id": "cribl-okta", "source": "git+repo"}]
 
 
-@pytest.mark.asyncio
 async def test_packs_resource_handles_collector_error(mock_deps: SimpleNamespace) -> None:
     """Ensure packs resource degrades gracefully when the leader-level collector fails."""
     mock_deps.collect_packs.side_effect = RuntimeError("boom")
@@ -262,7 +251,6 @@ async def test_packs_resource_handles_collector_error(mock_deps: SimpleNamespace
     assert data["packs"]["error_type"] == "RuntimeError"
 
 
-@pytest.mark.asyncio
 async def test_groups_resource_handles_collector_error(mock_deps: SimpleNamespace) -> None:
     """Ensure groups resource degrades gracefully when collectors fail."""
     mock_deps.collect_product_groups.side_effect = RuntimeError("boom")
@@ -281,7 +269,6 @@ async def test_groups_resource_handles_collector_error(mock_deps: SimpleNamespac
     assert product_result["error_type"] == "RuntimeError"
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("uri", "section", "collector_attr"),
     [
@@ -328,7 +315,6 @@ async def test_per_product_resources_run_concurrently_and_preserve_order(
     assert data[section]["edge"] == {"status": "ok", "product": "edge"}
 
 
-@pytest.mark.asyncio
 async def test_per_product_resource_isolates_single_product_error(mock_deps: SimpleNamespace) -> None:
     """When one product collector raises, the other product still completes and order is preserved."""
     mock_deps.products = (ProductsCore.STREAM, ProductsCore.EDGE)

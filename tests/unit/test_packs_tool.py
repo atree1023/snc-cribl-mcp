@@ -139,7 +139,6 @@ def deps(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     )
 
 
-@pytest.mark.asyncio
 async def test_pack_tools_register_with_expected_annotations(deps: SimpleNamespace) -> None:
     """All Pack tools should be registered with read-only hints matching behavior."""
     app = _FakeApp()
@@ -182,7 +181,6 @@ async def test_pack_tools_register_with_expected_annotations(deps: SimpleNamespa
     }
 
 
-@pytest.mark.asyncio
 async def test_list_packs_tool_resolves_server_and_wraps_response(
     deps: SimpleNamespace,
     mock_ctx: Context,
@@ -202,7 +200,6 @@ async def test_list_packs_tool_resolves_server_and_wraps_response(
     assert result["packs"]["items"] == [{"id": "cribl-okta", "source": "git+repo"}]
 
 
-@pytest.mark.asyncio
 async def test_list_packs_tool_supports_distributed_group_scope(
     deps: SimpleNamespace,
     mock_ctx: Context,
@@ -233,7 +230,6 @@ async def test_list_packs_tool_supports_distributed_group_scope(
     }
 
 
-@pytest.mark.asyncio
 async def test_pack_mutation_tools_forward_arguments(
     deps: SimpleNamespace,
     mock_ctx: Context,
@@ -285,7 +281,6 @@ async def test_pack_mutation_tools_forward_arguments(
     assert delete_result["delete"]["items"] == [{"id": "cribl-duo", "source": "git+repo"}]
 
 
-@pytest.mark.asyncio
 async def test_pack_mutation_tools_support_distributed_group_scope(
     deps: SimpleNamespace,
     mock_ctx: Context,
@@ -345,7 +340,6 @@ async def test_pack_mutation_tools_support_distributed_group_scope(
     assert delete_result["scope"]["group_id"] == "worker-main"
 
 
-@pytest.mark.asyncio
 async def test_get_pack_tool_returns_singular_section(deps: SimpleNamespace, mock_ctx: Context) -> None:
     """get_pack should wrap the new Pack content summary under a singular section."""
     app = _FakeApp()
@@ -358,7 +352,6 @@ async def test_get_pack_tool_returns_singular_section(deps: SimpleNamespace, moc
     assert result["pack"]["sections"]["sources"]["total_count"] == 0
 
 
-@pytest.mark.asyncio
 async def test_get_pack_tool_forwards_detail_arguments(deps: SimpleNamespace, mock_ctx: Context) -> None:
     """get_pack should forward kind, object_id, and detail to the operation layer."""
     app = _FakeApp()
@@ -377,7 +370,6 @@ async def test_get_pack_tool_forwards_detail_arguments(deps: SimpleNamespace, mo
     assert result["pack"]["objects"]["items"][0]["payload"]["id"] == "main"
 
 
-@pytest.mark.asyncio
 async def test_get_pack_tool_reports_validation_error_for_aggregate_cursor(
     deps: SimpleNamespace,
     mock_ctx: Context,
@@ -392,7 +384,6 @@ async def test_get_pack_tool_reports_validation_error_for_aggregate_cursor(
     assert "cursor and limit" in result["pack"]["message"]
 
 
-@pytest.mark.asyncio
 async def test_pack_tool_rejects_product_without_group(deps: SimpleNamespace, mock_ctx: Context) -> None:
     """Pack tools should fail fast when product is supplied without distributed group scope."""
     app = _FakeApp()
@@ -405,7 +396,6 @@ async def test_pack_tool_rejects_product_without_group(deps: SimpleNamespace, mo
     deps.client.packs.list_async.assert_not_awaited()
 
 
-@pytest.mark.asyncio
 async def test_pack_tool_descriptions_document_enforced_source_and_custom_function_rules(
     deps: SimpleNamespace,
 ) -> None:
@@ -422,7 +412,6 @@ async def test_pack_tool_descriptions_document_enforced_source_and_custom_functi
         assert "allow_custom_pack_functions = true" in description
 
 
-@pytest.mark.asyncio
 async def test_install_and_update_pack_reject_disallowed_sources_without_contacting_leader(
     deps: SimpleNamespace,
 ) -> None:
@@ -501,7 +490,6 @@ async def test_install_and_update_pack_reject_disallowed_sources_without_contact
     deps.client.packs.update_async.assert_not_awaited()
 
 
-@pytest.mark.asyncio
 async def test_install_and_update_pack_block_redirects_from_allowlisted_hosts(
     deps: SimpleNamespace,
     httpx_mock: HTTPXMock,
@@ -547,7 +535,6 @@ async def test_install_and_update_pack_block_redirects_from_allowlisted_hosts(
     deps.client.packs.update_async.assert_not_awaited()
 
 
-@pytest.mark.asyncio
 async def test_upload_pack_tool_rejects_traversal_symlinks_oversized_and_unconfigured(
     deps: SimpleNamespace,
     tmp_path: Path,

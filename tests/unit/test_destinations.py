@@ -67,7 +67,6 @@ class TestSerializeModel:
         assert result == {}
 
 
-@pytest.mark.asyncio
 async def test_collect_product_destinations_success(mock_ctx: Context) -> None:
     """It should list destinations for each group via the product-scoped client and aggregate results."""
     # Mock groups list
@@ -117,7 +116,6 @@ async def test_collect_product_destinations_success(mock_ctx: Context) -> None:
     assert result["groups"][0]["reported_count"] == 2
 
 
-@pytest.mark.asyncio
 async def test_collect_product_destinations_404_per_group(mock_ctx: Context) -> None:
     """404 on a group's destinations should be treated as empty for that group."""
     mock_client = MagicMock()
@@ -147,7 +145,6 @@ async def test_collect_product_destinations_404_per_group(mock_ctx: Context) -> 
     assert getattr(mock_ctx.warning, "await_count", 0) >= 1
 
 
-@pytest.mark.asyncio
 async def test_collect_product_destinations_api_error_non_404(mock_ctx: Context) -> None:
     """Non-404 API errors should be raised as RuntimeError."""
     mock_client = MagicMock()
@@ -171,7 +168,6 @@ async def test_collect_product_destinations_api_error_non_404(mock_ctx: Context)
         )
 
 
-@pytest.mark.asyncio
 async def test_collect_product_destinations_network_error(mock_ctx: Context) -> None:
     """Network failures should be raised as RuntimeError."""
     mock_client = MagicMock()
@@ -194,7 +190,6 @@ async def test_collect_product_destinations_network_error(mock_ctx: Context) -> 
         )
 
 
-@pytest.mark.asyncio
 async def test_collect_product_destinations_unavailable_product_returns_unavailable(mock_ctx: Context) -> None:
     """If listing groups returns 404, the function should return an 'unavailable' status."""
     mock_client = MagicMock()
@@ -213,7 +208,6 @@ async def test_collect_product_destinations_unavailable_product_returns_unavaila
     assert result["groups"] == []
 
 
-@pytest.mark.asyncio
 async def test_collect_product_destinations_network_error_on_groups(mock_ctx: Context) -> None:
     """Network error while listing groups should raise RuntimeError."""
     mock_client = MagicMock()
@@ -228,7 +222,6 @@ async def test_collect_product_destinations_network_error_on_groups(mock_ctx: Co
         )
 
 
-@pytest.mark.asyncio
 async def test_collect_product_destinations_api_error_non_404_on_groups(mock_ctx: Context) -> None:
     """Non-404 API error while listing groups should raise RuntimeError."""
     mock_client = MagicMock()
@@ -244,7 +237,6 @@ async def test_collect_product_destinations_api_error_non_404_on_groups(mock_ctx
         )
 
 
-@pytest.mark.asyncio
 async def test_collect_product_destinations_skips_groups_without_id(mock_ctx: Context) -> None:
     """Groups without id or groupId should be skipped."""
     mock_client = MagicMock()

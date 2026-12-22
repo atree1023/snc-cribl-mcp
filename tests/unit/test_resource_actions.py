@@ -41,7 +41,6 @@ def _request_json(request: httpx.Request) -> dict[str, Any]:
     return cast("dict[str, Any]", json.loads(request.content))
 
 
-@pytest.mark.asyncio
 async def test_update_resource_groups_normalizes_aliases() -> None:
     """Group updates should translate serialized camelCase fields into SDK kwargs."""
     client = MagicMock()
@@ -76,7 +75,6 @@ async def test_update_resource_groups_normalizes_aliases() -> None:
     assert kwargs["worker_remote_access"] is True
 
 
-@pytest.mark.asyncio
 async def test_append_resource_routes_posts_route_list() -> None:
     """Route appends should POST only the route list to the routing table's append endpoint."""
     requests: list[httpx.Request] = []
@@ -149,7 +147,6 @@ def test_canonicalize_resource_item_routes_defaults_and_preserves_fields() -> No
     assert canonical["groups"]["grp"]["disabled"] is True
 
 
-@pytest.mark.asyncio
 async def test_list_resource_reads_current_sdk_result_wrapper() -> None:
     """Context-free list helpers should unwrap SDK 0.11 paginated results."""
     client = MagicMock()
@@ -161,7 +158,6 @@ async def test_list_resource_reads_current_sdk_result_wrapper() -> None:
     assert items == [{"id": "default"}]
 
 
-@pytest.mark.asyncio
 async def test_list_resource_requires_scope_arguments() -> None:
     """Resource helpers should reject missing product or group scope arguments."""
     client = MagicMock()
@@ -173,7 +169,6 @@ async def test_list_resource_requires_scope_arguments() -> None:
         await list_resource(client, "sources", timeout_ms=1000)
 
 
-@pytest.mark.asyncio
 async def test_get_resource_raises_when_sdk_returns_no_items() -> None:
     """A get response with no items should surface a clear RuntimeError."""
     client = MagicMock()
@@ -191,7 +186,6 @@ async def test_get_resource_raises_when_sdk_returns_no_items() -> None:
         )
 
 
-@pytest.mark.asyncio
 async def test_get_resource_returns_first_serialized_item() -> None:
     """A get response with items should return the first serialized resource."""
     client = MagicMock()
@@ -208,7 +202,6 @@ async def test_get_resource_returns_first_serialized_item() -> None:
     assert item == {"id": "default"}
 
 
-@pytest.mark.asyncio
 async def test_update_resource_rejects_specs_without_update_support(monkeypatch: pytest.MonkeyPatch) -> None:
     """Update should fail before touching the SDK when a spec lacks update support."""
     fake_spec = resource_actions_module.ResourceSpec(
@@ -234,7 +227,6 @@ async def test_update_resource_rejects_specs_without_update_support(monkeypatch:
         )
 
 
-@pytest.mark.asyncio
 async def test_create_resource_rejects_routes() -> None:
     """Routes do not have an SDK create action."""
     with pytest.raises(ValueError, match="Create is not supported"):
@@ -247,7 +239,6 @@ async def test_create_resource_rejects_routes() -> None:
         )
 
 
-@pytest.mark.asyncio
 async def test_append_resource_rejects_non_route_resources() -> None:
     """Only routes support append semantics."""
     with pytest.raises(ValueError, match="Append is not supported"):
@@ -332,7 +323,6 @@ def test_response_items_ignores_malformed_payload_shapes() -> None:
     assert resource_actions_module._response_items({"items": "not-a-list"}) == []
 
 
-@pytest.mark.asyncio
 async def test_direct_http_resource_crud_for_variables() -> None:
     """Direct HTTP resources should use the SDK-owned httpx client and bearer token."""
     requests: list[httpx.Request] = []
@@ -397,7 +387,6 @@ async def test_direct_http_resource_crud_for_variables() -> None:
     assert requests[0].headers["authorization"] == "Bearer token"
 
 
-@pytest.mark.asyncio
 async def test_direct_http_resource_requires_security() -> None:
     """Direct HTTP resources should fail clearly when bearer security is missing."""
     client = MagicMock()
@@ -413,7 +402,6 @@ async def test_direct_http_resource_requires_security() -> None:
         )
 
 
-@pytest.mark.asyncio
 async def test_direct_http_resource_requires_sdk_owned_httpx_client() -> None:
     """Direct HTTP resources should fail clearly when the SDK client is not httpx-backed."""
     client = MagicMock()
@@ -432,7 +420,6 @@ async def test_direct_http_resource_requires_sdk_owned_httpx_client() -> None:
         )
 
 
-@pytest.mark.asyncio
 async def test_direct_http_lookup_list_skips_content_by_default() -> None:
     """Lookup listing should avoid raw content hydration unless a copy path requests it."""
     requests: list[httpx.Request] = []
@@ -460,7 +447,6 @@ async def test_direct_http_lookup_list_skips_content_by_default() -> None:
     assert [request.method for request in requests] == ["GET"]
 
 
-@pytest.mark.asyncio
 async def test_direct_http_lookup_writes_upload_content_first() -> None:
     """Lookup replication should download raw content and use the upload+create API workflow."""
     requests: list[httpx.Request] = []
@@ -529,7 +515,6 @@ async def test_direct_http_lookup_writes_upload_content_first() -> None:
     assert [request.method for request in requests] == ["GET", "GET", "PUT", "POST"]
 
 
-@pytest.mark.asyncio
 async def test_direct_http_lookup_get_can_hydrate_content() -> None:
     """Single lookup reads should hydrate raw content when requested."""
     requests: list[httpx.Request] = []
@@ -565,7 +550,6 @@ async def test_direct_http_lookup_get_can_hydrate_content() -> None:
     assert [request.method for request in requests] == ["GET", "GET"]
 
 
-@pytest.mark.asyncio
 async def test_direct_http_get_resource_raises_when_payload_has_no_items() -> None:
     """Direct single-item reads should reject empty counted responses."""
     async with httpx.AsyncClient(
@@ -588,7 +572,6 @@ async def test_direct_http_get_resource_raises_when_payload_has_no_items() -> No
             )
 
 
-@pytest.mark.asyncio
 async def test_hydrate_lookup_content_returns_items_without_ids() -> None:
     """Lookup hydration should leave malformed entries untouched instead of calling HTTP."""
     client = MagicMock()
@@ -605,7 +588,6 @@ async def test_hydrate_lookup_content_returns_items_without_ids() -> None:
     assert result is item
 
 
-@pytest.mark.asyncio
 async def test_lookup_upload_requires_content_and_filename_response() -> None:
     """Lookup writes should require hydrated content and Cribl upload filenames."""
     async with httpx.AsyncClient(
@@ -665,7 +647,6 @@ _ROUTE_TABLE: dict[str, Any] = {
 }
 
 
-@pytest.mark.asyncio
 async def test_direct_http_routes_round_trip_is_lossless() -> None:
     """Routes should be read and replaced over direct HTTP without dropping any stored field."""
     requests: list[httpx.Request] = []
@@ -706,7 +687,6 @@ async def test_direct_http_routes_round_trip_is_lossless() -> None:
     client.routes.update_async.assert_not_called()
 
 
-@pytest.mark.asyncio
 async def test_direct_http_routes_missing_table_raises_http_404() -> None:
     """An unknown routing table should surface Cribl's 404 so callers can treat it as missing."""
     transport = httpx.MockTransport(lambda _request: httpx.Response(404, json={"message": "Item not found"}))
@@ -727,7 +707,6 @@ async def test_direct_http_routes_missing_table_raises_http_404() -> None:
     assert excinfo.value.response.status_code == httpx.codes.NOT_FOUND
 
 
-@pytest.mark.asyncio
 async def test_routes_require_direct_http_security() -> None:
     """Routes should refuse to run without bearer security instead of falling back to the SDK."""
     client = MagicMock()
@@ -792,7 +771,6 @@ def test_autospec_sdk_client_rejects_arguments_the_sdk_does_not_accept() -> None
         client.groups.get_async(id="default")
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("kind", _SDK_KINDS)
 async def test_sdk_backed_actions_bind_to_installed_sdk_signatures(kind: resource_actions_module.ResourceKind) -> None:
     """Each generic action must pass only arguments the installed SDK method accepts."""

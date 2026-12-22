@@ -130,7 +130,6 @@ class TestDirectHttpUrlBuilders:
         with pytest.raises(ValueError, match="group_id"):
             get_group_url(client, bad_id)
 
-    @pytest.mark.asyncio
     @pytest.mark.parametrize("bad_id", _TRAVERSAL_SAMPLES)
     async def test_collect_group_items_http_rejects_bad_group_and_item_id(self, bad_id: str) -> None:
         """_collect_group_items_http raises ValueError before sending any HTTP request."""
@@ -169,7 +168,6 @@ class TestDirectHttpUrlBuilders:
 
         http_client.get.assert_not_awaited()
 
-    @pytest.mark.asyncio
     async def test_collect_items_via_http_rejects_bad_item_id_before_listing_groups(self) -> None:
         """collect_items_via_http rejects invalid item_id before calling groups.list_async."""
         client = self._mock_client()
@@ -250,7 +248,6 @@ class TestSdkAndWorkflowCallers:
         client.sources.update_async = AsyncMock()
         return client
 
-    @pytest.mark.asyncio
     @pytest.mark.parametrize("bad_id", _TRAVERSAL_SAMPLES)
     async def test_pack_operations_reject_bad_ids_before_any_call(self, bad_id: str) -> None:
         """get_pack, _collect_pack_sdk_objects, update_pack, and delete_pack reject bad IDs."""
@@ -297,7 +294,6 @@ class TestSdkAndWorkflowCallers:
         client.packs.sources.get_async.assert_not_awaited()
         client.sdk_configuration.async_client.get.assert_not_awaited()
 
-    @pytest.mark.asyncio
     @pytest.mark.parametrize("bad_id", _TRAVERSAL_SAMPLES)
     async def test_collect_product_pipelines_rejects_bad_pipeline_id(self, bad_id: str) -> None:
         """collect_product_pipelines raises ValueError before listing groups or fetching pipelines."""
@@ -315,7 +311,6 @@ class TestSdkAndWorkflowCallers:
 
         client.groups.list_async.assert_not_awaited()
 
-    @pytest.mark.asyncio
     @pytest.mark.parametrize("bad_id", _TRAVERSAL_SAMPLES)
     async def test_sync_user_rejects_bad_username_before_connecting(
         self,
@@ -331,7 +326,6 @@ class TestSdkAndWorkflowCallers:
 
         connect_mock.assert_not_called()
 
-    @pytest.mark.asyncio
     @pytest.mark.parametrize("bad_id", _TRAVERSAL_SAMPLES)
     async def test_sdk_resource_actions_reject_bad_item_id(self, bad_id: str) -> None:
         """get_resource and update_resource reject bad item_id before invoking SDK methods."""
@@ -353,7 +347,6 @@ class TestSdkAndWorkflowCallers:
         client.sources.update_async.assert_not_awaited()
 
 
-@pytest.mark.asyncio
 async def test_mcp_get_pack_and_sync_user_reject_dot_segments_without_traversed_http(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
