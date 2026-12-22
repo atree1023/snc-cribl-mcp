@@ -9,6 +9,7 @@ from cribl_control_plane.models.productscore import ProductsCore
 from ..client.cribl_client import connect_to_server
 from .resource_actions import ResourceKind
 from .sync import ResolvedGroupSelector, _resolve_group_selector, copy_resource_config, validate_resource_sync
+from .validation_errors import sanitize_exception_message
 
 type GroupContentKind = Literal[
     "breakers",
@@ -212,7 +213,7 @@ def _validation_error(context: _GroupSyncContext, kind: GroupContentKind, exc: E
         "group_id": context.source_group_id,
         "target_group_id": context.target_group_id,
         "in_sync": False,
-        "error": {"type": type(exc).__name__, "message": str(exc)},
+        "error": {"type": type(exc).__name__, "message": sanitize_exception_message(exc)},
     }
 
 

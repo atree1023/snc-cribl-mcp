@@ -901,7 +901,7 @@ def _apply_validate_response_limit(response: dict[str, Any]) -> dict[str, Any]:
 
 
 def _serialize_copy_error(exc: Exception) -> dict[str, Any]:
-    """Project an exception into a stable, JSON-friendly error payload."""
+    """Project an exception into a stable, sanitized, JSON-friendly error payload."""
     error: dict[str, Any] = {
         "type": type(exc).__name__,
         "message": exception_detail(exc),
@@ -909,6 +909,8 @@ def _serialize_copy_error(exc: Exception) -> dict[str, Any]:
     status_code = getattr(exc, "status_code", None)
     if isinstance(status_code, int):
         error["status_code"] = status_code
+    elif isinstance(exc, httpx.HTTPStatusError):
+        error["status_code"] = exc.response.status_code
     return error
 
 

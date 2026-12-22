@@ -11,6 +11,7 @@ from typing import Any
 from fastmcp import Context, FastMCP
 
 from .operations.redaction import redact_sensitive_values
+from .operations.validation_errors import sanitize_exception_message
 from .tools.common import collect_for_products, resolve_tool_deps_async
 
 
@@ -84,7 +85,7 @@ def register(app: FastMCP, *, deps: SimpleNamespace) -> None:  # ruff: ignore[co
             except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - propagated as JSON error payload
                 return {
                     "status": "error",
-                    "error": str(exc),
+                    "error": sanitize_exception_message(exc),
                     "error_type": exc.__class__.__name__,
                 }
 

@@ -533,12 +533,12 @@ async def test_maybe_get_item_returns_none_only_for_http_404(monkeypatch: pytest
 
 
 def test_copy_error_helpers_include_status_codes_and_validate_target_group() -> None:
-    """Copy error serialization should preserve HTTP status details when available."""
+    """Copy error serialization should preserve HTTP status details while sanitizing raw bodies."""
     error = CriblControlPlaneError("missing", httpx.Response(404, text="missing"))
 
     assert sync_module._serialize_copy_error(error) == {
         "type": "CriblControlPlaneError",
-        "message": "missing",
+        "message": "Cribl API error (HTTP 404 Not Found)",
         "status_code": 404,
     }
     assert sync_module._require_resolved_target_group_id("default") == "default"

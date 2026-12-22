@@ -49,7 +49,7 @@ from .common import (
 from .config_objects import ConfigObjectKind, extract_config_object_refs
 from .pipeline_api import request_pipelines
 from .redaction import redact_sensitive_values
-from .validation_errors import format_response_validation_error
+from .validation_errors import format_response_validation_error, sanitize_exception_message
 
 type PackObjectDetail = Literal["summary", "refs", "full"]
 type PackObjectKind = Literal[
@@ -482,7 +482,7 @@ def _pack_api_error_payload(
 
     return {
         "status": "error",
-        "error": str(exc),
+        "error": sanitize_exception_message(exc),
         "error_type": exc.__class__.__name__,
         "status_code": exc.status_code,
     }
@@ -503,7 +503,7 @@ async def _run_pack_api_call(
     except httpx.HTTPError as exc:
         return {
             "status": "error",
-            "error": f"Network error while managing Cribl Packs: {exc}",
+            "error": f"Network error while managing Cribl Packs: {sanitize_exception_message(exc)}",
             "error_type": exc.__class__.__name__,
         }
 
@@ -577,14 +577,14 @@ async def _collect_pack_http_objects(
     except httpx.HTTPStatusError as exc:
         return {
             "status": "error",
-            "error": str(exc),
+            "error": sanitize_exception_message(exc),
             "error_type": exc.__class__.__name__,
             "status_code": exc.response.status_code,
         }
     except httpx.HTTPError as exc:
         return {
             "status": "error",
-            "error": f"Network error while reading Pack contents: {exc}",
+            "error": f"Network error while reading Pack contents: {sanitize_exception_message(exc)}",
             "error_type": exc.__class__.__name__,
         }
 
@@ -1790,7 +1790,7 @@ async def _stage_remote_https_pack(
     except httpx.HTTPError as exc:
         error_payload: dict[str, Any] = {
             "status": "error",
-            "error": str(exc),
+            "error": sanitize_exception_message(exc),
             "error_type": type(exc).__name__,
         }
         if isinstance(exc, httpx.HTTPStatusError):

@@ -17,6 +17,7 @@ from fastmcp import Context
 
 from ..operations.common import CollectorFunc, ProductResult
 from ..operations.redaction import redact_sensitive_values
+from ..operations.validation_errors import sanitize_exception_message
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,7 +59,7 @@ async def collect_products_concurrently(
         except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - propagated as JSON error payload
             return {
                 "status": "error",
-                "error": str(exc),
+                "error": sanitize_exception_message(exc),
                 "error_type": exc.__class__.__name__,
             }
 

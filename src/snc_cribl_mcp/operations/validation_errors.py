@@ -12,7 +12,8 @@ import json
 from dataclasses import dataclass
 from typing import Any, cast
 
-from cribl_control_plane.errors import ResponseValidationError
+import httpx
+from cribl_control_plane.errors import CriblControlPlaneError, ResponseValidationError
 from fastmcp import Context
 from pydantic import ValidationError
 
@@ -590,6 +591,129 @@ async def report_response_validation_error(
     return error_response
 
 
+_MIN_ELLIPSIS_LENGTH = 3
+
+
+def _bound_error_text(text: str, max_length: int) -> str:
+    """Bound an error message to ``max_length`` characters."""
+    if max_length <= 0:
+        return ""
+    if len(text) <= max_length:
+        return text
+    if max_length <= _MIN_ELLIPSIS_LENGTH:
+        return text[:max_length]
+    return f"{text[: max_length - _MIN_ELLIPSIS_LENGTH]}..."
+
+
+def _extract_redacted_json_body(raw_body: str | None) -> str | None:
+    """Parse a JSON object or array body and return a compact redacted string."""
+    if not raw_body:
+        return None
+    stripped = raw_body.strip()
+    if not stripped:
+        return None
+    try:
+        parsed = cast("object", json.loads(stripped))
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(parsed, dict | list):
+        return None
+    redacted = _redact_sensitive_values(parsed)
+    try:
+        return json.dumps(redacted, separators=(",", ":"), ensure_ascii=False)
+    except TypeError, ValueError:
+        return None
+
+
+def _response_body_text(response: object) -> str | None:
+    """Safely extract text from an HTTP response without raising on unread streams."""
+    if response is None:
+        return None
+    try:
+        text = getattr(response, "text", None)
+    except httpx.ResponseNotRead, AttributeError, RuntimeError:
+        return None
+    return text if isinstance(text, str) else None
+
+
+def _format_http_status_summary(
+    prefix: str,
+    *,
+    status_code: int | None,
+    reason_phrase: object,
+    raw_body: str | None,
+) -> str:
+    """Build a safe HTTP status summary with optional compact redacted JSON body."""
+    reason = reason_phrase.strip() if isinstance(reason_phrase, str) and reason_phrase.strip() else None
+    if isinstance(status_code, int) and not isinstance(status_code, bool):
+        status_part = f"HTTP {status_code} {reason}" if reason else f"HTTP {status_code}"
+        header = f"{prefix} ({status_part})" if prefix else status_part
+    else:
+        header = prefix or "HTTP error"
+
+    redacted_body = _extract_redacted_json_body(raw_body)
+    if redacted_body:
+        return f"{header}: {redacted_body}"
+    return header
+
+
+def sanitize_exception_message(exc: BaseException, *, max_length: int = 2000) -> str:
+    """Return a bounded, secret-redacted diagnostic message for an exception.
+
+    Formats ``ResponseValidationError`` and Pydantic ``ValidationError`` via the
+    redacted validation formatter so raw ``input_value`` dumps are never exposed.
+    For ``CriblControlPlaneError`` (including ``APIError``) and
+    ``httpx.HTTPStatusError``, returns the HTTP status summary plus a compact
+    redacted JSON body when the response body is JSON, omitting non-JSON bodies.
+    """
+    if isinstance(exc, ResponseValidationError):
+        formatted = format_response_validation_error(
+            exc=exc,
+            resource_type="response",
+            product="cribl",
+            group_id="api",
+        )
+        summary = str(formatted.get("message") or "SDK response validation failed.")
+    elif isinstance(exc, ValidationError):
+        formatted = format_validation_error_response(
+            resource_type="response",
+            product="cribl",
+            group_id="api",
+            body=None,
+            validation_errors=parse_validation_error(exc),
+        )
+        summary = str(formatted.get("message") or "Validation failed.")
+    elif isinstance(exc, CriblControlPlaneError):
+        raw_response = getattr(exc, "raw_response", None)
+        body_attr = getattr(exc, "body", None)
+        raw_body = body_attr if isinstance(body_attr, str) and body_attr.strip() else _response_body_text(raw_response)
+        status_code = getattr(exc, "status_code", None)
+        reason_phrase = getattr(raw_response, "reason_phrase", None) if raw_response is not None else None
+        summary = _format_http_status_summary(
+            "Cribl API error",
+            status_code=status_code if isinstance(status_code, int) else None,
+            reason_phrase=reason_phrase,
+            raw_body=raw_body,
+        )
+    elif isinstance(exc, httpx.HTTPStatusError):
+        response = exc.response
+        summary = _format_http_status_summary(
+            "",
+            status_code=response.status_code if isinstance(response.status_code, int) else None,
+            reason_phrase=getattr(response, "reason_phrase", None),
+            raw_body=_response_body_text(response),
+        )
+    else:
+        message = str(exc).strip()
+        if not message:
+            summary = type(exc).__name__
+        else:
+            redacted_json = _extract_redacted_json_body(message)
+            summary = redacted_json if redacted_json is not None else message
+
+    return _bound_error_text(summary, max_length)
+
+
 __all__ = [
     "SDKValidationError",
     "ValidationErrorDetails",
@@ -598,4 +722,5 @@ __all__ = [
     "format_validation_error_response",
     "parse_validation_error",
     "report_response_validation_error",
+    "sanitize_exception_message",
 ]
