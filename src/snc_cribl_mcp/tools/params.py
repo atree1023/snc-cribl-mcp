@@ -14,7 +14,12 @@ from ..operations.config_manifest import ValidationDetailScope
 from ..operations.config_objects import ConfigObjectDetail, ConfigObjectKind
 from ..operations.packs import PackObjectDetail, PackObjectKind
 from ..operations.resource_actions import ResourceKind
-from ..operations.sync import MAX_ITEM_REGEX_LENGTH, validate_exclude_item_regex, validate_item_regex
+from ..operations.sync import (
+    MAX_ITEM_PATTERN_LENGTH,
+    MAX_ITEM_REGEX_LENGTH,
+    validate_exclude_item_regex,
+    validate_item_regex,
+)
 from ..operations.version_control import (
     CompareTo,
     ProductScope,
@@ -179,9 +184,11 @@ type ItemId = Annotated[
 type ItemPattern = Annotated[
     str | None,
     Field(
+        max_length=MAX_ITEM_PATTERN_LENGTH,
         description=(
             "Whole-id shell wildcard expression with and, or, not, 'but not', and parentheses, for example "
-            "'oodp-* and not oodp-source-*'. Terms cannot contain spaces."
+            "'oodp-* and not oodp-source-*' (max 4096 characters, 256 tokens, 32 nesting levels). Terms cannot "
+            "contain spaces."
         ),
     ),
 ]
@@ -199,7 +206,13 @@ type ItemRegex = Annotated[
 ]
 type ExcludeItemPattern = Annotated[
     str | None,
-    Field(description="Wildcard expression with item_pattern syntax; matching items are dropped even when included."),
+    Field(
+        max_length=MAX_ITEM_PATTERN_LENGTH,
+        description=(
+            "Wildcard expression with item_pattern syntax (max 4096 characters, 256 tokens, 32 nesting levels); "
+            "matching items are dropped even when included."
+        ),
+    ),
 ]
 type ExcludeItemRegex = Annotated[
     str | None,
