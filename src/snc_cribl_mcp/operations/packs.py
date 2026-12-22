@@ -11,7 +11,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, cast
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 from cribl_control_plane import CriblControlPlane
@@ -785,17 +785,40 @@ def _host_matches_allowlist(hostname: str, allowed_hosts: tuple[str, ...]) -> bo
     return False
 
 
+def _normalize_ip_address(
+    ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
+) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    """Unwrap IPv4-mapped IPv6 addresses so IPv4 range checks apply uniformly."""
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return ip.ipv4_mapped
+    return ip
+
+
+def _is_unsafe_pack_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Return True when an IP falls in loopback, link-local, unspecified, multicast, or reserved ranges."""
+    normalized = _normalize_ip_address(ip)
+    return (
+        normalized.is_loopback
+        or normalized.is_link_local
+        or normalized.is_unspecified
+        or normalized.is_multicast
+        or normalized.is_reserved
+    )
+
+
 def _ip_matches_allowlist(
     ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
     allowed_hosts: tuple[str, ...],
 ) -> bool:
     """Return True when an IP address matches an allowlisted IP or CIDR range."""
+    normalized = _normalize_ip_address(ip)
+    candidates = (ip, normalized) if normalized != ip else (ip,)
     for entry in allowed_hosts:
         try:
             network = ipaddress.ip_network(entry, strict=False)
         except ValueError:
             continue
-        if ip.version == network.version and ip in network:
+        if any(candidate.version == network.version and candidate in network for candidate in candidates):
             return True
     return False
 
@@ -845,6 +868,27 @@ def _resolve_host_ips(hostname: str, port: int) -> list[ipaddress.IPv4Address | 
     return ips
 
 
+def _validate_resolved_ips(
+    *,
+    normalized_host: str,
+    resolved_ips: list[ipaddress.IPv4Address | ipaddress.IPv6Address],
+    allowed_hosts: tuple[str, ...],
+    host_matched: bool,
+) -> list[ipaddress.IPv4Address | ipaddress.IPv6Address]:
+    """Validate every resolved IP against allowlist and unsafe-range rules, returning normalized IPs."""
+    validated: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
+    for ip in resolved_ips:
+        explicit_ip_match = _ip_matches_allowlist(ip, allowed_hosts)
+        if not host_matched and not explicit_ip_match:
+            msg = f"Pack source host '{normalized_host}' resolves to an IP address ({ip}) not in allowed_pack_source_hosts."
+            raise ValueError(msg)
+        if _is_unsafe_pack_ip(ip) and not explicit_ip_match:
+            msg = f"Pack source host '{normalized_host}' resolves to a disallowed IP address ({ip})."
+            raise ValueError(msg)
+        validated.append(_normalize_ip_address(ip))
+    return validated
+
+
 def _validate_pack_source_allowlist(
     *,
     scheme: str,
@@ -886,10 +930,12 @@ def _validate_pack_source_allowlist(
         raise ValueError(msg)
 
     resolved_ips = _resolve_host_ips(normalized_host, port)
-    for ip in resolved_ips:
-        if not _ip_matches_allowlist(ip, allowed_hosts):
-            msg = f"Pack source host '{normalized_host}' resolves to an IP address ({ip}) not in allowed_pack_source_hosts."
-            raise ValueError(msg)
+    _validate_resolved_ips(
+        normalized_host=normalized_host,
+        resolved_ips=resolved_ips,
+        allowed_hosts=allowed_hosts,
+        host_matched=False,
+    )
 
 
 def _validate_pack_source_url(source: str, *, policy: PackSecurityPolicy) -> str:
@@ -1538,19 +1584,104 @@ def _check_content_length_cap(headers: httpx.Headers, *, url: str, max_bytes: in
         raise ValueError(msg)
 
 
+@dataclass(frozen=True)
+class _PinnedDownloadTarget:
+    """Validated, IP-pinned target for a remote HTTPS Pack download."""
+
+    url: str
+    host_header: str
+    sni_hostname: str
+
+
+def _format_host_header(normalized_host: str, port: int | None) -> str:
+    """Format an HTTP Host header value, bracketing IPv6 literals and preserving non-default ports."""
+    is_ipv6 = isinstance(_parse_ip_literal(normalized_host), ipaddress.IPv6Address)
+    formatted_host = f"[{normalized_host}]" if is_ipv6 else normalized_host
+    if port is not None and port != _DEFAULT_HTTPS_PORT:
+        return f"{formatted_host}:{port}"
+    return formatted_host
+
+
+async def _resolve_pinned_download_target(
+    url: str,
+    *,
+    allowed_hosts: tuple[str, ...],
+) -> _PinnedDownloadTarget:
+    """Resolve and validate the destination IP once, returning an IP-pinned download target."""
+    parsed = urlsplit(url)
+    if not parsed.hostname:
+        msg = f"Invalid Pack source URL '{url}': hostname is required."
+        raise ValueError(msg)
+
+    normalized_host = parsed.hostname.rstrip(".").lower()
+    if not normalized_host:
+        msg = f"Invalid Pack source URL '{url}': hostname is required."
+        raise ValueError(msg)
+
+    if not allowed_hosts:
+        msg = (
+            f"Remote Pack source host '{normalized_host}' is not allowed. "
+            "Configure allowed_pack_source_hosts in config.toml or upload a local .crbl file with upload_pack."
+        )
+        raise ValueError(msg)
+
+    port = parsed.port or _DEFAULT_HTTPS_PORT
+    host_matched = _host_matches_allowlist(normalized_host, allowed_hosts)
+    ip_literal = _parse_ip_literal(normalized_host)
+    if ip_literal is not None:
+        validated_ips = _validate_resolved_ips(
+            normalized_host=normalized_host,
+            resolved_ips=[ip_literal],
+            allowed_hosts=allowed_hosts,
+            host_matched=host_matched,
+        )
+    else:
+        if not host_matched:
+            if normalized_host == "localhost" or normalized_host.endswith(".localhost"):
+                msg = f"Pack source host '{normalized_host}' is not allowed."
+                raise ValueError(msg)
+            if not _has_ip_allowlist_entries(allowed_hosts):
+                msg = f"Remote Pack source host '{normalized_host}' is not in allowed_pack_source_hosts."
+                raise ValueError(msg)
+        resolved_ips = await asyncio.to_thread(_resolve_host_ips, normalized_host, port)
+        validated_ips = _validate_resolved_ips(
+            normalized_host=normalized_host,
+            resolved_ips=resolved_ips,
+            allowed_hosts=allowed_hosts,
+            host_matched=host_matched,
+        )
+
+    pinned_ip = validated_ips[0]
+    pinned_host = f"[{pinned_ip}]" if isinstance(pinned_ip, ipaddress.IPv6Address) else str(pinned_ip)
+    pinned_url = urlunsplit(("https", f"{pinned_host}:{port}", parsed.path, parsed.query, ""))
+    return _PinnedDownloadTarget(
+        url=pinned_url,
+        host_header=_format_host_header(normalized_host, parsed.port),
+        sni_hostname=normalized_host,
+    )
+
+
 async def _download_remote_pack(
     url: str,
     *,
     timeout_ms: int,
+    policy: PackSecurityPolicy | None = None,
 ) -> tuple[str, bytes]:
     """Download an allowlisted HTTPS Pack archive on the MCP host without following redirects."""
+    effective_policy = policy or PackSecurityPolicy()
+    target = await _resolve_pinned_download_target(url, allowed_hosts=effective_policy.allowed_source_hosts)
     timeout_seconds = max(timeout_ms / 1000.0, 0.001)
     filename = _pack_filename_from_url(url)
     payload = bytearray()
 
     async with (
         httpx.AsyncClient(follow_redirects=False, timeout=httpx.Timeout(timeout_seconds)) as http_client,
-        http_client.stream("GET", url) as response,
+        http_client.stream(
+            "GET",
+            target.url,
+            headers={"Host": target.host_header},
+            extensions={"sni_hostname": target.sni_hostname},
+        ) as response,
     ):
         if _HTTP_REDIRECT_MIN <= response.status_code < _HTTP_REDIRECT_MAX:
             msg = f"Remote Pack source URL '{url}' returned an HTTP {response.status_code} redirect, which is not allowed."
@@ -1577,10 +1708,11 @@ async def _stage_remote_https_pack(
     source: str,
     timeout_ms: int,
     server_url: str | None,
+    policy: PackSecurityPolicy | None = None,
 ) -> tuple[str | None, dict[str, Any] | None]:
     """Download an allowlisted HTTPS Pack archive on the MCP host and upload it to Cribl."""
     try:
-        filename, pack_bytes = await _download_remote_pack(source, timeout_ms=timeout_ms)
+        filename, pack_bytes = await _download_remote_pack(source, timeout_ms=timeout_ms, policy=policy)
     except httpx.HTTPError as exc:
         error_payload: dict[str, Any] = {
             "status": "error",
@@ -1631,6 +1763,7 @@ async def install_pack(
             source=cast("str", source),
             timeout_ms=timeout_ms,
             server_url=server_url,
+            policy=policy,
         )
         if error_payload is not None:
             return error_payload
@@ -1697,6 +1830,7 @@ async def update_pack(
             source=cast("str", source),
             timeout_ms=timeout_ms,
             server_url=server_url,
+            policy=policy,
         )
         if error_payload is not None:
             return error_payload

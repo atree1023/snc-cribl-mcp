@@ -235,12 +235,18 @@ async def test_pack_mutation_tools_forward_arguments(
     mock_ctx: Context,
     tmp_path: Path,
     httpx_mock: HTTPXMock,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Mutating Pack tools should forward validated tool arguments and stage allowlisted https:// archives."""
     pack_file = tmp_path / "uploaded.crbl"
     pack_file.write_bytes(b"pack")
     remote_url = "https://example.com/cribl-duo.crbl"
-    httpx_mock.add_response(url=remote_url, content=b"remote-pack-bytes")
+    monkeypatch.setattr(
+        packs_ops.socket,
+        "getaddrinfo",
+        lambda _host, port, **_kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.51.100.10", port))],
+    )
+    httpx_mock.add_response(url="https://198.51.100.10/cribl-duo.crbl", content=b"remote-pack-bytes")
     deps.config = CriblConfig(
         url="https://cribl.example.com/api/v1",
         username="user",
@@ -285,10 +291,16 @@ async def test_pack_mutation_tools_support_distributed_group_scope(
     deps: SimpleNamespace,
     mock_ctx: Context,
     httpx_mock: HTTPXMock,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Mutating Pack tools should forward resolved group-scoped server URLs."""
     remote_url = "https://example.com/cribl-duo.crbl"
-    httpx_mock.add_response(url=remote_url, content=b"remote-pack-bytes")
+    monkeypatch.setattr(
+        packs_ops.socket,
+        "getaddrinfo",
+        lambda _host, port, **_kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.51.100.10", port))],
+    )
+    httpx_mock.add_response(url="https://198.51.100.10/cribl-duo.crbl", content=b"remote-pack-bytes")
     deps.config = CriblConfig(
         url="https://cribl.example.com/api/v1",
         username="user",
@@ -493,16 +505,22 @@ async def test_install_and_update_pack_reject_disallowed_sources_without_contact
 async def test_install_and_update_pack_block_redirects_from_allowlisted_hosts(
     deps: SimpleNamespace,
     httpx_mock: HTTPXMock,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Allowlisted https:// Pack sources that return HTTP 30x redirects must return validation_error."""
     redirect_url = "https://artifacts.internal.local/redirect-to-internal.crbl"
+    monkeypatch.setattr(
+        packs_ops.socket,
+        "getaddrinfo",
+        lambda _host, port, **_kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.20.1.5", port))],
+    )
     httpx_mock.add_response(
-        url=redirect_url,
+        url="https://10.20.1.5/redirect-to-internal.crbl",
         status_code=302,
         headers={"Location": "http://169.254.169.254/latest/meta-data/"},
     )
     httpx_mock.add_response(
-        url=redirect_url,
+        url="https://10.20.1.5/redirect-to-internal.crbl",
         status_code=302,
         headers={"Location": "http://169.254.169.254/latest/meta-data/"},
     )
