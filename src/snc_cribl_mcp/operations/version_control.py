@@ -451,12 +451,8 @@ def _plan_change_summary(
     }
 
 
-def _execution_change_counts(
-    git_status: dict[str, Any],
-    pending_diff: dict[str, Any],
-) -> dict[str, Any]:
-    """Return change counts for execution results without path previews."""
-    plan_summary = _plan_change_summary(git_status, pending_diff)
+def _execution_change_counts_from_plan_summary(plan_summary: dict[str, Any]) -> dict[str, Any]:
+    """Return change counts from a plan change summary without path previews."""
     return {
         key: value
         for key, value in plan_summary.items()
@@ -464,16 +460,29 @@ def _execution_change_counts(
     }
 
 
-async def _group_status_with_paths(
-    resolved: ResolvedControlPlane,
-    target: GroupTarget,
-) -> tuple[dict[str, Any], set[str]]:
-    """Retrieve full scoped Git status, deployment metadata, and untruncated changed paths."""
+def _execution_change_counts(
+    git_status: dict[str, Any],
+    pending_diff: dict[str, Any],
+) -> dict[str, Any]:
+    """Return change counts for execution results without path previews."""
+    return _execution_change_counts_from_plan_summary(_plan_change_summary(git_status, pending_diff))
+
+
+async def _group_status_raw(resolved: ResolvedControlPlane, group_id: str) -> dict[str, Any]:
+    """Retrieve the raw scoped Git status payload for one group or fleet."""
     response = await resolved.client.versions.statuses.get_async(
-        server_url=_group_server_url(resolved.config.base_url_str, target.group_id),
+        server_url=_group_server_url(resolved.config.base_url_str, group_id),
         timeout_ms=resolved.config.timeout_ms,
     )
-    status = _first_counted_item(response) or {}
+    return _first_counted_item(response) or {}
+
+
+async def _group_status_from_raw(
+    resolved: ResolvedControlPlane,
+    target: GroupTarget,
+    status: dict[str, Any],
+) -> tuple[dict[str, Any], set[str]]:
+    """Combine a raw scoped Git status payload with deployment metadata and untruncated changed paths."""
     changed_paths, _, _ = _filtered_status_paths(status, ignore_groups_yml=True)
     summary = _status_summary(status, ignore_groups_yml=True)
     committed_version = target.committed_version
@@ -502,6 +511,15 @@ async def _group_status_with_paths(
         }
     )
     return summary, set(changed_paths)
+
+
+async def _group_status_with_paths(
+    resolved: ResolvedControlPlane,
+    target: GroupTarget,
+) -> tuple[dict[str, Any], set[str]]:
+    """Retrieve full scoped Git status, deployment metadata, and untruncated changed paths."""
+    status = await _group_status_raw(resolved, target.group_id)
+    return await _group_status_from_raw(resolved, target, status)
 
 
 async def _group_status(resolved: ResolvedControlPlane, target: GroupTarget) -> dict[str, Any]:
@@ -2090,19 +2108,37 @@ async def commit_and_deploy_all(  # ruff: ignore[complex-structure, too-many-bra
                 )
                 await _report_target(planned_target, phase="commit", status="skipped_dependency")
                 continue
+            initial_target_plan = initial_target_plans[planned_target.product, planned_target.group_id]
+            changed_ancestor = _blocked_edge_ancestor(
+                planned_target,
+                edge_targets=edge_targets,
+                blocked_ids=committed_edge_ids,
+            )
+            if initial_target_plan["action"] == "noop" and changed_ancestor is None:
+                initial_git = cast("dict[str, Any]", initial_target_plan["git"])
+                initial_changes = cast("dict[str, Any]", initial_target_plan["changes"])
+                commit_results.append(
+                    {
+                        "target": _target_ref(planned_target),
+                        "status": "noop",
+                        "version": _optional_text(initial_git.get("committed_version")),
+                        "commit": None,
+                        "changes": {
+                            **_execution_change_counts_from_plan_summary(initial_changes),
+                            "changed_after_parent_commit": False,
+                        },
+                    }
+                )
+                await _report_target(planned_target, phase="commit", status="noop")
+                continue
             try:
-                target, pending = await asyncio.gather(
+                target, pending, raw_status = await asyncio.gather(
                     _refresh_target(resolved, planned_target),
                     _fetch_diff(resolved, planned_target),
+                    _group_status_raw(resolved, planned_target.group_id),
                 )
-                git_status = await _group_status(resolved, target)
-                initial_target_plan = initial_target_plans[target.product, target.group_id]
+                git_status, _ = await _group_status_from_raw(resolved, target, raw_status)
                 initial_changes = cast("dict[str, Any]", initial_target_plan["changes"])
-                changed_ancestor = _blocked_edge_ancestor(
-                    target,
-                    edge_targets=edge_targets,
-                    blocked_ids=committed_edge_ids,
-                )
                 _validate_runtime_target_drift(
                     target,
                     pending_sha256=pending["sha256"],
@@ -2175,6 +2211,7 @@ async def commit_and_deploy_all(  # ruff: ignore[complex-structure, too-many-bra
                 errors.append({"phase": "predeploy", "error": build_bounded_error_payload(exc)})
                 deploy_allowed = False
         if deploy_allowed:
+            deployed_for_verification: list[tuple[GroupTarget, str, dict[str, Any]]] = []
             for planned_target in targets:
                 candidate = deploy_candidates.get((planned_target.product, planned_target.group_id))
                 if candidate is None:
@@ -2218,28 +2255,48 @@ async def commit_and_deploy_all(  # ruff: ignore[complex-structure, too-many-bra
                     "control_plane_version_confirmed": None,
                     "rollout": _rollout_summary(target),
                 }
-                try:
-                    refreshed = await _refresh_target(resolved, target)
-                    deployment_result.update(
-                        {
-                            "committed_version": refreshed.committed_version,
-                            "deployed_version": refreshed.config_version,
-                            "rollout": _rollout_summary(refreshed),
-                            "control_plane_version_confirmed": _same_version(refreshed.config_version, version),
-                        }
-                    )
-                except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - the deployment already succeeded
-                    error = {"phase": "verify", "target": _target_ref(target), "error": build_bounded_error_payload(exc)}
-                    errors.append(error)
-                    deployment_result["verification_error"] = error["error"]
                 deploy_results.append(deployment_result)
-                await _report_target(
-                    target,
-                    phase="verify" if deployment_result.get("verification_error") is not None else "deploy",
-                    status="failed" if deployment_result.get("verification_error") is not None else "deployed",
+                deployed_for_verification.append((target, version, deployment_result))
+
+            if deployed_for_verification:
+
+                async def _verify_deployed(target: GroupTarget) -> GroupTarget | Exception:
+                    try:
+                        return await _refresh_target(resolved, target)
+                    except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - the deployment already succeeded
+                        return exc
+
+                verifications = await gather_bounded(
+                    (_verify_deployed(target) for target, _, _ in deployed_for_verification),
+                    max_concurrency=_DEFAULT_READ_CONCURRENCY,
                 )
-                if deployment_result.get("verification_error") is not None and stop_on_error:
-                    break
+                for (target, version, deployment_result), outcome in zip(
+                    deployed_for_verification,
+                    verifications,
+                    strict=True,
+                ):
+                    if isinstance(outcome, Exception):
+                        error = {
+                            "phase": "verify",
+                            "target": _target_ref(target),
+                            "error": build_bounded_error_payload(outcome),
+                        }
+                        errors.append(error)
+                        deployment_result["verification_error"] = error["error"]
+                    else:
+                        deployment_result.update(
+                            {
+                                "committed_version": outcome.committed_version,
+                                "deployed_version": outcome.config_version,
+                                "rollout": _rollout_summary(outcome),
+                                "control_plane_version_confirmed": _same_version(outcome.config_version, version),
+                            }
+                        )
+                    await _report_target(
+                        target,
+                        phase="verify" if deployment_result.get("verification_error") is not None else "deploy",
+                        status="failed" if deployment_result.get("verification_error") is not None else "deployed",
+                    )
 
         # Finalization always runs, including after a partial failure. A Leader commit
         # and a push only record what is already live; skipping them is what leaves a
