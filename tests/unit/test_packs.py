@@ -772,10 +772,16 @@ async def test_install_pack_forwards_allowlisted_git_request_body(mock_client: M
 async def test_install_pack_downloads_and_uploads_allowlisted_https_archive(
     mock_client: MagicMock,
     httpx_mock: HTTPXMock,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Allowlisted https:// Pack installs must download on the MCP host and upload before install."""
+    """Allowlisted https:// Pack installs must download via pinned IP on the MCP host and upload before install."""
     url = "https://artifacts.internal.local/packs/cribl-duo-1.0.0.crbl"
-    httpx_mock.add_response(url=url, content=b"pack-archive-bytes")
+    monkeypatch.setattr(
+        packs.socket,
+        "getaddrinfo",
+        lambda _host, port, **_kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.20.1.5", port))],
+    )
+    httpx_mock.add_response(url="https://10.20.1.5/packs/cribl-duo-1.0.0.crbl", content=b"pack-archive-bytes")
     policy = packs.PackSecurityPolicy(allowed_source_hosts=("artifacts.internal.local",))
 
     result = await packs.install_pack(
@@ -786,6 +792,11 @@ async def test_install_pack_downloads_and_uploads_allowlisted_https_archive(
         policy=policy,
     )
 
+    request = httpx_mock.get_request()
+    assert request is not None
+    assert str(request.url) == "https://10.20.1.5/packs/cribl-duo-1.0.0.crbl"
+    assert request.headers["host"] == "artifacts.internal.local"
+    assert request.extensions.get("sni_hostname") == "artifacts.internal.local"
     mock_client.packs.upload_async.assert_awaited_once_with(
         filename="cribl-duo-1.0.0.crbl",
         request_body=b"pack-archive-bytes",
@@ -1012,10 +1023,19 @@ def test_read_pack_file_bytes_rejects_toctou_symlink_and_non_regular_file(tmp_pa
         packs._read_pack_file_bytes(tmp_path / "gone.crbl", max_bytes=1024)
 
 
-async def test_update_pack_forwards_upgrade_options(mock_client: MagicMock, httpx_mock: HTTPXMock) -> None:
+async def test_update_pack_forwards_upgrade_options(
+    mock_client: MagicMock,
+    httpx_mock: HTTPXMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Pack upgrade should download and upload allowlisted https:// archives and forward SDK upgrade flags."""
     url = "https://example.com/cribl-duo.crbl"
-    httpx_mock.add_response(url=url, content=b"upgraded-pack-bytes")
+    monkeypatch.setattr(
+        packs.socket,
+        "getaddrinfo",
+        lambda _host, port, **_kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.51.100.10", port))],
+    )
+    httpx_mock.add_response(url="https://198.51.100.10/cribl-duo.crbl", content=b"upgraded-pack-bytes")
     result = await packs.update_pack(
         mock_client,
         timeout_ms=1234,
@@ -1035,6 +1055,11 @@ async def test_update_pack_forwards_upgrade_options(mock_client: MagicMock, http
         ),
     )
 
+    request = httpx_mock.get_request()
+    assert request is not None
+    assert str(request.url) == "https://198.51.100.10/cribl-duo.crbl"
+    assert request.headers["host"] == "example.com"
+    assert request.extensions.get("sni_hostname") == "example.com"
     mock_client.packs.upload_async.assert_awaited_once_with(
         filename="cribl-duo.crbl",
         request_body=b"upgraded-pack-bytes",
@@ -1328,10 +1353,15 @@ async def test_remote_https_pack_blocks_redirects_size_overflow_and_empty_body(
 ) -> None:
     """MCP-side HTTPS Pack downloads must reject 30x redirects, oversized archives, and empty bodies."""
     policy = packs.PackSecurityPolicy(allowed_source_hosts=("artifacts.internal.local",))
+    monkeypatch.setattr(
+        packs.socket,
+        "getaddrinfo",
+        lambda _host, port, **_kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.20.1.5", port))],
+    )
 
     redirect_url = "https://artifacts.internal.local/redirect.crbl"
     httpx_mock.add_response(
-        url=redirect_url,
+        url="https://10.20.1.5/redirect.crbl",
         status_code=302,
         headers={"Location": "http://169.254.169.254/latest/meta-data/"},
     )
@@ -1339,7 +1369,7 @@ async def test_remote_https_pack_blocks_redirects_size_overflow_and_empty_body(
         await packs.install_pack(mock_client, timeout_ms=1234, request={"source": redirect_url}, policy=policy)
 
     httpx_mock.add_response(
-        url=redirect_url,
+        url="https://10.20.1.5/redirect.crbl",
         status_code=301,
         headers={"Location": "https://evil.example.test/pack.crbl"},
     )
@@ -1354,17 +1384,21 @@ async def test_remote_https_pack_blocks_redirects_size_overflow_and_empty_body(
 
     monkeypatch.setattr(packs, "_MAX_REMOTE_PACK_BYTES", 8)
     oversized_header_url = "https://artifacts.internal.local/huge-header.crbl"
-    httpx_mock.add_response(url=oversized_header_url, content=b"123456789", headers={"Content-Length": "9"})
+    httpx_mock.add_response(url="https://10.20.1.5/huge-header.crbl", content=b"123456789", headers={"Content-Length": "9"})
     with pytest.raises(ValueError, match="exceeds maximum allowed size"):
         await packs.install_pack(mock_client, timeout_ms=1234, request={"source": oversized_header_url}, policy=policy)
 
     oversized_stream_url = "https://artifacts.internal.local/huge-stream.crbl"
-    httpx_mock.add_response(url=oversized_stream_url, content=b"123456789", headers={"Content-Length": "invalid"})
+    httpx_mock.add_response(
+        url="https://10.20.1.5/huge-stream.crbl",
+        content=b"123456789",
+        headers={"Content-Length": "invalid"},
+    )
     with pytest.raises(ValueError, match="exceeds maximum allowed size"):
         await packs.install_pack(mock_client, timeout_ms=1234, request={"source": oversized_stream_url}, policy=policy)
 
     empty_url = "https://artifacts.internal.local/empty.crbl"
-    httpx_mock.add_response(url=empty_url, content=b"")
+    httpx_mock.add_response(url="https://10.20.1.5/empty.crbl", content=b"")
     with pytest.raises(ValueError, match="empty response body"):
         await packs.install_pack(mock_client, timeout_ms=1234, request={"source": empty_url}, policy=policy)
 
@@ -1376,19 +1410,25 @@ async def test_remote_https_pack_blocks_redirects_size_overflow_and_empty_body(
 async def test_remote_https_pack_handles_http_errors_and_upload_failures(
     mock_client: MagicMock,
     httpx_mock: HTTPXMock,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """HTTP failures, upload failures, and malformed upload sources must abort before install/update."""
     policy = packs.PackSecurityPolicy(allowed_source_hosts=("artifacts.internal.local",))
+    monkeypatch.setattr(
+        packs.socket,
+        "getaddrinfo",
+        lambda _host, port, **_kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.20.1.5", port))],
+    )
 
     not_found_url = "https://artifacts.internal.local/missing.crbl"
-    httpx_mock.add_response(url=not_found_url, status_code=404, text="not found")
+    httpx_mock.add_response(url="https://10.20.1.5/missing.crbl", status_code=404, text="not found")
     http_error = await packs.install_pack(mock_client, timeout_ms=1234, request={"source": not_found_url}, policy=policy)
     assert http_error["status"] == "error"
     assert http_error["status_code"] == 404
     assert http_error["error_type"] == "HTTPStatusError"
 
     fallback_name_url = "https://artifacts.internal.local/download?id=1"
-    httpx_mock.add_response(url=fallback_name_url, content=b"pack-bytes")
+    httpx_mock.add_response(url="https://10.20.1.5/download?id=1", content=b"pack-bytes")
     mock_client.packs.upload_async = AsyncMock(
         side_effect=CriblControlPlaneError("upload failed", httpx.Response(500, text="boom"))
     )
@@ -1404,7 +1444,7 @@ async def test_remote_https_pack_handles_http_errors_and_upload_failures(
     assert mock_client.packs.upload_async.await_args is not None
     assert mock_client.packs.upload_async.await_args.kwargs["filename"] == "pack.crbl"
 
-    httpx_mock.add_response(url=fallback_name_url, content=b"pack-bytes")
+    httpx_mock.add_response(url="https://10.20.1.5/download?id=1", content=b"pack-bytes")
     mock_client.packs.upload_async = AsyncMock(return_value=_single_response({"source": "https://evil.example/bad.crbl"}))
     bad_source_error = await packs.install_pack(
         mock_client,
@@ -1417,6 +1457,160 @@ async def test_remote_https_pack_handles_http_errors_and_upload_failures(
 
     mock_client.packs.install_async.assert_not_awaited()
     mock_client.packs.update_async.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("family", "resolved_ip"),
+    [
+        (socket.AF_INET, "127.0.0.1"),
+        (socket.AF_INET, "169.254.169.254"),
+        (socket.AF_INET, "0.0.0.0"),  # ruff: ignore[hardcoded-bind-all-interfaces]
+        (socket.AF_INET, "224.0.0.1"),
+        (socket.AF_INET, "240.0.0.1"),
+        (socket.AF_INET6, "::1"),
+        (socket.AF_INET6, "fe80::1"),
+        (socket.AF_INET6, "::ffff:127.0.0.1"),
+        (socket.AF_INET6, "::ffff:169.254.169.254"),
+    ],
+)
+async def test_remote_https_pack_blocks_unsafe_resolved_ips_for_wildcard_allowlist(
+    mock_client: MagicMock,
+    httpx_mock: HTTPXMock,
+    monkeypatch: pytest.MonkeyPatch,
+    family: socket.AddressFamily,
+    resolved_ip: str,
+) -> None:
+    """Wildcard/hostname allowlist matches must reject unsafe resolved IPs before any HTTP connection."""
+    policy = packs.PackSecurityPolicy(allowed_source_hosts=("*.example.test",))
+    url = "https://target.example.test/pack.crbl"
+    monkeypatch.setattr(
+        packs.socket,
+        "getaddrinfo",
+        lambda _host, port, **_kwargs: [(family, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (resolved_ip, port))],
+    )
+
+    with pytest.raises(ValueError, match="disallowed IP address"):
+        await packs.install_pack(mock_client, timeout_ms=1234, request={"source": url}, policy=policy)
+    with pytest.raises(ValueError, match="disallowed IP address"):
+        await packs.update_pack(
+            mock_client,
+            timeout_ms=1234,
+            pack_id="cribl-duo",
+            request=packs.PackUpdateRequest(source=url),
+            policy=policy,
+        )
+
+    assert httpx_mock.get_requests() == []
+    mock_client.packs.upload_async.assert_not_awaited()
+    mock_client.packs.install_async.assert_not_awaited()
+    mock_client.packs.update_async.assert_not_awaited()
+
+
+async def test_remote_https_pack_rejects_mixed_safe_and_unsafe_dns_answers(
+    mock_client: MagicMock,
+    httpx_mock: HTTPXMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If any resolved IP is unsafe, remote pack download must reject the host."""
+    policy = packs.PackSecurityPolicy(allowed_source_hosts=("*.example.test",))
+    monkeypatch.setattr(
+        packs.socket,
+        "getaddrinfo",
+        lambda _host, port, **_kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("198.51.100.10", port)),
+            (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("127.0.0.1", port)),
+        ],
+    )
+
+    with pytest.raises(ValueError, match="disallowed IP address"):
+        await packs.install_pack(
+            mock_client,
+            timeout_ms=1234,
+            request={"source": "https://dual.example.test/pack.crbl"},
+            policy=policy,
+        )
+    assert httpx_mock.get_requests() == []
+
+
+async def test_remote_https_pack_pins_ip_against_dns_rebinding(
+    mock_client: MagicMock,
+    httpx_mock: HTTPXMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_download_remote_pack must resolve once, pin the validated IP, and never connect to a rebound IP."""
+    policy = packs.PackSecurityPolicy(allowed_source_hosts=("198.51.100.0/24",))
+    url = "https://rebind.example.test:8443/packs/demo.crbl?v=2"
+
+    # Case 1: validation passes on call 1 (198.51.100.10), then DNS rebinds to 127.0.0.1 before download connects.
+    rebind_calls = {"count": 0}
+
+    def _rebind_before_download(_host: str, port: int, **_kwargs: object) -> list[tuple[object, ...]]:
+        rebind_calls["count"] += 1
+        ip = "198.51.100.10" if rebind_calls["count"] == 1 else "127.0.0.1"
+        return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (ip, port))]
+
+    monkeypatch.setattr(packs.socket, "getaddrinfo", _rebind_before_download)
+    with pytest.raises(ValueError, match="not in allowed_pack_source_hosts"):
+        await packs.install_pack(mock_client, timeout_ms=1234, request={"source": url}, policy=policy)
+    assert httpx_mock.get_requests() == []
+
+    # Case 2: _download_remote_pack resolves once to 198.51.100.10; any subsequent lookup would return 127.0.0.1.
+    download_calls = {"count": 0}
+
+    def _rebind_after_first(_host: str, port: int, **_kwargs: object) -> list[tuple[object, ...]]:
+        download_calls["count"] += 1
+        ip = "198.51.100.10" if download_calls["count"] == 1 else "127.0.0.1"
+        return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (ip, port))]
+
+    monkeypatch.setattr(packs.socket, "getaddrinfo", _rebind_after_first)
+    httpx_mock.add_response(url="https://198.51.100.10:8443/packs/demo.crbl?v=2", content=b"pinned-bytes")
+
+    filename, payload = await packs._download_remote_pack(url, timeout_ms=1234, policy=policy)
+    assert filename == "demo.crbl"
+    assert payload == b"pinned-bytes"
+    assert download_calls["count"] == 1
+    request = httpx_mock.get_request()
+    assert request is not None
+    assert str(request.url) == "https://198.51.100.10:8443/packs/demo.crbl?v=2"
+    assert request.headers["host"] == "rebind.example.test:8443"
+    assert request.extensions.get("sni_hostname") == "rebind.example.test"
+
+
+async def test_remote_https_pack_brackets_ipv6_and_allows_explicit_ip_override(
+    httpx_mock: HTTPXMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """IPv6 targets must be bracketed in pinned URLs, and explicitly allowlisted IPs remain permitted."""
+    ipv6_policy = packs.PackSecurityPolicy(allowed_source_hosts=("v6.example.test",))
+    monkeypatch.setattr(
+        packs.socket,
+        "getaddrinfo",
+        lambda _host, port, **_kwargs: [(socket.AF_INET6, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("2001:db8::1", port))],
+    )
+    httpx_mock.add_response(url="https://[2001:db8::1]/packs/v6.crbl", content=b"v6-bytes")
+
+    filename, payload = await packs._download_remote_pack(
+        "https://v6.example.test/packs/v6.crbl",
+        timeout_ms=1234,
+        policy=ipv6_policy,
+    )
+    assert filename == "v6.crbl"
+    assert payload == b"v6-bytes"
+    ipv6_request = httpx_mock.get_request()
+    assert ipv6_request is not None
+    assert str(ipv6_request.url) == "https://[2001:db8::1]/packs/v6.crbl"
+    assert ipv6_request.headers["host"] == "v6.example.test"
+    assert ipv6_request.extensions.get("sni_hostname") == "v6.example.test"
+
+    explicit_loopback_policy = packs.PackSecurityPolicy(allowed_source_hosts=("127.0.0.1",))
+    httpx_mock.add_response(url="https://127.0.0.1:8443/local.crbl", content=b"local-bytes")
+    local_filename, local_payload = await packs._download_remote_pack(
+        "https://127.0.0.1:8443/local.crbl",
+        timeout_ms=1234,
+        policy=explicit_loopback_policy,
+    )
+    assert local_filename == "local.crbl"
+    assert local_payload == b"local-bytes"
 
 
 async def test_get_pack_full_bounds_concurrent_sdk_and_http_requests(
