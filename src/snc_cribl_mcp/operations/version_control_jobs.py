@@ -5,7 +5,6 @@ import json
 import logging
 import sqlite3
 import threading
-import weakref
 from collections.abc import Awaitable, Callable, Iterable
 from contextlib import AsyncExitStack, suppress
 from dataclasses import dataclass, field
@@ -17,6 +16,7 @@ from uuid import uuid4
 from ..client.http_pool import aclose_http_clients
 from ..config import MAX_JOB_POLL_INTERVAL_SECONDS, resolve_server_name
 from .common import build_bounded_error_payload
+from .sqlite_state import SqliteConnectionLifecycle, canonical_json
 
 type JobRunner = Callable[[], Awaitable[dict[str, Any]]]
 type ContextJobRunner = Callable[[JobContext], Awaitable[dict[str, Any]]]
@@ -163,29 +163,25 @@ class VersionControlJobManager:
         self._server_locks: dict[str, asyncio.Lock] = {}
         self._tasks: set[asyncio.Task[None]] = set()
         self._state_lock = threading.RLock()
-        self._database_path = database_path
-        self._connection: sqlite3.Connection | None = None
-        self._connection_finalizer: weakref.finalize[[], VersionControlJobManager] | None = None
+        self._sqlite = SqliteConnectionLifecycle(
+            database_path,
+            lock=self._state_lock,
+            memory_if_none=False,
+            on_open=self._on_database_open,
+        )
 
     def _ensure_database(self) -> None:
         """Open durable state and restore job history on first use."""
-        database_path = self._database_path
-        if database_path is None or self._connection is not None:
-            return
-        with self._state_lock:
-            if self._connection is not None:
-                return
-            database_path.parent.mkdir(parents=True, exist_ok=True)
-            connection = sqlite3.connect(database_path, check_same_thread=False)
-            connection.row_factory = sqlite3.Row
-            self._connection = connection
-            self._connection_finalizer = weakref.finalize(self, connection.close)
-            self._initialize_database()
-            self._restore_jobs()
+        self._sqlite.ensure()
+
+    def _on_database_open(self, connection: sqlite3.Connection) -> None:
+        """Initialize durable job tables and restore persisted history."""
+        self._initialize_database(connection)
+        self._restore_jobs(connection)
 
     @staticmethod
     def _json(value: object) -> str | None:
-        return None if value is None else json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        return None if value is None else canonical_json(value)
 
     @staticmethod
     def _decoded(value: object) -> dict[str, Any] | None:
@@ -194,13 +190,10 @@ class VersionControlJobManager:
         decoded = json.loads(value)
         return cast("dict[str, Any]", decoded) if isinstance(decoded, dict) else None
 
-    def _initialize_database(self) -> None:
+    def _initialize_database(self, connection: sqlite3.Connection) -> None:
         """Create durable job tables when absent."""
-        if self._connection is None:
-            return
-        with self._state_lock, self._connection:
-            self._connection.execute("PRAGMA journal_mode=WAL")
-            self._connection.execute(
+        with self._state_lock, connection:
+            connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS config_jobs (
                     job_id TEXT PRIMARY KEY,
@@ -220,7 +213,7 @@ class VersionControlJobManager:
                 )
                 """
             )
-            self._connection.execute(
+            connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS config_job_target_details (
                     job_id TEXT NOT NULL,
@@ -233,30 +226,17 @@ class VersionControlJobManager:
 
     def close(self) -> None:
         """Close the optional durable SQLite connection."""
-        with self._state_lock:
-            connection = self._connection
-            if connection is None:
-                return
-            finalizer = self._connection_finalizer
-            if finalizer is not None and finalizer.alive:
-                finalizer()
-            else:
-                with suppress(sqlite3.ProgrammingError):
-                    connection.close()
-            self._connection = None
-            self._connection_finalizer = None
+        self._sqlite.close()
 
     def __del__(self) -> None:
         """Best-effort cleanup for short-lived managers and test processes."""
         with suppress(Exception):
             self.close()
 
-    def _restore_jobs(self) -> None:
+    def _restore_jobs(self, connection: sqlite3.Connection) -> None:
         """Restore jobs and mark process-owned active work as safely interrupted."""
-        if self._connection is None:
-            return
-        with self._state_lock, self._connection:
-            rows = self._connection.execute("SELECT * FROM config_jobs ORDER BY submitted_at").fetchall()
+        with self._state_lock, connection:
+            rows = connection.execute("SELECT * FROM config_jobs ORDER BY submitted_at").fetchall()
             for row in rows:
                 status = cast("JobStatus", row["status"])
                 completed_at = cast("str | None", row["completed_at"])
@@ -291,24 +271,26 @@ class VersionControlJobManager:
                     request=self._decoded(row["request_json"]),
                     resume_of=cast("str | None", row["resume_of"]),
                 )
-                details = self._connection.execute(
+                details = connection.execute(
                     "SELECT target, detail_json FROM config_job_target_details WHERE job_id = ?",
                     (record.job_id,),
                 ).fetchall()
                 record.target_details = {
                     str(detail["target"]): cast("dict[str, Any]", json.loads(str(detail["detail_json"]))) for detail in details
                 }
+                if record.job_id not in self._jobs:
+                    self._job_order.append(record.job_id)
                 self._jobs[record.job_id] = record
-                self._job_order.append(record.job_id)
                 if original_status != status:
                     self._persist(record)
 
     def _persist(self, record: _JobRecord) -> None:
         """Persist one complete job snapshot."""
-        if self._connection is None:
+        connection = self._sqlite.connection
+        if connection is None:
             return
-        with self._state_lock, self._connection:
-            self._connection.execute(
+        with self._state_lock, connection:
+            connection.execute(
                 """
                 INSERT OR REPLACE INTO config_jobs (
                     job_id, operation, server, servers_json, expected_plan_sha256, status,
@@ -554,9 +536,10 @@ class VersionControlJobManager:
             record = self._require_record(job_id)
             normalized = record.target_key(normalized)
             record.target_details[normalized] = dict(detail)
-            if self._connection is not None:
-                with self._connection:
-                    self._connection.execute(
+            connection = self._sqlite.connection
+            if connection is not None:
+                with connection:
+                    connection.execute(
                         """
                         INSERT OR REPLACE INTO config_job_target_details (job_id, target, detail_json)
                         VALUES (?, ?, ?)
@@ -572,10 +555,11 @@ class VersionControlJobManager:
             job_id = removable.pop(0)
             self._jobs.pop(job_id, None)
             self._job_order.remove(job_id)
-            if self._connection is not None:
-                with self._state_lock, self._connection:
-                    self._connection.execute("DELETE FROM config_job_target_details WHERE job_id = ?", (job_id,))
-                    self._connection.execute("DELETE FROM config_jobs WHERE job_id = ?", (job_id,))
+            connection = self._sqlite.connection
+            if connection is not None:
+                with self._state_lock, connection:
+                    connection.execute("DELETE FROM config_job_target_details WHERE job_id = ?", (job_id,))
+                    connection.execute("DELETE FROM config_jobs WHERE job_id = ?", (job_id,))
 
 
 __all__ = ["ContextJobRunner", "JobContext", "JobRunner", "VersionControlJobManager"]

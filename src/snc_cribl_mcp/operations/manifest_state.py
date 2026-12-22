@@ -3,10 +3,11 @@
 import json
 import sqlite3
 import threading
-import weakref
 from contextlib import suppress
 from pathlib import Path
 from typing import Any, cast
+
+from .sqlite_state import SqliteConnectionLifecycle, canonical_json
 
 
 class ManifestStateStore:
@@ -14,32 +15,21 @@ class ManifestStateStore:
 
     def __init__(self, database_path: Path | None = None) -> None:
         """Initialize a store; ``None`` selects an isolated in-memory database."""
-        self._database_path = database_path
         self._lock = threading.RLock()
-        self._connection: sqlite3.Connection | None = None
-        self._connection_finalizer: weakref.finalize[[], ManifestStateStore] | None = None
+        self._sqlite = SqliteConnectionLifecycle(
+            database_path,
+            lock=self._lock,
+            memory_if_none=True,
+            on_open=self._initialize,
+        )
 
     def _ensure_connection(self) -> sqlite3.Connection:
         """Open and initialize the SQLite connection on first use."""
-        with self._lock:
-            if self._connection is not None:
-                return self._connection
-            database_path = self._database_path
-            if database_path is None:
-                connection = sqlite3.connect(":memory:", check_same_thread=False)
-            else:
-                database_path.parent.mkdir(parents=True, exist_ok=True)
-                connection = sqlite3.connect(database_path, check_same_thread=False)
-            connection.row_factory = sqlite3.Row
-            self._connection = connection
-            self._connection_finalizer = weakref.finalize(self, connection.close)
-            self._initialize(connection)
-            return connection
+        return cast("sqlite3.Connection", self._sqlite.ensure())
 
     def _initialize(self, connection: sqlite3.Connection) -> None:
         """Create state tables when missing."""
         with self._lock, connection:
-            connection.execute("PRAGMA journal_mode=WAL")
             connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS manifest_plans (
@@ -68,21 +58,12 @@ class ManifestStateStore:
 
     def close(self) -> None:
         """Close the SQLite connection and release its file handle."""
-        with self._lock:
-            finalizer = self._connection_finalizer
-            if finalizer is not None and finalizer.alive:
-                finalizer()
-            self._connection = None
-            self._connection_finalizer = None
+        self._sqlite.close()
 
     def __del__(self) -> None:
         """Best-effort cleanup for short-lived stores and test processes."""
         with suppress(Exception):
             self.close()
-
-    @staticmethod
-    def _json(value: object) -> str:
-        return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
     @staticmethod
     def _payload(row: sqlite3.Row | None, *, description: str) -> dict[str, Any]:
@@ -114,7 +95,7 @@ class ManifestStateStore:
                     (plan_sha256, operation, intent_sha256, manifest_path, created_at, payload_json)
                 VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (plan_sha256, operation, intent_sha256, manifest_path, created_at, self._json(payload)),
+                (plan_sha256, operation, intent_sha256, manifest_path, created_at, canonical_json(payload)),
             )
 
     def get_plan(self, plan_sha256: str, *, operation: str | None = None) -> dict[str, Any]:
@@ -150,7 +131,7 @@ class ManifestStateStore:
                     (receipt_sha256, job_id, intent_sha256, manifest_path, created_at, payload_json)
                 VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (receipt_sha256, job_id, intent_sha256, manifest_path, created_at, self._json(payload)),
+                (receipt_sha256, job_id, intent_sha256, manifest_path, created_at, canonical_json(payload)),
             )
 
     def latest_receipt(self, *, manifest_path: str, intent_sha256: str) -> dict[str, Any] | None:
