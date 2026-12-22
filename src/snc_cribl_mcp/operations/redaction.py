@@ -6,23 +6,34 @@ from typing import Any, cast, overload
 REDACTED_VALUE = "[REDACTED]"
 
 _SENSITIVE_FIELD_SUFFIXES = (
+    "accesskey",
     "apikey",
+    "authkey",
+    "authrequestheader",
+    "authrequestparam",
+    "authtokensext",
     "bearer",
+    "clientsecretparamvalue",
     "connectionstring",
     "cookie",
     "credential",
+    "keytab",
+    "oauthheader",
+    "oauthparam",
     "passphrase",
     "passwd",
     "password",
     "passwordhash",
+    "pem",
     "privatekey",
     "privkey",
     "secret",
     "secretkey",
     "sessionid",
     "token",
+    "workspacekey",
 )
-_SENSITIVE_FIELD_NAMES = {"auth", "authorization", "key"}
+_SENSITIVE_FIELD_NAMES = {"auth", "authentication", "authorization", "key"}
 
 
 def _normalize_field_name(name: str) -> str:
@@ -65,8 +76,18 @@ def redact_sensitive_values(value: object) -> object:
     return value
 
 
+def redact_all_values(value: object) -> object:
+    """Recursively replace every leaf value with ``REDACTED_VALUE`` while preserving container shape."""
+    if isinstance(value, dict):
+        return {key: redact_all_values(child) for key, child in cast("dict[object, object]", value).items()}
+    if isinstance(value, list):
+        return [redact_all_values(item) for item in cast("list[object]", value)]
+    return REDACTED_VALUE
+
+
 __all__ = [
     "REDACTED_VALUE",
     "is_sensitive_field_name",
+    "redact_all_values",
     "redact_sensitive_values",
 ]

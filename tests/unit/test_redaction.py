@@ -16,6 +16,7 @@ import snc_cribl_mcp.config as config_module
 from snc_cribl_mcp.operations.redaction import (
     REDACTED_VALUE,
     is_sensitive_field_name,
+    redact_all_values,
     redact_sensitive_values,
 )
 from snc_cribl_mcp.operations.sync import _compare_items
@@ -42,14 +43,27 @@ _CANARY_SECRETS: dict[str, str] = {
         "password",
         "apiKey",
         "awsSecretKey",
+        "SQSAwsSecretKey",
         "secretKey",
         "privKey",
         "privateKey",
+        "authKey",
+        "accessKey",
+        "workspaceKey",
         "passphrase",
         "authToken",
         "authTokens",
+        "authTokensExt",
+        "authRequestHeaders",
+        "authRequestParams",
+        "oauthHeaders",
+        "oauthParams",
         "connectionString",
         "clientSecret",
+        "clientSecretParamValue",
+        "keytab",
+        "pem",
+        "authentication",
         "token",
         "secret",
         "credential",
@@ -79,11 +93,38 @@ def test_is_sensitive_field_name_matches_cribl_secret_keys(field_name: str) -> N
         "email",
         "enabled",
         "streamtags",
+        "connections",
+        "authType",
+        "authMethod",
+        "keyName",
+        "kmsKeyId",
+        "keyExpr",
+        "metadataKeys",
     ],
 )
 def test_is_sensitive_field_name_preserves_non_secret_fields(field_name: str) -> None:
     """Operational metadata and non-secret config keys are not classified as sensitive."""
     assert is_sensitive_field_name(field_name) is False
+
+
+def test_redact_all_values_masks_scalars_lists_and_nested_containers_without_mutation() -> None:
+    """redact_all_values masks every leaf value while keeping container structure intact."""
+    original: dict[str, Any] = {
+        "user": "admin",
+        "tokens": ["tok-1", "tok-2"],
+        "nested": [{"secret": "val", "count": 2}],
+    }
+    snapshot = copy.deepcopy(original)
+
+    assert redact_all_values("raw-secret") == REDACTED_VALUE
+    assert redact_all_values(12345) == REDACTED_VALUE
+    assert redact_all_values(["tok-1", "tok-2"]) == [REDACTED_VALUE, REDACTED_VALUE]
+    assert redact_all_values(original) == {
+        "user": REDACTED_VALUE,
+        "tokens": [REDACTED_VALUE, REDACTED_VALUE],
+        "nested": [{"secret": REDACTED_VALUE, "count": REDACTED_VALUE}],
+    }
+    assert original == snapshot
 
 
 def test_redact_sensitive_values_recursively_masks_nested_structures_without_mutation() -> None:
