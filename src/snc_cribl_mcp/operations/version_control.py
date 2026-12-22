@@ -1307,7 +1307,7 @@ async def _collect_leader_git_diff(
     line_offset: int = 0,
 ) -> dict[str, Any]:
     """Return a bounded Leader file diff on an active Leader session."""
-    _validate_leader_files([filename])
+    filename = validate_leader_diff_filename(filename)
     if diff_line_limit < 0 or line_offset < 0:
         msg = "diff_line_limit and line_offset must be zero or greater."
         raise ValueError(msg)
@@ -1323,13 +1323,14 @@ async def _collect_leader_git_diff(
     )
     payload = _scoped_diff_payload(response, filename, require_full=not scoped)
     files = _diff_files(payload)
+    diff_sha256 = canonical_json_digest(files)
     diff, page = bounded_diff(files, line_limit=diff_line_limit, line_offset=line_offset)
     return {
         "server": resolved.server_name,
         "scope": "leader",
         "filename": filename,
         "git": status,
-        "diff_sha256": canonical_json_digest(files),
+        "diff_sha256": diff_sha256,
         "summary": _diff_summary(payload),
         "diff": diff,
         "diff_page": page,
@@ -1344,7 +1345,7 @@ async def collect_leader_git_diff(
     line_offset: int = 0,
 ) -> dict[str, Any]:
     """Return a bounded Leader file diff, defaulting to deployment metadata."""
-    _validate_leader_files([filename])
+    filename = validate_leader_diff_filename(filename)
     if diff_line_limit < 0 or line_offset < 0:
         msg = "diff_line_limit and line_offset must be zero or greater."
         raise ValueError(msg)
@@ -1560,9 +1561,28 @@ def validate_group_commit_files(files: list[str] | None) -> list[str] | None:
     return sorted({validate_relative_git_path(path, scope="group") for path in files})
 
 
+_SENSITIVE_LEADER_EXACT_PATHS = frozenset({"local/cribl/auth", "local/cribl/git.yml"})
+_SENSITIVE_LEADER_PREFIXES = ("local/cribl/auth/", "local/cribl/secrets")
+_SENSITIVE_LEADER_EXTENSIONS = (".pem", ".key", ".p12", ".pfx", ".jks")
+
+
+def _is_sensitive_leader_path(path: str) -> bool:
+    """Return true when a Leader path targets auth, secrets, Git credentials, or key material."""
+    normalized = path.casefold()
+    return (
+        normalized in _SENSITIVE_LEADER_EXACT_PATHS
+        or normalized.startswith(_SENSITIVE_LEADER_PREFIXES)
+        or normalized.endswith(_SENSITIVE_LEADER_EXTENSIONS)
+    )
+
+
 def validate_leader_diff_filename(filename: str) -> str:
-    """Validate one explicit Leader diff filename."""
-    return validate_relative_git_path(filename, scope="leader")
+    """Validate one explicit non-sensitive Leader diff filename."""
+    validated = validate_relative_git_path(filename, scope="leader")
+    if _is_sensitive_leader_path(validated):
+        msg = "Sensitive Leader auth, secrets, and credential files cannot be diffed over MCP."
+        raise ValueError(msg)
+    return validated
 
 
 def validate_leader_commit_files(files: list[str]) -> list[str]:

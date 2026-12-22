@@ -27,7 +27,7 @@ from snc_cribl_mcp.operations import config_manifest as manifest_ops
 from snc_cribl_mcp.operations import leader_git
 from snc_cribl_mcp.operations import version_control as vc
 from snc_cribl_mcp.operations.common import MAX_ERROR_MESSAGE_CHARS, build_bounded_error_payload
-from snc_cribl_mcp.operations.git_diff import MAX_DIFF_BYTES
+from snc_cribl_mcp.operations.git_diff import MAX_DIFF_BYTES, bounded_diff
 from snc_cribl_mcp.operations.manifest_state import ManifestStateStore
 
 
@@ -3209,3 +3209,199 @@ async def test_execute_prepared_commit_and_deploy_all_enforces_guards_without_re
         assert result["status"] == "completed"
         assert result["push"] == {"requested": False, "status": "not_requested"}
         assert harness.client.versions.commits.push_async.await_count == 0
+
+
+@pytest.mark.parametrize(
+    "sensitive_filename",
+    [
+        "local/cribl/auth/users.json",
+        "local/cribl/auth/tokens.json",
+        "local/cribl/auth",
+        "LOCAL/CRIBL/AUTH/USERS.JSON",
+        "local/cribl/secrets.yml",
+        "local/cribl/secrets.json",
+        "local/cribl/secrets/creds.yml",
+        "local/cribl/git.yml",
+        "local/cribl/certs/server.key",
+        "local/cribl/certs/server.pem",
+        "local/cribl/certs/bundle.p12",
+        "local/cribl/certs/bundle.pfx",
+        "local/cribl/certs/truststore.jks",
+        "local/cribl/certs/SERVER.PEM",
+    ],
+)
+async def test_leader_git_diff_rejects_sensitive_paths_before_api_call(
+    monkeypatch: pytest.MonkeyPatch, sensitive_filename: str
+) -> None:
+    """Leader diff must block auth, secrets, Git credentials, and key/cert files before connecting."""
+    connect_mock = MagicMock(side_effect=AssertionError("connect_to_server must not be called"))
+    monkeypatch.setattr(vc, "connect_to_server", connect_mock)
+    with pytest.raises(ValueError, match="Sensitive Leader auth, secrets, and credential files cannot be diffed"):
+        await vc.collect_leader_git_diff("test", filename=sensitive_filename)
+    connect_mock.assert_not_called()
+
+
+def _diff_file_with_lines(path: str, contents: list[str]) -> dict[str, Any]:
+    """Build one diffJson file entry with numbered diff lines."""
+    return {
+        "addedLines": len(contents),
+        "deletedLines": 0,
+        "isBinary": False,
+        "isCombined": False,
+        "isGitDiff": True,
+        "isTooBig": False,
+        "language": "yaml",
+        "newName": path,
+        "oldName": path,
+        "blocks": [
+            {
+                "header": f"@@ -1,0 +1,{len(contents)} @@",
+                "newStartLine": 1,
+                "oldStartLine": 1,
+                "lines": [
+                    {"content": line, "type": "insert", "oldNumber": None, "newNumber": idx}
+                    for idx, line in enumerate(contents, start=1)
+                ],
+            }
+        ],
+    }
+
+
+async def test_group_git_diff_redacts_secrets_and_preserves_unredacted_hashes_and_pagination(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Group diffs scrub YAML, JSON, key=value, Bearer, URL, and PEM secrets without breaking hashes or paging."""
+    harness = _Harness((ProductsCore.STREAM, _group_payload("default", product=ProductsCore.STREAM)))
+    _install_harness(monkeypatch, harness)
+
+    canaries = [
+        "CANARY_GROUP_API_KEY_9d1e4b",
+        "CANARY_YAML_PASSWORD_1a2b3c",
+        "CANARY_JSON_TOKEN_4d5e6f",
+        "CANARY_JSON_SECRET_7a8b9c",
+        "CANARY_BEARER_JWT_0f1e2d",
+        "CANARY_URL_PASS_3c4b5a",
+        "CANARY_ENV_SECRET_6f7e8d",
+        "CANARY_INLINE_PEM_BODY_112233",
+        "CANARY_MULTILINE_PEM_BODY_445566",
+    ]
+    diff_lines = [
+        "+  id: splunk_hec_dest",
+        "+  host: ingest.example.test",
+        "+  auth:",
+        "+    disabled: false",
+        f"+  apiKey: {canaries[0]}",
+        f'+  password: "{canaries[1]}"',
+        f'+  "token": "{canaries[2]}", "secret": "{canaries[3]}", "host": "keep.example.test"',
+        f"+  Authorization: Bearer {canaries[4]}",
+        f'+  headerValue: "Bearer {canaries[4]}"',
+        f"+  remote: https://gituser:{canaries[5]}@git.example.test/cribl/config.git",
+        f"+  query: https://api.example.test/ingest?api_key={canaries[6]}&source=cribl",
+        f'+  "privateKey": "-----BEGIN RSA PRIVATE KEY-----\\n{canaries[7]}\\n-----END RSA PRIVATE KEY-----",',
+        "+  privKey: |-",
+        "+    -----BEGIN PRIVATE KEY-----",
+        f"+    {canaries[8]}",
+        "+    -----END PRIVATE KEY-----",
+        "+  enabled: true",
+    ]
+    raw_files = [_diff_file_with_lines("local/cribl/outputs.yml", diff_lines)]
+    expected_unredacted_sha = canonical_json_digest(raw_files)
+    harness.client.versions.commits.diff_async = AsyncMock(return_value=_Counted({"diffJson": raw_files}))
+
+    result = await vc.collect_group_git_diff(
+        "test",
+        product=ProductsCore.STREAM,
+        group="default",
+        compare_to="head",
+        filename="local/cribl/outputs.yml",
+        diff_line_limit=100,
+    )
+
+    serialized = json.dumps(result)
+    for canary in canaries:
+        assert canary not in serialized
+
+    returned_lines = [line["content"] for line in result["diff"]["items"][0]["diffJson"][0]["blocks"][0]["lines"]]
+    assert returned_lines[0] == "+  id: splunk_hec_dest"
+    assert returned_lines[1] == "+  host: ingest.example.test"
+    assert returned_lines[2] == "+  auth:"
+    assert returned_lines[3] == "+    disabled: false"
+    assert returned_lines[4] == "+  apiKey: [REDACTED]"
+    assert returned_lines[5] == '+  password: "[REDACTED]"'
+    assert returned_lines[6] == '+  "token": "[REDACTED]", "secret": "[REDACTED]", "host": "keep.example.test"'
+    assert returned_lines[7] == "+  Authorization: [REDACTED]"
+    assert returned_lines[8] == '+  headerValue: "Bearer [REDACTED]"'
+    assert returned_lines[9] == "+  remote: https://[REDACTED]@git.example.test/cribl/config.git"
+    assert returned_lines[10] == "+  query: https://api.example.test/ingest?api_key=[REDACTED]&source=cribl"
+    assert returned_lines[11] == '+  "privateKey": "[REDACTED]",'
+    assert returned_lines[12] == "+  privKey: |-"
+    assert returned_lines[13] == "+    [REDACTED]"
+    assert returned_lines[14] == "+    [REDACTED]"
+    assert returned_lines[15] == "+    [REDACTED]"
+    assert returned_lines[16] == "+  enabled: true"
+
+    # Original upstream diff objects remain unmutated and drive drift-guard hashes.
+    assert result["diff_sha256"] == expected_unredacted_sha
+    assert result["pending_diff_sha256"] == expected_unredacted_sha
+    assert raw_files[0]["blocks"][0]["lines"][4]["content"] == f"+  apiKey: {canaries[0]}"
+
+    # Paginating into the middle of a multi-line PEM block still redacts the key body.
+    paged = await vc.collect_group_git_diff(
+        "test",
+        product=ProductsCore.STREAM,
+        group="default",
+        compare_to="head",
+        filename="local/cribl/outputs.yml",
+        diff_line_limit=3,
+        line_offset=14,
+    )
+    paged_serialized = json.dumps(paged)
+    assert canaries[8] not in paged_serialized
+    paged_lines = paged["diff"]["items"][0]["diffJson"][0]["blocks"][0]["lines"]
+    assert [line["newNumber"] for line in paged_lines] == [15, 16, 17]
+    assert [line["content"] for line in paged_lines] == ["+    [REDACTED]", "+    [REDACTED]", "+  enabled: true"]
+
+
+async def test_leader_git_diff_allows_non_sensitive_files_and_redacts_incidental_secrets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Non-sensitive Leader diffs like groups.yml remain readable with incidental secrets redacted."""
+    harness = _Harness((ProductsCore.STREAM, _group_payload("default", product=ProductsCore.STREAM)))
+    harness.global_dirty = True
+    _install_harness(monkeypatch, harness)
+
+    canary = "CANARY_LEADER_SECRET_TOKEN_8f3a2c"
+    raw_files = [
+        _diff_file_with_lines(
+            "local/cribl/groups.yml",
+            [
+                "+default:",
+                "+  configVersion: abc1234",
+                f"+  authToken: {canary}",
+            ],
+        )
+    ]
+    expected_sha = canonical_json_digest(raw_files)
+    harness.client.versions.commits.diff_async = AsyncMock(return_value=_Counted({"diffJson": raw_files}))
+
+    result = await vc.collect_leader_git_diff("test", filename="local/cribl/groups.yml", diff_line_limit=100)
+
+    assert canary not in json.dumps(result)
+    assert result["diff_sha256"] == expected_sha
+    lines = [line["content"] for line in result["diff"]["items"][0]["diffJson"][0]["blocks"][0]["lines"]]
+    assert lines == ["+default:", "+  configVersion: abc1234", "+  authToken: [REDACTED]"]
+
+
+def test_bounded_diff_json_quoted_redaction_avoids_backtracking_and_handles_escapes() -> None:
+    """Quoted JSON redaction stays linear on unclosed escaped strings and redacts escaped quotes."""
+    unclosed_escaped = '+  "secret": "' + "\\a" * 500
+    escaped_double = '+  "apiKey": "before\\"CANARY_ESC_1\\"after", "host": "keep.example.test"'
+    escaped_single = "+  'password': 'before\\'CANARY_ESC_2\\'after', 'secret': ''"
+    raw_files = [_diff_file_with_lines("local/cribl/outputs.yml", [unclosed_escaped, escaped_double, escaped_single])]
+
+    diff, _ = bounded_diff(raw_files, line_limit=10, line_offset=0)
+    returned = [line["content"] for line in diff["items"][0]["diffJson"][0]["blocks"][0]["lines"]]
+
+    assert returned[0] == unclosed_escaped
+    assert returned[1] == '+  "apiKey": "[REDACTED]", "host": "keep.example.test"'
+    assert returned[2] == "+  'password': '[REDACTED]', 'secret': ''"

@@ -1,7 +1,9 @@
 """Unit tests for Cribl version-control MCP tool wrappers."""
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import ANY, AsyncMock, MagicMock
 
@@ -429,6 +431,26 @@ async def test_mutation_dry_run_returns_plan_inline_without_creating_job(mock_ct
             "get_leader_git_diff",
             {"server": "mock", "filename": "--stat"},
         ),
+        (
+            "get_leader_git_diff",
+            {"server": "mock", "filename": "local/cribl/auth/users.json"},
+        ),
+        (
+            "get_leader_git_diff",
+            {"server": "mock", "filename": "local/cribl/secrets.yml"},
+        ),
+        (
+            "get_leader_git_diff",
+            {"server": "mock", "filename": "local/cribl/git.yml"},
+        ),
+        (
+            "get_leader_git_diff",
+            {"server": "mock", "filename": "local/cribl/certs/server.key"},
+        ),
+        (
+            "get_leader_git_diff",
+            {"server": "mock", "filename": "local/cribl/certs/server.pem"},
+        ),
     ],
 )
 async def test_mcp_version_control_tools_reject_unsafe_git_paths(
@@ -436,7 +458,7 @@ async def test_mcp_version_control_tools_reject_unsafe_git_paths(
     tool_name: str,
     arguments: dict[str, Any],
 ) -> None:
-    """FastMCP tool calls must reject traversal, globs, and Git flags before connecting to Cribl."""
+    """FastMCP tool calls must reject traversal, globs, Git flags, and sensitive Leader paths before connecting."""
     connect_mock = MagicMock(side_effect=AssertionError("connect_to_server must not be called"))
     monkeypatch.setattr(vc, "connect_to_server", connect_mock)
 
@@ -444,6 +466,124 @@ async def test_mcp_version_control_tools_reject_unsafe_git_paths(
         with pytest.raises(ToolError):
             await client.call_tool(tool_name, arguments)
     connect_mock.assert_not_called()
+
+
+async def test_fastmcp_git_diff_tools_block_sensitive_leader_path_and_redact_group_secrets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """End-to-end FastMCP client check confirms Leader auth files are blocked and group diff secrets are redacted."""
+    leader_canary = "CANARY_LEADER_SECRET_TOKEN_8f3a2c"
+    group_canary = "CANARY_GROUP_API_KEY_9d1e4b"
+
+    group_response = SimpleNamespace(
+        items=[
+            SimpleNamespace(
+                model_dump=lambda **_: {
+                    "id": "default",
+                    "name": "default",
+                    "type": "stream",
+                    "configVersion": "abc1234",
+                    "git": {"commit": "abc1234", "localChanges": 1},
+                    "workerCount": 1,
+                    "deployingWorkerCount": 0,
+                    "incompatibleWorkerCount": 0,
+                }
+            )
+        ]
+    )
+    fake_client = MagicMock()
+    fake_client.groups.list_async = AsyncMock(return_value=group_response)
+    fake_client.groups.get_async = AsyncMock(return_value=group_response)
+    fake_client.versions.commits.list_async = AsyncMock(
+        return_value=SimpleNamespace(items=[SimpleNamespace(model_dump=lambda **_: {"hash": "abc1234"})])
+    )
+    fake_client.versions.statuses.get_async = AsyncMock(
+        return_value=SimpleNamespace(
+            items=[
+                SimpleNamespace(
+                    model_dump=lambda **_: {
+                        "ahead": 0,
+                        "behind": 0,
+                        "conflicted": [],
+                        "created": [],
+                        "current": "main",
+                        "deleted": [],
+                        "files": [{"path": "local/cribl/outputs.yml", "index": "M", "working_dir": "M"}],
+                        "modified": ["local/cribl/outputs.yml"],
+                        "not_added": [],
+                        "renamed": [],
+                        "staged": [],
+                    }
+                )
+            ]
+        )
+    )
+    fake_client.versions.commits.diff_async = AsyncMock(
+        return_value=SimpleNamespace(
+            items=[
+                SimpleNamespace(
+                    model_dump=lambda **_: {
+                        "diffJson": [
+                            {
+                                "addedLines": 2,
+                                "deletedLines": 0,
+                                "isBinary": False,
+                                "isCombined": False,
+                                "isGitDiff": True,
+                                "isTooBig": False,
+                                "language": "yaml",
+                                "newName": "local/cribl/outputs.yml",
+                                "oldName": "local/cribl/outputs.yml",
+                                "blocks": [
+                                    {
+                                        "header": "@@ -1,0 +1,2 @@",
+                                        "newStartLine": 1,
+                                        "oldStartLine": 1,
+                                        "lines": [
+                                            {"content": "+  id: dest_1", "type": "insert", "oldNumber": None, "newNumber": 1},
+                                            {
+                                                "content": f"+  apiKey: {group_canary}",
+                                                "type": "insert",
+                                                "oldNumber": None,
+                                                "newNumber": 2,
+                                            },
+                                        ],
+                                    }
+                                ],
+                            }
+                        ]
+                    }
+                )
+            ]
+        )
+    )
+
+    @asynccontextmanager
+    async def _fake_connect(_server: str | None) -> AsyncGenerator[SimpleNamespace]:
+        yield SimpleNamespace(
+            server_name="mock_leader",
+            config=SimpleNamespace(base_url_str="https://mock.example.test/api/v1", timeout_ms=5000),
+            client=fake_client,
+        )
+
+    monkeypatch.setattr(vc, "connect_to_server", _fake_connect)
+
+    async with Client(mcp_app) as client:
+        with pytest.raises(ToolError, match="Sensitive Leader auth, secrets, and credential files"):
+            await client.call_tool(
+                "get_leader_git_diff",
+                {"server": "mock_leader", "filename": "local/cribl/auth/users.json"},
+            )
+        assert leader_canary not in str(fake_client.versions.commits.diff_async.call_args_list)
+
+        group_res = await client.call_tool(
+            "get_group_git_diff",
+            {"server": "mock_leader", "product": "stream", "group": "default", "filename": "local/cribl/outputs.yml"},
+        )
+        group_text = str(group_res)
+        assert group_canary not in group_text
+        assert "[REDACTED]" in group_text
+        assert "dest_1" in group_text
 
 
 async def test_get_config_deployment_job_schema_guides_configured_leader_target() -> None:
