@@ -19,7 +19,7 @@ _PEM_INLINE_RE = re.compile(
 )
 _CREDENTIALED_URL_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s:@\"'`,;]+:[^/\s@\"'`,;]+)(@)")
 _BEARER_TOKEN_RE = re.compile(r"\b(Bearer)\s+([^\s\"'`,;\\]+)", re.IGNORECASE)
-_JSON_QUOTED_KV_RE = re.compile(r"""(["'])([A-Za-z0-9_.-]+)\1(\s*:\s*)(["'])((?:\\.|(?!\4).)*)\4""")
+_JSON_QUOTED_KV_RE = re.compile(r"""(["'])([A-Za-z0-9_.-]+)\1(\s*:\s*)(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)')""")
 _JSON_SCALAR_KV_RE = re.compile(r"""(["'])([A-Za-z0-9_.-]+)\1(\s*:\s*)([^\s,}\]"']+)""")
 _YAML_KV_RE = re.compile(r"""^([+\- ]?\s*(?:-\s+)?)([A-Za-z0-9_.-]+)(\s*:\s*)(.+?)\s*$""")
 _INLINE_ASSIGN_RE = re.compile(r"""(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]+)(=)(?:"([^"]*)"|'([^']*)'|([^\s&;,"'`]+))""")
@@ -28,10 +28,14 @@ _STRUCTURAL_VALUES = frozenset({"", "null", "~", "true", "false", "{}", "[]", "{
 
 def _redact_json_quoted_kv(match: re.Match[str]) -> str:
     """Redact quoted JSON key-value pairs whose key is sensitive."""
-    key_quote, key, sep, val_quote, raw_value = match.groups()
-    if not raw_value or not is_sensitive_field_name(key):
+    key_quote, key, sep, double_quoted, single_quoted = match.groups()
+    if not is_sensitive_field_name(key):
         return match.group(0)
-    return f"{key_quote}{key}{key_quote}{sep}{val_quote}{REDACTED_VALUE}{val_quote}"
+    if double_quoted is not None:
+        return f'{key_quote}{key}{key_quote}{sep}"{REDACTED_VALUE}"' if double_quoted else match.group(0)
+    if single_quoted:
+        return f"{key_quote}{key}{key_quote}{sep}'{REDACTED_VALUE}'"
+    return match.group(0)
 
 
 def _redact_json_scalar_kv(match: re.Match[str]) -> str:

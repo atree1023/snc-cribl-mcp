@@ -27,7 +27,7 @@ from snc_cribl_mcp.operations import config_manifest as manifest_ops
 from snc_cribl_mcp.operations import leader_git
 from snc_cribl_mcp.operations import version_control as vc
 from snc_cribl_mcp.operations.common import MAX_ERROR_MESSAGE_CHARS, build_bounded_error_payload
-from snc_cribl_mcp.operations.git_diff import MAX_DIFF_BYTES
+from snc_cribl_mcp.operations.git_diff import MAX_DIFF_BYTES, bounded_diff
 from snc_cribl_mcp.operations.manifest_state import ManifestStateStore
 
 
@@ -3390,3 +3390,18 @@ async def test_leader_git_diff_allows_non_sensitive_files_and_redacts_incidental
     assert result["diff_sha256"] == expected_sha
     lines = [line["content"] for line in result["diff"]["items"][0]["diffJson"][0]["blocks"][0]["lines"]]
     assert lines == ["+default:", "+  configVersion: abc1234", "+  authToken: [REDACTED]"]
+
+
+def test_bounded_diff_json_quoted_redaction_avoids_backtracking_and_handles_escapes() -> None:
+    """Quoted JSON redaction stays linear on unclosed escaped strings and redacts escaped quotes."""
+    unclosed_escaped = '+  "secret": "' + "\\a" * 500
+    escaped_double = '+  "apiKey": "before\\"CANARY_ESC_1\\"after", "host": "keep.example.test"'
+    escaped_single = "+  'password': 'before\\'CANARY_ESC_2\\'after', 'secret': ''"
+    raw_files = [_diff_file_with_lines("local/cribl/outputs.yml", [unclosed_escaped, escaped_double, escaped_single])]
+
+    diff, _ = bounded_diff(raw_files, line_limit=10, line_offset=0)
+    returned = [line["content"] for line in diff["items"][0]["diffJson"][0]["blocks"][0]["lines"]]
+
+    assert returned[0] == unclosed_escaped
+    assert returned[1] == '+  "apiKey": "[REDACTED]", "host": "keep.example.test"'
+    assert returned[2] == "+  'password': '[REDACTED]', 'secret': ''"
