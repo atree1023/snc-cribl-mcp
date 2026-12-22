@@ -1,18 +1,24 @@
-"""Tools package for MCP server.
+"""MCP tool registration package for the SNC Cribl MCP server.
 
-Contains MCP tool registration modules:
-- ``list_groups``: Enumerate worker groups and Edge fleets
-- ``leader_overview``: Summarize leader health, version, nodes, and runtime status
-- ``list_sources``: Enumerate configured sources per group
-- ``list_destinations``: Enumerate configured destinations per group
-- ``list_pipelines``: Enumerate configured pipelines per group
-- ``list_routes``: Enumerate configured routes per group
-- ``list_breakers``: Enumerate configured event breakers per group
-- ``list_lookups``: Enumerate configured lookups per group
-- ``list_variables``: Enumerate configured variables per group
-- ``sync_user``: Create or replicate local users
-- ``group_sync``: Replicate and validate whole groups/fleets
-- ``system_settings``: Replicate and validate global system settings
-- ``packs``: Manage installed Packs
-- ``common``: Shared utilities for tool registration
+This package contains FastMCP tool registration modules and shared helpers.
+Inspect sibling modules in ``src/snc_cribl_mcp/tools/`` for exact tool names,
+parameters, and schemas.
+
+Tool capability categories:
+- Leader overview and inventory reads (groups/fleets, sources, destinations,
+  pipelines, routes, event breakers, lookups, variables, and bounded config
+  object queries)
+- Edge provisioning (Edge fleet/subfleet creation and Leader fleet-mapping
+  ruleset replication)
+- Pack management (listing, inspecting, installing, uploading, upgrading, and
+  uninstalling Packs at Leader or group/fleet scope)
+- Cross-leader replication and semantic validation (individual resources,
+  whole worker groups/Edge fleets, local users, and global system settings)
+- Strict YAML manifest workflows (authoring, cleanup, multi-leader apply,
+  semantic validation, receipt preflight, and receipt-gated rollout)
+- Git version-control and deployment workflows (group/Leader status and diffs,
+  targeted or dependency-ordered commits and deployments, remote pushes, and
+  asynchronous job polling)
+- Shared tool utilities (registration factories, described parameter types, and
+  common sync/validation helpers)
 """
