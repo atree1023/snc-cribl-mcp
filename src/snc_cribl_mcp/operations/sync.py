@@ -44,6 +44,9 @@ from .resource_actions import (
 _MAX_DIFF_PATHS = 25
 _MAX_VALIDATE_RESPONSE_BYTES = 900_000
 _DEFAULT_COPY_CONCURRENCY = 5
+MAX_ITEM_PATTERN_LENGTH = 4096
+MAX_ITEM_PATTERN_TOKENS = 256
+MAX_ITEM_PATTERN_DEPTH = 32
 MAX_ITEM_REGEX_LENGTH = 256
 _REGEX_GUIDANCE = "Use item_pattern wildcards or simpler regex syntax."
 _ASCII_UPPER_MIN = 65
@@ -90,20 +93,20 @@ class ResolvedGroupSelector:
         }
 
 
-def _and_predicate(left: ItemPredicate, right: ItemPredicate) -> ItemPredicate:
-    """Return a predicate that requires both child predicates to match."""
+def _all_predicates(predicates: tuple[ItemPredicate, ...]) -> ItemPredicate:
+    """Return a predicate that requires every child predicate to match."""
 
     def _matches(item_id: str) -> bool:
-        return left(item_id) and right(item_id)
+        return all(predicate(item_id) for predicate in predicates)
 
     return _matches
 
 
-def _or_predicate(left: ItemPredicate, right: ItemPredicate) -> ItemPredicate:
-    """Return a predicate that requires either child predicate to match."""
+def _any_predicates(predicates: tuple[ItemPredicate, ...]) -> ItemPredicate:
+    """Return a predicate that requires at least one child predicate to match."""
 
     def _matches(item_id: str) -> bool:
-        return left(item_id) or right(item_id)
+        return any(predicate(item_id) for predicate in predicates)
 
     return _matches
 
@@ -384,13 +387,22 @@ def _regex_predicate(pattern: str, *, case_sensitive: bool, field_name: str) -> 
     return _matches
 
 
-def _selector_tokens(expression: str) -> list[str]:
+def _selector_tokens(expression: str, *, field_name: str = "item_pattern") -> list[str]:
     """Tokenize a wildcard boolean expression."""
+    if len(expression) > MAX_ITEM_PATTERN_LENGTH:
+        msg = f"{field_name} must be at most {MAX_ITEM_PATTERN_LENGTH} characters."
+        raise ValueError(msg)
     normalized = re.sub(r"\bbut\s+not\b", "and not", expression.strip(), flags=re.IGNORECASE)
     if not normalized:
-        msg = "item_pattern must not be blank."
+        msg = f"{field_name} must not be blank."
         raise ValueError(msg)
-    return [match.group(0) for match in _SELECTOR_TOKEN_RE.finditer(normalized)]
+    tokens: list[str] = []
+    for match in _SELECTOR_TOKEN_RE.finditer(normalized):
+        tokens.append(match.group(0))
+        if len(tokens) > MAX_ITEM_PATTERN_TOKENS:
+            msg = f"{field_name} must contain at most {MAX_ITEM_PATTERN_TOKENS} tokens."
+            raise ValueError(msg)
+    return tokens
 
 
 def _operator(token: str) -> str | None:
@@ -402,16 +414,18 @@ def _operator(token: str) -> str | None:
 class _WildcardExpressionParser:
     """Parse boolean wildcard expressions into predicates."""
 
-    def __init__(self, tokens: list[str], *, case_sensitive: bool) -> None:
+    def __init__(self, tokens: list[str], *, case_sensitive: bool, field_name: str = "item_pattern") -> None:
         self._tokens = tokens
         self._case_sensitive = case_sensitive
+        self._field_name = field_name
         self._index = 0
+        self._depth = 0
 
     def parse(self) -> ItemPredicate:
         """Parse all tokens into a predicate."""
         predicate = self._parse_or()
         if self._peek() is not None:
-            msg = f"Unexpected token '{self._peek()}' in item_pattern."
+            msg = f"Unexpected token '{self._peek()}' in {self._field_name}."
             raise ValueError(msg)
         return predicate
 
@@ -426,14 +440,16 @@ class _WildcardExpressionParser:
         return current
 
     def _parse_or(self) -> ItemPredicate:
-        predicate = self._parse_and()
+        predicates = [self._parse_and()]
         while self._peek() is not None and _operator(cast("str", self._peek())) == "or":
             self._pop()
-            predicate = _or_predicate(predicate, self._parse_and())
-        return predicate
+            predicates.append(self._parse_and())
+        if len(predicates) == 1:
+            return predicates[0]
+        return _any_predicates(tuple(predicates))
 
     def _parse_and(self) -> ItemPredicate:
-        predicate = self._parse_factor()
+        predicates = [self._parse_factor()]
         while self._peek() is not None:
             current = cast("str", self._peek())
             operator = _operator(current)
@@ -441,42 +457,69 @@ class _WildcardExpressionParser:
                 break
             if operator == "and":
                 self._pop()
-            predicate = _and_predicate(predicate, self._parse_factor())
-        return predicate
+            predicates.append(self._parse_factor())
+        if len(predicates) == 1:
+            return predicates[0]
+        return _all_predicates(tuple(predicates))
 
     def _parse_factor(self) -> ItemPredicate:
+        negate_count = 0
+        while self._peek() is not None and _operator(cast("str", self._peek())) == "not":
+            self._pop()
+            negate_count += 1
+            if self._depth + negate_count > MAX_ITEM_PATTERN_DEPTH:
+                msg = f"{self._field_name} exceeds maximum nesting depth of {MAX_ITEM_PATTERN_DEPTH}."
+                raise ValueError(msg)
+
+        self._depth += negate_count
+        try:
+            predicate = self._parse_primary()
+        finally:
+            self._depth -= negate_count
+        return _not_predicate(predicate) if negate_count % 2 == 1 else predicate
+
+    def _parse_primary(self) -> ItemPredicate:
         current = self._peek()
         if current is None:
-            msg = "item_pattern ended before a wildcard pattern was provided."
+            msg = f"{self._field_name} ended before a wildcard pattern was provided."
             raise ValueError(msg)
         operator = _operator(current)
-        if operator == "not":
-            self._pop()
-            return _not_predicate(self._parse_factor())
         if operator in {"and", "or"}:
-            msg = f"Unexpected operator '{current}' in item_pattern."
+            msg = f"Unexpected operator '{current}' in {self._field_name}."
             raise ValueError(msg)
         if current == "(":
             self._pop()
-            predicate = self._parse_or()
+            if self._depth >= MAX_ITEM_PATTERN_DEPTH:
+                msg = f"{self._field_name} exceeds maximum nesting depth of {MAX_ITEM_PATTERN_DEPTH}."
+                raise ValueError(msg)
+            self._depth += 1
+            try:
+                predicate = self._parse_or()
+            finally:
+                self._depth -= 1
             if self._peek() != ")":
-                msg = "item_pattern has an unmatched '('."
+                msg = f"{self._field_name} has an unmatched '('."
                 raise ValueError(msg)
             self._pop()
             return predicate
         if current == ")":
-            msg = "item_pattern has an unmatched ')'."
+            msg = f"{self._field_name} has an unmatched ')'."
             raise ValueError(msg)
         return _wildcard_predicate(self._pop(), case_sensitive=self._case_sensitive)
 
 
-def _wildcard_expression_predicate(expression: str, *, case_sensitive: bool) -> ItemPredicate:
+def _wildcard_expression_predicate(
+    expression: str,
+    *,
+    case_sensitive: bool,
+    field_name: str = "item_pattern",
+) -> ItemPredicate:
     """Compile a boolean wildcard selector expression."""
-    tokens = _selector_tokens(expression)
+    tokens = _selector_tokens(expression, field_name=field_name)
     if not tokens:
-        msg = "item_pattern must contain at least one wildcard pattern."
+        msg = f"{field_name} must contain at least one wildcard pattern."
         raise ValueError(msg)
-    return _WildcardExpressionParser(tokens, case_sensitive=case_sensitive).parse()
+    return _WildcardExpressionParser(tokens, case_sensitive=case_sensitive, field_name=field_name).parse()
 
 
 def _build_item_filter(
@@ -512,7 +555,9 @@ def _build_item_filter(
     }
 
     if item_pattern is not None:
-        include_predicates.append(_wildcard_expression_predicate(item_pattern, case_sensitive=case_sensitive))
+        include_predicates.append(
+            _wildcard_expression_predicate(item_pattern, case_sensitive=case_sensitive, field_name="item_pattern")
+        )
         details["mode"] = "filtered"
         details["item_pattern"] = item_pattern
     if item_regex is not None:
@@ -520,7 +565,13 @@ def _build_item_filter(
         details["mode"] = "filtered"
         details["item_regex"] = item_regex
     if exclude_item_pattern is not None:
-        exclude_predicates.append(_wildcard_expression_predicate(exclude_item_pattern, case_sensitive=case_sensitive))
+        exclude_predicates.append(
+            _wildcard_expression_predicate(
+                exclude_item_pattern,
+                case_sensitive=case_sensitive,
+                field_name="exclude_item_pattern",
+            )
+        )
         details["mode"] = "filtered"
         details["exclude_item_pattern"] = exclude_item_pattern
     if exclude_item_regex is not None:

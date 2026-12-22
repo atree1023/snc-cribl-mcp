@@ -14,13 +14,16 @@ import pytest
 from cribl_control_plane.errors import CriblControlPlaneError
 from cribl_control_plane.models.productscore import ProductsCore
 from cribl_control_plane.models.security import Security
+from fastmcp import Client
+from fastmcp.exceptions import ToolError
 from pydantic import TypeAdapter, ValidationError
 
 import snc_cribl_mcp.operations.resource_actions as resource_actions_module
 import snc_cribl_mcp.operations.sync as sync_module
 from snc_cribl_mcp.client.cribl_client import ResolvedControlPlane, resolve_optional_security
 from snc_cribl_mcp.operations.common import match_groups, normalize_group_text, select_group_match
-from snc_cribl_mcp.tools.params import ExcludeItemRegex, ItemRegex
+from snc_cribl_mcp.server import app as mcp_app
+from snc_cribl_mcp.tools.params import ExcludeItemPattern, ExcludeItemRegex, ItemPattern, ItemRegex
 
 
 def _resolved(name: str) -> SimpleNamespace:
@@ -2061,3 +2064,164 @@ async def test_validate_resource_sync_rejects_backtracking_regex_without_stallin
     elapsed = time.perf_counter() - started
 
     assert elapsed < 0.2
+
+
+def test_wildcard_expression_valid_nested_precedence_and_negation_parity() -> None:
+    """Valid nested wildcard expressions should preserve precedence, parity, and case sensitivity."""
+    predicate, _ = sync_module._build_item_filter(
+        item_id=None,
+        item_pattern="(oodp-* or edge-*) and not (oodp-test-* or edge-tmp-*) and not not *prod*",
+        item_regex=None,
+        exclude_item_pattern="not not *-legacy",
+        exclude_item_regex=None,
+        case_sensitive=False,
+    )
+
+    assert predicate("OODP-prod-1")
+    assert predicate("edge-prod-2")
+    assert not predicate("oodp-test-prod-1")
+    assert not predicate("edge-tmp-prod-2")
+    assert not predicate("oodp-stage-1")
+    assert not predicate("oodp-prod-legacy")
+
+    # Precedence: not > and > or, plus triple negation parity and case sensitivity.
+    case_pred, _ = sync_module._build_item_filter(
+        item_id=None,
+        item_pattern="alpha-* or beta-* and not not not beta-drop-*",
+        item_regex=None,
+        exclude_item_pattern=None,
+        exclude_item_regex=None,
+        case_sensitive=True,
+    )
+    assert case_pred("alpha-1")
+    assert not case_pred("ALPHA-1")
+    assert case_pred("beta-keep")
+    assert not case_pred("beta-drop-1")
+
+    # Boundary: exact MAX_ITEM_PATTERN_DEPTH parentheses and chained not operators are accepted.
+    max_depth = sync_module.MAX_ITEM_PATTERN_DEPTH
+    deep_parens = "(" * max_depth + "a*" + ")" * max_depth
+    deep_parens_pred = sync_module._wildcard_expression_predicate(deep_parens, case_sensitive=False)
+    assert deep_parens_pred("alpha")
+    assert not deep_parens_pred("beta")
+
+    even_nots = "not " * max_depth + "a*"
+    even_nots_pred = sync_module._wildcard_expression_predicate(even_nots, case_sensitive=False)
+    assert even_nots_pred("alpha")
+    assert not even_nots_pred("beta")
+
+    odd_nots = "not " * (max_depth - 1) + "a*"
+    odd_nots_pred = sync_module._wildcard_expression_predicate(odd_nots, case_sensitive=False)
+    assert not odd_nots_pred("alpha")
+    assert odd_nots_pred("beta")
+
+
+@pytest.mark.parametrize("field_name", ["item_pattern", "exclude_item_pattern"])
+def test_wildcard_expression_rejects_oversized_length_tokens_and_depth(field_name: str) -> None:
+    """Both item_pattern and exclude_item_pattern must enforce length, token, and nesting bounds."""
+    max_len = sync_module.MAX_ITEM_PATTERN_LENGTH
+    max_tokens = sync_module.MAX_ITEM_PATTERN_TOKENS
+    max_depth = sync_module.MAX_ITEM_PATTERN_DEPTH
+
+    def _call(expr: str) -> None:
+        sync_module._build_item_filter(
+            item_id=None,
+            item_pattern=expr if field_name == "item_pattern" else None,
+            item_regex=None,
+            exclude_item_pattern=expr if field_name == "exclude_item_pattern" else None,
+            exclude_item_regex=None,
+            case_sensitive=False,
+        )
+
+    # Exact max length succeeds; max_len + 1 fails without echoing the huge expression.
+    _call("a" * max_len)
+    oversized = "a" * (max_len + 1)
+    with pytest.raises(ValueError, match=rf"{field_name} must be at most {max_len} characters\.") as len_exc:
+        _call(oversized)
+    assert oversized not in str(len_exc.value)
+
+    # Exact max tokens succeeds; max_tokens + 1 fails.
+    exact_tokens_expr = " ".join(["a"] * max_tokens)
+    _call(exact_tokens_expr)
+    too_many_tokens = " ".join(["a"] * (max_tokens + 1))
+    with pytest.raises(ValueError, match=rf"{field_name} must contain at most {max_tokens} tokens\.") as tok_exc:
+        _call(too_many_tokens)
+    assert too_many_tokens not in str(tok_exc.value)
+
+    # Nesting depth > max_depth via parentheses (within token limit) fails with depth error.
+    too_deep_parens = "(" * (max_depth + 1) + "a" + ")" * (max_depth + 1)
+    with pytest.raises(ValueError, match=rf"{field_name} exceeds maximum nesting depth of {max_depth}\."):
+        _call(too_deep_parens)
+
+    # 350 nested parentheses rejects cleanly without RecursionError.
+    with pytest.raises(ValueError, match=field_name):
+        _call("(" * 350 + "a" + ")" * 350)
+
+    # Nesting depth > max_depth via chained `not` (within token limit) fails with depth error.
+    too_many_nots = "not " * (max_depth + 1) + "a"
+    with pytest.raises(ValueError, match=rf"{field_name} exceeds maximum nesting depth of {max_depth}\."):
+        _call(too_many_nots)
+
+    # 1,000 chained `not` operators rejects cleanly without RecursionError.
+    with pytest.raises(ValueError, match=field_name):
+        _call("not " * 1000 + "a")
+
+    # 1,000 flat `and` terms rejects cleanly without RecursionError.
+    with pytest.raises(ValueError, match=field_name):
+        _call(" and ".join(["a"] * 1000))
+
+
+def test_wildcard_parser_flattens_long_and_or_chains_and_iterates_not_without_recursion_error() -> None:
+    """Flattened combinators should evaluate 1,000 flat and/or terms in O(1) stack depth."""
+    and_tokens = ["a"]
+    for _ in range(999):
+        and_tokens.extend(["and", "a"])
+    and_predicate = sync_module._WildcardExpressionParser(and_tokens, case_sensitive=False).parse()
+    assert and_predicate("a")
+    assert not and_predicate("b")
+
+    or_tokens = ["b"]
+    for _ in range(998):
+        or_tokens.extend(["or", "b"])
+    or_tokens.extend(["or", "a"])
+    or_predicate = sync_module._WildcardExpressionParser(or_tokens, case_sensitive=False).parse()
+    assert or_predicate("a")
+    assert not or_predicate("c")
+
+    # Even when invoked directly with 1,000 `not` tokens, parser fails fast on depth without recursing.
+    not_tokens = ["not"] * 1000 + ["a"]
+    with pytest.raises(ValueError, match="maximum nesting depth"):
+        sync_module._WildcardExpressionParser(not_tokens, case_sensitive=False).parse()
+
+
+def test_wildcard_tool_param_types_enforce_max_length() -> None:
+    """ItemPattern and ExcludeItemPattern should enforce MAX_ITEM_PATTERN_LENGTH at schema validation."""
+    max_len = sync_module.MAX_ITEM_PATTERN_LENGTH
+    for param_type in (ItemPattern, ExcludeItemPattern):
+        adapter = TypeAdapter(param_type)
+        assert adapter.validate_python(None) is None
+        assert adapter.validate_python("a" * max_len) == "a" * max_len
+        with pytest.raises(ValidationError, match=f"at most {max_len} characters"):
+            adapter.validate_python("a" * (max_len + 1))
+
+
+async def test_mcp_validate_resource_sync_rejects_deeply_nested_item_pattern_without_recursion_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """FastMCP validate_resource_sync should reject 350 nested parentheses cleanly before connecting."""
+    connect_mock = AsyncMock(side_effect=AssertionError("connect_server_pair should not be called"))
+    monkeypatch.setattr(sync_module, "connect_server_pair", connect_mock)
+
+    async with Client(mcp_app) as client:
+        with pytest.raises(ToolError, match="item_pattern"):
+            await client.call_tool(
+                "validate_resource_sync",
+                {
+                    "resource_kind": "groups",
+                    "source_server": "src-dummy",
+                    "target_server": "dst-dummy",
+                    "item_pattern": "(" * 350 + "a" + ")" * 350,
+                },
+            )
+
+    connect_mock.assert_not_called()
