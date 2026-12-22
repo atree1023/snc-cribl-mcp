@@ -5,7 +5,9 @@ from typing import Any
 import pytest
 
 import snc_cribl_mcp.operations.semantic_diff as semantic_diff_module
+from snc_cribl_mcp.operations import sync
 from snc_cribl_mcp.operations.config_objects import ConfigObjectKind
+from snc_cribl_mcp.operations.redaction import REDACTED_VALUE
 from snc_cribl_mcp.operations.semantic_diff import compare_config_objects, semantic_validation_from_sync_result
 
 
@@ -255,6 +257,46 @@ def test_semantic_validation_from_sync_result_handles_items_without_payloads() -
         "volatile_differences": [],
         "warnings": ["Source and target payloads were not available for semantic comparison."],
     }
+
+
+@pytest.mark.parametrize("limit", [12_000, 1000])
+def test_masked_change_beyond_strict_preview_survives_response_limits(monkeypatch: pytest.MonkeyPatch, limit: int) -> None:
+    """A late hidden change must survive both the strict path limit and omission of large payloads."""
+    source = {"id": "input", "hosts": [str(i) for i in range(120)], "tls": {"password": "before"}, "body": "x" * 20_000}
+    target = {**source, "hosts": [str(i + 1) for i in range(120)], "tls": {"password": "after"}}
+    row = sync._compare_items("sources", "input", source, target, include_payloads="different")
+    assert "tls.password" not in row["differing_paths"]
+    assert row["source"]["tls"]["password"] == row["target"]["tls"]["password"] == REDACTED_VALUE
+    monkeypatch.setattr(sync, "_MAX_VALIDATE_RESPONSE_BYTES", limit)
+    limited = sync._apply_validate_response_limit({"in_sync": False, "items": [row]})
+    assert "source" not in limited["items"][0]
+    assert "target" not in limited["items"][0]
+    result = semantic_validation_from_sync_result("sources", limited)
+    assert result["semantic_evaluation_complete"] is True
+    assert result["semantic_in_sync"] is False
+    item = result["items"][0]
+    assert item["difference_counts"] == {"functional": 1, "identity": 120, "volatile": 0}
+    if limit == 1000:
+        assert item["functional_differences"] == item["identity_differences"] == []
+    else:
+        assert item["functional_differences"] == [{"path": "tls.password", "reason": "functional configuration"}]
+    assert item["differences_truncated"] is True
+
+
+def test_masked_strict_payloads_alone_cannot_prove_semantic_equivalence() -> None:
+    """Without a canonical comparison, a redacted strict result cannot establish equivalence."""
+    row = sync._compare_items(
+        "destinations",
+        "output",
+        {"id": "output", "host": "one", "auth": {"disabled": True}},
+        {"id": "output", "host": "two", "auth": {"disabled": False}},
+        include_payloads=True,
+    )
+    assert "semantic_comparison" not in row
+    result = semantic_validation_from_sync_result("destinations", {"in_sync": False, "items": [row]})
+    assert result["semantic_in_sync"] is False
+    assert result["semantic_evaluation_complete"] is False
+    assert result["semantic_counts"]["not_evaluated"] == 1
 
 
 def test_semantic_validation_trusts_explicit_in_sync_result() -> None:

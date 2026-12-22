@@ -11,6 +11,8 @@ from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
 
+from ..config import default_state_database_path
+
 logger = logging.getLogger(__name__)
 
 _STATE_DIR_MODE = 0o700
@@ -22,14 +24,16 @@ def canonical_json(value: object) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
-def _chmod_if_needed(path: Path, mode: int) -> None:
-    """Enforce a POSIX mode on an existing path, tolerating unsupported filesystems."""
+def _chmod_if_needed(path: Path, *, directory: bool = False) -> None:
+    """Restrict only the intended file type, without following symbolic links."""
     if os.name != "posix":
         return
+    mode = _STATE_DIR_MODE if directory else _STATE_FILE_MODE
+    expected_type = stat.S_ISDIR if directory else stat.S_ISREG
     try:
-        current_mode = stat.S_IMODE(path.stat().st_mode)
-        if current_mode != mode:
-            path.chmod(mode)
+        current_mode = path.lstat().st_mode
+        if expected_type(current_mode) and stat.S_IMODE(current_mode) != mode:
+            path.chmod(mode, follow_symlinks=False)
     except (OSError, NotImplementedError) as exc:
         logger.warning("Could not enforce mode %o on %s: %s", mode, path, type(exc).__name__)
 
@@ -45,7 +49,7 @@ def _ensure_private_file(path: Path) -> None:
         except (OSError, NotImplementedError) as exc:
             logger.warning("Could not pre-create %s with mode %o: %s", path, _STATE_FILE_MODE, type(exc).__name__)
             return
-    _chmod_if_needed(path, _STATE_FILE_MODE)
+    _chmod_if_needed(path)
 
 
 def _sqlite_sidecar_paths(database_path: Path) -> tuple[Path, Path, Path]:
@@ -67,6 +71,7 @@ class SqliteConnectionLifecycle:
     ) -> None:
         """Configure lazy SQLite connection management for a state store."""
         self._database_path = database_path
+        self._manage_directory = database_path == default_state_database_path()
         self._lock = lock
         self._memory_if_none = memory_if_none
         self._on_open = on_open
@@ -79,13 +84,14 @@ class SqliteConnectionLifecycle:
         return self._connection
 
     def enforce_permissions(self) -> None:
-        """Restrict the state directory to 0o700 and SQLite DB/WAL/SHM files to 0o600."""
+        """Restrict the app-owned directory and protect database files at any location."""
         if self._database_path is None or os.name != "posix":
             return
-        _chmod_if_needed(self._database_path.parent, _STATE_DIR_MODE)
+        if self._manage_directory:
+            _chmod_if_needed(self._database_path.parent, directory=True)
         for path in _sqlite_sidecar_paths(self._database_path):
             if path.exists():
-                _chmod_if_needed(path, _STATE_FILE_MODE)
+                _chmod_if_needed(path)
 
     def ensure(self) -> sqlite3.Connection | None:
         """Open and initialize the SQLite connection on first use, or return None when disabled."""
@@ -98,7 +104,8 @@ class SqliteConnectionLifecycle:
                 connection = sqlite3.connect(":memory:", check_same_thread=False)
             else:
                 self._database_path.parent.mkdir(parents=True, exist_ok=True, mode=_STATE_DIR_MODE)
-                _chmod_if_needed(self._database_path.parent, _STATE_DIR_MODE)
+                if self._manage_directory:
+                    _chmod_if_needed(self._database_path.parent, directory=True)
                 _ensure_private_file(self._database_path)
                 connection = sqlite3.connect(self._database_path, check_same_thread=False)
             connection.row_factory = sqlite3.Row

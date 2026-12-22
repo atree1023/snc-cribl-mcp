@@ -10,6 +10,7 @@ from typing import Any, cast
 from ..models.json_types import JsonValue
 from .common import join_path
 from .config_objects import ConfigObjectKind
+from .redaction import REDACTED_VALUE
 
 _MAX_DIFFERENCES = 100
 _IDENTITY_LEAVES = {
@@ -146,6 +147,15 @@ def compare_config_objects(
     }
 
 
+def _contains_redaction(value: JsonValue) -> bool:
+    """Recognize incomplete inputs when adapting a strict response without a canonical comparison."""
+    if isinstance(value, dict):
+        return any(_contains_redaction(child) for child in value.values())
+    if isinstance(value, list):
+        return any(_contains_redaction(child) for child in value)
+    return value == REDACTED_VALUE
+
+
 def _semantic_item_from_sync_item(kind: ConfigObjectKind, item: dict[str, Any]) -> dict[str, Any]:
     item_id = str(item.get("item_id", ""))
     if item.get("status") == "in_sync":
@@ -158,10 +168,13 @@ def _semantic_item_from_sync_item(kind: ConfigObjectKind, item: dict[str, Any]) 
             "volatile_differences": [],
         }
 
-    source = item.get("source")
-    target = item.get("target")
-    if isinstance(source, dict) and isinstance(target, dict):
-        comparison = compare_config_objects(kind, cast("dict[str, Any]", source), cast("dict[str, Any]", target))
+    comparison = item.get("semantic_comparison")
+    if comparison is None:
+        source = item.get("source")
+        target = item.get("target")
+        if isinstance(source, dict) and isinstance(target, dict) and not _contains_redaction([source, target]):
+            comparison = compare_config_objects(kind, cast("dict[str, Any]", source), cast("dict[str, Any]", target))
+    if comparison is not None:
         return {
             "item_id": item_id,
             "sync_status": item.get("status"),

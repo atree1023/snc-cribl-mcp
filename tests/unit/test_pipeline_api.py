@@ -187,6 +187,19 @@ async def test_pipeline_http_failure_preserves_status(config: CriblConfig, httpx
     assert error.value.status_code == 404
 
 
+async def test_pipeline_followup_404_cannot_discard_earlier_pages(
+    config: CriblConfig, pipeline: dict[str, Any], httpx_mock: HTTPXMock
+) -> None:
+    """Collectors can treat an unavailable endpoint as empty only before receiving any rows."""
+    httpx_mock.add_response(
+        url=f"{SCOPED}?offset=0&limit={DEFAULT_PAGE_LIMIT}", json={"count": 1, "items": [pipeline], "totalCount": 2}
+    )
+    httpx_mock.add_response(url=f"{SCOPED}?offset=1&limit={DEFAULT_PAGE_LIMIT}", status_code=404)
+    async with create_control_plane(config, security=Security(bearer_auth="test-token")) as client:
+        with pytest.raises(RuntimeError, match="pagination failed with HTTP 404"):
+            await request_pipelines(client, collection_url=SCOPED, timeout_ms=1000)
+
+
 async def test_pipeline_item_id_is_url_encoded(config: CriblConfig, httpx_mock: HTTPXMock) -> None:
     """Valid pipeline IDs with reserved characters such as spaces or @ are percent-encoded."""
     httpx_mock.add_response(url=f"{SCOPED}/my%20pipeline%401.0", json={"count": 0, "items": []})
@@ -257,4 +270,32 @@ async def test_pipeline_pagination_rejects_missing_id_even_with_total_count(conf
     )
     async with create_control_plane(config, security=Security(bearer_auth="test-token")) as client:
         with pytest.raises(RuntimeError, match="missing or repeated ID"):
+            await request_pipelines(client, collection_url=SCOPED, timeout_ms=1000)
+
+
+@pytest.mark.parametrize("scope", [SCOPED, f"{BASE}/m/fleet/p/example/pipelines"])
+async def test_pipeline_total_takes_precedence_over_short_pages(
+    config: CriblConfig, pipeline: dict[str, Any], httpx_mock: HTTPXMock, scope: str
+) -> None:
+    """Regular and Pack pipeline reads must exhaust an advertised total despite a short first page."""
+    rows = [pipeline, {**pipeline, "id": "last"}]
+    for offset, item in enumerate(rows):
+        httpx_mock.add_response(
+            url=f"{scope}?offset={offset}&limit={DEFAULT_PAGE_LIMIT}",
+            json={"count": 1, "items": [item], "offset": offset, "limit": DEFAULT_PAGE_LIMIT, "totalCount": len(rows)},
+        )
+    async with create_control_plane(config, security=Security(bearer_auth="test-token")) as client:
+        result = await request_pipelines(client, collection_url=scope, timeout_ms=1000)
+    assert [entry.root for entry in result.items] == rows
+    assert result.count == len(rows)
+
+
+@pytest.mark.parametrize("total", [1, -1])
+async def test_empty_pipeline_page_must_agree_with_total(config: CriblConfig, httpx_mock: HTTPXMock, total: int) -> None:
+    """Only a zero or unknown total is consistent with an empty first page."""
+    httpx_mock.add_response(
+        url=f"{SCOPED}?offset=0&limit={DEFAULT_PAGE_LIMIT}", json={"count": 0, "items": [], "totalCount": total}
+    )
+    async with create_control_plane(config, security=Security(bearer_auth="test-token")) as client:
+        with pytest.raises(RuntimeError, match="pagination"):
             await request_pipelines(client, collection_url=SCOPED, timeout_ms=1000)

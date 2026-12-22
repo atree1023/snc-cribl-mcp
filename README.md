@@ -175,7 +175,7 @@ environment variables and may only be loaded from the configured root.
 
 ### Local State Permissions, Redaction, and Retention
 
-- **Owner-only permissions:** On POSIX hosts (Linux and macOS), `.snc-cribl-mcp` is created and enforced at mode `0o700`, and `state.sqlite3` together with its `-wal` and `-shm` sidecar files are restricted to mode `0o600`.
+- **SQLite permissions** on POSIX hosts (Linux and macOS) are `0o600` for the database and its `-wal` and `-shm` sidecars. The server keeps its default `.snc-cribl-mcp` directory at `0o700` and uses that mode when creating a directory for `SNC_CRIBL_STATE_DATABASE`. Existing custom directories and directories reached through a symlink retain their permissions.
 - **Persisted error redaction:** Upstream error payloads (bearer tokens, authorization headers, secret/password/token key-value pairs, embedded URL credentials, and raw HTTP response bodies) are redacted before writing to `manifest_plans`, `manifest_receipts`, `config_jobs`, and `config_job_target_details`, and are also sanitized on reload when restoring legacy rows across restarts.
 - **Retention and optional purge controls:** Terminal deployment jobs (`config_jobs` and `config_job_target_details`) are automatically pruned once the bounded history limit (100 jobs) is exceeded. Manifest plans (`manifest_plans`) and apply receipts (`manifest_receipts`) remain on disk to support drift verification and commit/deploy workflows. To purge older rows or reclaim disk space, stop the MCP server and either delete `.snc-cribl-mcp/state.sqlite3*` for a clean reset or prune by timestamp:
 
@@ -344,14 +344,16 @@ Uninstalls an installed Pack by Pack ID.
 
 Queries supported config objects through one bounded read tool: groups, sources, destinations, pipelines, routes, breakers, lookups, and variables.
 
+- **Upstream pagination** for regular sources, destinations and pipelines follows Cribl's `totalCount` even when a page is short. A stalled read or inconsistent offset or total fails the collection. Copy plans report failed target inspections so a partial list cannot turn an existing object into a proposed create.
 - **Returns:** Compact summaries by default, including product, group, ID, type, enabled state, optional dependency references, truncation state, and a cursor for follow-up calls. Use `detail="full"` with filters such as `selector`, `product`, and `group_id` to retrieve selected payloads without flooding the MCP response. `product` and `group_id` also narrow what is read from Cribl: a `group_id` query reads only that group or fleet, while `selector`, `cursor`, and `limit` narrow only the response. `selector` is case-insensitive; values containing `*`, `?`, or character classes use shell-style wildcard matching, while other values use substring matching.
 
 #### `validate_config_objects`
 
 Semantically compares groups, sources, destinations, pipelines, routes, breakers, lookups, or variables between two configured leaders.
 
+- **Sensitive fields** are compared before redaction. For example, a change to `auth.disabled` is functional drift even though both `auth` blocks are masked in strict validation payloads. Semantic results include paths and classifications without the field values.
 - **Large comparisons** classify every difference in each available pair. `difference_counts` contains the full totals. The preview prioritizes functional changes and shows up to 100 examples per object. `differences_truncated` indicates more examples exist.
-- **Completeness** is reported separately in `semantic_evaluation_complete`. If a response limit removed comparison payloads, check `semantic_counts.not_evaluated` and retry with a smaller selection.
+- **Completeness** is reported separately in `semantic_evaluation_complete`. Removing payloads or examples to fit the response limit preserves the classification and counts for each evaluated pair. If evaluation is incomplete, check `omitted_item_count` and `semantic_counts.not_evaluated` and retry with a smaller selection.
 - **Returns:** Functional validation results that classify differences as blocking functional drift, non-blocking environment identity differences, or volatile metadata differences. Hostnames, endpoint server lists, generated IDs, credential references, and timestamps are reported but do not count as functional drift.
 - **Subset matching:** Use `item_pattern`, `item_regex`, `exclude_item_pattern`, `exclude_item_regex`, and `case_sensitive` to validate selected config IDs without first listing every object.
 

@@ -40,6 +40,7 @@ from .resource_actions import (
     list_resource,
     update_resource,
 )
+from .semantic_diff import compare_config_objects
 
 _MAX_DIFF_PATHS = 25
 _MAX_VALIDATE_RESPONSE_BYTES = 900_000
@@ -794,6 +795,10 @@ def _compare_items(
         "status": "in_sync" if not differing_paths else "different",
         "differing_paths": differing_paths,
     }
+    # The internal diff-only mode feeds validate_config_objects. A redacted
+    # container (e.g. auth) can hide functional changes in its children.
+    if include_payloads == "different" and differing_paths and kind != "raw":
+        result["semantic_comparison"] = compare_config_objects(kind, source_payload, target_payload)
     if include_payloads is True or (include_payloads == "different" and differing_paths):
         result["source"] = redact_sensitive_values(source_payload)
         result["target"] = redact_sensitive_values(target_payload)
@@ -815,6 +820,22 @@ def _strip_validation_payloads(item: dict[str, Any]) -> dict[str, Any]:
 
 def _summarize_validation_item(item: dict[str, Any]) -> dict[str, Any]:
     """Project a validation item into its smallest useful summary shape."""
+    if "semantic_comparison" in item:
+        comparison = item["semantic_comparison"]
+        # The example paths can be large. Keep the decision and complete
+        # counts even after dropping both payloads and the path previews.
+        return {
+            "item_id": item["item_id"],
+            "status": item["status"],
+            "semantic_comparison": {
+                "status": comparison["status"],
+                "difference_counts": comparison["difference_counts"],
+                "differences_truncated": True,
+                "functional_differences": [],
+                "identity_differences": [],
+                "volatile_differences": [],
+            },
+        }
     return {
         "item_id": item["item_id"],
         "status": item["status"],
