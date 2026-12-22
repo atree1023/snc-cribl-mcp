@@ -31,10 +31,16 @@ from cribl_control_plane.errors import CriblControlPlaneError, ResponseValidatio
 from cribl_control_plane.models.productscore import ProductsCore
 from cribl_control_plane.models.security import Security
 from fastmcp import Context
+from pydantic import ValidationError
 
 from ..client.cribl_client import ResolvedControlPlane, resolve_security, sdk_http_client
-from .redaction import sanitize_exception_message
-from .validation_errors import SDKValidationError, report_response_validation_error
+from .redaction import redact_sensitive_text
+from .redaction import sanitize_exception_message as sanitize_persisted_exception_message
+from .validation_errors import (
+    SDKValidationError,
+    report_response_validation_error,
+    sanitize_exception_message,
+)
 
 logger = logging.getLogger("snc_cribl_mcp.operations.common")
 
@@ -144,24 +150,30 @@ def serialize_model(obj: object) -> dict[str, Any]:
 
 
 def exception_detail(exc: BaseException) -> str:
-    """Return a non-empty, operator-facing exception description.
+    """Return a non-empty, sanitized, operator-facing exception description.
 
-    Some transport exceptions intentionally have an empty string representation.
-    Preserve useful messages when present and otherwise report the concrete error
-    type so network failures never collapse into a blank MCP error.
+    Delegates to ``sanitize_exception_message`` so SDK validation errors,
+    upstream HTTP bodies, and transport exceptions never expose raw secrets
+    or collapse into a blank MCP error.
     """
-    message = str(exc).strip()
-    return message or type(exc).__name__
+    return sanitize_exception_message(exc)
 
 
 def build_bounded_error_payload(exc: Exception) -> dict[str, Any]:
     """Return a bounded, sanitized structured error payload with optional status code."""
-    message = sanitize_exception_message(exc)
+    if isinstance(exc, (ResponseValidationError, ValidationError)):
+        # Request 4 extra characters so the ellipsis added by sanitize_exception_message
+        # falls past MAX_ERROR_MESSAGE_CHARS when slicing the bounded message.
+        sanitized = redact_sensitive_text(sanitize_exception_message(exc, max_length=MAX_ERROR_MESSAGE_CHARS + 4))
+    else:
+        sanitized = sanitize_persisted_exception_message(exc)
+    truncated = len(sanitized) > MAX_ERROR_MESSAGE_CHARS
+    message = sanitized[:MAX_ERROR_MESSAGE_CHARS] if truncated else sanitized
     payload: dict[str, Any] = {
         "type": type(exc).__name__,
-        "message": message[:MAX_ERROR_MESSAGE_CHARS],
+        "message": message,
     }
-    if len(message) > MAX_ERROR_MESSAGE_CHARS:
+    if truncated:
         payload["message_truncated"] = True
     for status_code in (
         getattr(exc, "status_code", None),

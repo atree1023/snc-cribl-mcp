@@ -596,11 +596,8 @@ async def _bounded_map(
         try:
             result = await operation(value)
         except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception] - aggregate operations preserve partial target results
-            body = {
-                "server": value,
-                "blocked_reasons": [sanitize_exception_message(exc)],
-                "error": build_bounded_error_payload(exc),
-            }
+            error = build_bounded_error_payload(exc)
+            body = {"server": value, "blocked_reasons": [error["message"]], "error": error}
             result = {**body, "target_plan_sha256": canonical_json_digest(body)}
         if progress_callback is not None:
             await progress_callback("completed", value, result)
