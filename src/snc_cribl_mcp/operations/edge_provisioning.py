@@ -11,7 +11,7 @@ from ..client.cribl_client import ResolvedControlPlane, connect_to_server
 from ..models.edge_fleet import EdgeFleet, ordered_fleets
 from ..models.json_types import canonical_json_digest
 from .common import HTTP_NOT_FOUND, encode_path_segment, request_resolved_json
-from .resource_actions import create_resource
+from .resource_actions import create_resource, get_resource
 from .version_control import (
     _GROUP_GIT_FIELDS,
     GroupTarget,
@@ -263,10 +263,22 @@ async def provision_preflight(
     return inventory, blocked, guard
 
 
-async def write_leader_item(resolved: ResolvedControlPlane, kind: str, item: dict[str, Any], *, overwrite: bool = True) -> str:
+async def write_leader_item(
+    resolved: ResolvedControlPlane,
+    kind: str,
+    item: dict[str, Any],
+    *,
+    overwrite: bool = True,
+    fleet_index: dict[str, dict[str, Any]] | None = None,
+) -> str:
     """Apply and verify a reviewed creation or mapping update."""
     if kind == "fleets":
-        target = next((entry for entry in await fleet_inventory(resolved) if entry["id"] == item["id"]), None)
+        fleet_id = str(item["id"])
+        target = (
+            fleet_index.get(fleet_id)
+            if fleet_index is not None
+            else next((entry for entry in await fleet_inventory(resolved) if entry["id"] == fleet_id), None)
+        )
         if target is not None:
             if not leader_item_matches(kind, item, target):
                 msg = f"Fleet '{item['id']}' already exists with different settings."
@@ -275,7 +287,13 @@ async def write_leader_item(resolved: ResolvedControlPlane, kind: str, item: dic
         await create_resource(
             resolved.client, "groups", item=item, product=ProductsCore.EDGE, timeout_ms=resolved.config.timeout_ms
         )
-        persisted = next((entry for entry in await fleet_inventory(resolved) if entry["id"] == item["id"]), None)
+        persisted = await get_resource(
+            resolved.client,
+            "groups",
+            item_id=fleet_id,
+            product=ProductsCore.EDGE,
+            timeout_ms=resolved.config.timeout_ms,
+        )
         action = "created"
     else:
         target = await read_mapping(resolved, str(item["id"]))
@@ -301,6 +319,8 @@ async def write_leader_item(resolved: ResolvedControlPlane, kind: str, item: dic
     if not leader_item_matches(kind, item, persisted):
         msg = "Post-write validation did not match the reviewed Edge configuration."
         raise RuntimeError(msg)
+    if kind == "fleets" and fleet_index is not None and persisted is not None:
+        fleet_index[str(item["id"])] = persisted
     return action
 
 
@@ -361,7 +381,8 @@ async def _provision(
                 },
             }
         _validate_execution_plan(plan, expected_plan_sha256)
-        result = await write_leader_item(resolved, kind, item, overwrite=overwrite)
+        fleet_index = {str(entry["id"]): entry for entry in inventory} if fleet else None
+        result = await write_leader_item(resolved, kind, item, overwrite=overwrite, fleet_index=fleet_index)
         return {
             "status": result,
             "dry_run": False,

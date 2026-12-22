@@ -951,3 +951,349 @@ async def test_commit_deploy_planning_skips_hash_check_and_deduplicates_reasons_
     ]
     assert plan["targets"][0]["inner_plan_sha256"] == "inner-a"
     assert plan["targets"][0]["blocked_reasons"] == ["shared-reason", "drift-reason", "inner-reason"]
+
+
+@pytest.mark.parametrize("overwrite", [True, False])
+async def test_write_target_skips_readback_for_noop_and_skipped_existing_only(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    overwrite: bool,
+) -> None:
+    """Unchanged noop/skipped_existing items skip post-write readbacks while mutations keep readback validation."""
+    manifest = ConfigManifest.model_construct(
+        schema_=1,
+        wave="readback",
+        source=ManifestSource.model_construct(server="golden.oak", product="edge"),
+        content=[
+            ManifestContent.model_construct(group="fleet", kind="destinations", items=["same", "changed", "missing"]),
+            ManifestContent.model_construct(group="fleet", kind="routes", items=["default"]),
+        ],
+        targets=["leader-a"],
+        options=ManifestOptions.model_construct(overwrite=overwrite, append_routes=True, concurrency=2, on_drift="skip"),
+    )
+    loaded = LoadedConfigManifest.model_construct(
+        manifest=manifest,
+        path=Path("/safe/readback.yaml"),
+        relative_path="readback.yaml",
+        file_sha256="file",
+        manifest_sha256="manifest",
+    )
+    snapshot = {
+        "groups": {"fleet": "fleet"},
+        "items": [
+            {
+                "group": "fleet",
+                "group_id": "fleet",
+                "kind": "destinations",
+                "item_id": "same",
+                "source_sha256": "same",
+                "item": {"id": "same", "type": "devnull"},
+            },
+            {
+                "group": "fleet",
+                "group_id": "fleet",
+                "kind": "destinations",
+                "item_id": "changed",
+                "source_sha256": "changed",
+                "item": {"id": "changed", "type": "devnull"},
+            },
+            {
+                "group": "fleet",
+                "group_id": "fleet",
+                "kind": "destinations",
+                "item_id": "missing",
+                "source_sha256": "missing",
+                "item": {"id": "missing", "type": "devnull"},
+            },
+            {
+                "group": "fleet",
+                "group_id": "fleet",
+                "kind": "routes",
+                "item_id": "default",
+                "source_sha256": "routes",
+                "item": {"id": "default", "routes": [{"id": "r1"}], "comments": [], "groups": {}},
+            },
+        ],
+        "snapshot_sha256": "snap",
+    }
+    store: dict[str, dict[str, Any]] = {
+        "same": {"id": "same", "type": "devnull"},
+        "changed": {"id": "changed", "type": "http"},
+        "default": {"id": "default", "routes": [], "comments": [], "groups": {}},
+    }
+    read_counts: dict[str, int] = {"same": 0, "changed": 0, "missing": 0, "default": 0}
+
+    @asynccontextmanager
+    async def _connect(server: str) -> AsyncGenerator[SimpleNamespace]:
+        yield SimpleNamespace(
+            server_name=server,
+            client=SimpleNamespace(),
+            config=SimpleNamespace(timeout_ms=1000),
+            get_security=AsyncMock(return_value=SimpleNamespace()),
+        )
+
+    async def _maybe_get(_target: object, _kind: str, *, item_id: str, **_kwargs: object) -> dict[str, Any] | None:
+        read_counts[item_id] += 1
+        return store.get(item_id)
+
+    async def _create(_client: object, _kind: str, *, item: dict[str, Any], **_kwargs: object) -> list[dict[str, Any]]:
+        store[str(item["id"])] = dict(item)
+        return [item]
+
+    async def _update(
+        _client: object, _kind: str, *, item_id: str, item: dict[str, Any], **_kwargs: object
+    ) -> list[dict[str, Any]]:
+        store[item_id] = dict(item)
+        return [item]
+
+    async def _append(
+        _client: object, _kind: str, *, item_id: str, item: dict[str, Any], **_kwargs: object
+    ) -> list[dict[str, Any]]:
+        store[item_id] = dict(item)
+        return [item]
+
+    monkeypatch.setattr(operations, "connect_to_server", _connect)
+    monkeypatch.setattr(operations, "_maybe_get_item", _maybe_get)
+    monkeypatch.setattr(operations, "create_resource", _create)
+    monkeypatch.setattr(operations, "update_resource", _update)
+    monkeypatch.setattr(operations, "append_resource", _append)
+    monkeypatch.setattr(
+        operations,
+        "collect_group_git_diff",
+        AsyncMock(return_value={"pending_diff_sha256": "diff", "summary": {"paths_sha256": "paths", "file_count": 1}}),
+    )
+
+    detail = await operations._write_target("leader-a", loaded=loaded, source_snapshot=snapshot)
+    assert detail["status"] == "applied"
+    if overwrite:
+        assert read_counts == {"same": 1, "changed": 2, "missing": 2, "default": 2}
+        assert detail["summary"] == {"created": 1, "updated": 1, "appended": 1, "noop": 1, "skipped": 0, "failed": 0}
+    else:
+        assert read_counts == {"same": 1, "changed": 1, "missing": 2, "default": 1}
+        assert detail["summary"] == {"created": 1, "updated": 0, "appended": 0, "noop": 3, "skipped": 0, "failed": 0}
+
+
+def _bounded_fixture_manifest() -> tuple[LoadedConfigManifest, list[str], list[str], list[str]]:
+    item_ids = [f"item-{idx:02d}" for idx in range(12)]
+    group_ids = [f"group-{idx:02d}" for idx in range(12)]
+    mapping_ids = [f"map-{idx:02d}" for idx in range(4)]
+    manifest = ConfigManifest.model_construct(
+        schema_=1,
+        wave="bounded",
+        source=ManifestSource.model_construct(server="golden.oak", product="edge"),
+        content=[
+            ManifestContent.model_construct(group=group_id, kind="destinations", items=[item_ids[idx]])
+            for idx, group_id in enumerate(group_ids)
+        ],
+        fleet_mappings=mapping_ids,
+        targets=["leader-a"],
+        options=ManifestOptions.model_construct(overwrite=True, append_routes=False, concurrency=2, on_drift="skip"),
+    )
+    loaded = LoadedConfigManifest.model_construct(
+        manifest=manifest,
+        path=Path("/safe/bounded.yaml"),
+        relative_path="bounded.yaml",
+        file_sha256="file",
+        manifest_sha256="manifest",
+    )
+    return loaded, item_ids, group_ids, mapping_ids
+
+
+def _concurrency_tracker() -> tuple[dict[str, int], Callable[[int], Awaitable[None]]]:
+    stats = {"active": 0, "peak": 0}
+
+    async def _enter(rank: int) -> None:
+        stats["active"] += 1
+        stats["peak"] = max(stats["peak"], stats["active"])
+        await asyncio.sleep(0.002 * ((12 - rank) % 4 + 1))
+
+    return stats, _enter
+
+
+@asynccontextmanager
+async def _stub_connect(server: str) -> AsyncGenerator[SimpleNamespace]:
+    yield SimpleNamespace(
+        server_name=server,
+        client=SimpleNamespace(),
+        config=SimpleNamespace(timeout_ms=1000),
+        get_security=AsyncMock(return_value=SimpleNamespace()),
+    )
+
+
+async def test_snapshot_plan_and_validation_bound_read_concurrency_in_order(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Source snapshot, target planning, and validation fan out reads up to cap while preserving exact item order."""
+    from snc_cribl_mcp.operations.version_control import GroupTarget  # ruff: ignore[import-outside-top-level]
+
+    cap = operations._DEFAULT_READ_CONCURRENCY
+    loaded, item_ids, group_ids, mapping_ids = _bounded_fixture_manifest()
+    product = operations._product(loaded.manifest)
+    inventory = [GroupTarget.from_payload(product, {"id": group_id}) for group_id in group_ids]
+    monkeypatch.setattr(operations, "connect_to_server", _stub_connect)
+    monkeypatch.setattr(operations, "_list_targets", AsyncMock(return_value=inventory))
+    monkeypatch.setattr(operations, "load_config_manifest", lambda _path: loaded)
+
+    src_stats, src_enter = _concurrency_tracker()
+
+    async def _get_src(_client: object, _kind: str, *, item_id: str, **_kwargs: object) -> dict[str, Any]:
+        await src_enter(int(item_id.split("-")[1]))
+        try:
+            return {"id": item_id, "type": "devnull"}
+        finally:
+            src_stats["active"] -= 1
+
+    async def _read_map(_resolved: object, ruleset_id: str) -> dict[str, Any]:
+        await src_enter(int(ruleset_id.split("-")[1]))
+        try:
+            return {"id": ruleset_id, "active": False, "conf": {"functions": []}}
+        finally:
+            src_stats["active"] -= 1
+
+    monkeypatch.setattr(operations, "get_resource", _get_src)
+    monkeypatch.setattr(operations.edge, "read_mapping", _read_map)
+    snapshot = await operations._source_snapshot(loaded)
+    assert 1 < src_stats["peak"] <= cap
+    assert [item["item_id"] for item in snapshot["items"]] == [*item_ids, *mapping_ids]
+
+    read_stats, read_enter = _concurrency_tracker()
+
+    async def _read_item(_target: object, snapshot_item: dict[str, Any], **_kwargs: object) -> dict[str, Any]:
+        await read_enter(int(str(snapshot_item["item_id"]).split("-")[1]))
+        try:
+            return cast("dict[str, Any]", snapshot_item["item"])
+        finally:
+            read_stats["active"] -= 1
+
+    monkeypatch.setattr(operations, "_read_snapshot_item", _read_item)
+    monkeypatch.setattr(operations, "_target_git_snapshot", AsyncMock(return_value=({"groups": {}}, [])))
+    monkeypatch.setattr(operations, "_provisioning_git_preflight", AsyncMock(return_value=(None, [])))
+    plan = await operations._target_replication_plan("leader-a", loaded=loaded, source_snapshot=snapshot)
+    assert 1 < read_stats["peak"] <= cap
+    assert [item["item_id"] for item in plan["items"]] == [*item_ids, *mapping_ids]
+
+    read_stats["active"] = read_stats["peak"] = 0
+    monkeypatch.setattr(operations, "_source_snapshot", AsyncMock(return_value=snapshot))
+    validated = await operations.validate_config_manifest("bounded.yaml", detail_scope="all")
+    assert 1 < read_stats["peak"] <= cap
+    assert [item["item_id"] for item in validated["targets"][0]["items"]] == [*item_ids, *mapping_ids]
+
+
+async def test_git_snapshot_and_manifest_status_bound_concurrency_in_order(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Git snapshot and manifest Git status bound concurrent per-group reads while preserving exact group order."""
+    from snc_cribl_mcp.operations.version_control import GroupTarget  # ruff: ignore[import-outside-top-level]
+
+    cap = operations._DEFAULT_READ_CONCURRENCY
+    loaded, _item_ids, group_ids, _mapping_ids = _bounded_fixture_manifest()
+    product = operations._product(loaded.manifest)
+    inventory = [GroupTarget.from_payload(product, {"id": group_id}) for group_id in group_ids]
+    monkeypatch.setattr(operations, "connect_to_server", _stub_connect)
+    monkeypatch.setattr(operations, "_list_targets", AsyncMock(return_value=inventory))
+    monkeypatch.setattr(operations, "load_config_manifest", lambda _path: loaded)
+
+    git_stats, git_enter = _concurrency_tracker()
+
+    async def _group_status(_resolved: object, target: GroupTarget) -> dict[str, Any]:
+        await git_enter(int(target.group_id.split("-")[1]))
+        try:
+            return {"clean": True, "behind": 0, "conflict_count": 0, "changed_paths_sha256": "clean", "local_changes": 0}
+        finally:
+            git_stats["active"] -= 1
+
+    async def _fetch_diff(_resolved: object, target: GroupTarget) -> dict[str, Any]:
+        await git_enter(int(target.group_id.split("-")[1]))
+        try:
+            return {"sha256": f"diff-{target.group_id}"}
+        finally:
+            git_stats["active"] -= 1
+
+    async def _global_status(_resolved: object) -> dict[str, Any]:
+        await git_enter(0)
+        try:
+            return {"clean": True, "behind": 0, "conflict_count": 0}
+        finally:
+            git_stats["active"] -= 1
+
+    monkeypatch.setattr(operations, "_group_status", _group_status)
+    monkeypatch.setattr(operations, "_fetch_diff", _fetch_diff)
+    monkeypatch.setattr(operations, "_global_status", _global_status)
+    async with _stub_connect("leader-a") as resolved_a:
+        git_state, git_blocked = await operations._target_git_snapshot(
+            cast("Any", resolved_a),
+            product=product,
+            groups={group_id: group_id for group_id in group_ids},
+        )
+    assert 1 < git_stats["peak"] <= cap
+    assert git_blocked == []
+    assert list(git_state["groups"]) == group_ids
+
+    git_stats["active"] = git_stats["peak"] = 0
+    status_report = await operations.collect_manifest_git_status("bounded.yaml")
+    assert 1 < git_stats["peak"] <= cap
+    assert [row["target"]["id"] for row in status_report["targets"][0]["targets"]] == group_ids
+
+
+async def test_receipt_diff_and_drift_reads_bound_concurrency_in_order(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Post-write receipt diff collection and receipt drift checks bound concurrent reads while preserving order."""
+    cap = operations._DEFAULT_READ_CONCURRENCY
+    loaded, item_ids, group_ids, mapping_ids = _bounded_fixture_manifest()
+    monkeypatch.setattr(operations, "connect_to_server", _stub_connect)
+
+    diff_stats, diff_enter = _concurrency_tracker()
+
+    async def _collect_diff(_server: str, *, group: str, **_kwargs: object) -> dict[str, Any]:
+        await diff_enter(int(group.split("-")[1]))
+        try:
+            return {"pending_diff_sha256": f"diff-{group}", "summary": {"paths_sha256": f"paths-{group}", "file_count": 0}}
+        finally:
+            diff_stats["active"] -= 1
+
+    monkeypatch.setattr(operations, "collect_group_git_diff", _collect_diff)
+    monkeypatch.setattr(
+        operations,
+        "_maybe_get_item",
+        AsyncMock(side_effect=lambda _t, _k, *, item_id, **_kw: {"id": item_id, "type": "devnull"}),
+    )
+    monkeypatch.setattr(operations.edge, "write_leader_item", AsyncMock(return_value="noop"))
+    monkeypatch.setattr(
+        operations.edge,
+        "leader_file_snapshot",
+        AsyncMock(return_value={operations.edge.MAPPING_FILE: {"diff_sha256": "d", "file_count": 0}}),
+    )
+    snapshot = {
+        "groups": {group_id: group_id for group_id in group_ids},
+        "items": [
+            {
+                "group": group_id,
+                "group_id": group_id,
+                "kind": "destinations",
+                "item_id": item_ids[idx],
+                "source_sha256": item_ids[idx],
+                "item": {"id": item_ids[idx], "type": "devnull"},
+            }
+            for idx, group_id in enumerate(group_ids)
+        ]
+        + [
+            {
+                "group": "@leader",
+                "group_id": "@leader",
+                "kind": "fleet_mappings",
+                "item_id": map_id,
+                "source_sha256": map_id,
+                "item": {"id": map_id, "active": False, "conf": {"functions": []}},
+            }
+            for map_id in mapping_ids
+        ],
+        "snapshot_sha256": "snap",
+    }
+    detail = await operations._write_target("leader-a", loaded=loaded, source_snapshot=snapshot)
+    assert 1 < diff_stats["peak"] <= cap
+    assert list(detail["receipt_groups"]) == group_ids
+
+    diff_stats["active"] = diff_stats["peak"] = 0
+    receipt_target = {
+        "status": "applied",
+        "groups": {group_id: {"pending_diff_sha256": "stale"} for group_id in group_ids},
+        "leader": {operations.edge.MAPPING_FILE: {"diff_sha256": "d", "file_count": 0}},
+    }
+    drift_reasons = await operations._receipt_drift("leader-a", loaded=loaded, receipt_target=receipt_target)
+    assert 1 < diff_stats["peak"] <= cap
+    assert drift_reasons == [f"Group/fleet '{group_id}' changed after manifest replication." for group_id in group_ids]
