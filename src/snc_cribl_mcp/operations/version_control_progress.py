@@ -2,6 +2,7 @@
 
 from typing import Any
 
+from .validation_errors import sanitize_exception_message
 from .version_control_jobs import JobContext
 
 
@@ -105,5 +106,5 @@ class FleetJobProgress:
         self._persist(
             status="failed",
             target_details=updated_targets or None,
-            error={"type": type(exc).__name__, "message": str(exc)[:2000]},
+            error={"type": type(exc).__name__, "message": sanitize_exception_message(exc)},
         )

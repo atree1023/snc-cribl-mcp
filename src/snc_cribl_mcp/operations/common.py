@@ -33,7 +33,11 @@ from cribl_control_plane.models.security import Security
 from fastmcp import Context
 
 from ..client.cribl_client import ResolvedControlPlane, resolve_security, sdk_http_client
-from .validation_errors import SDKValidationError, report_response_validation_error
+from .validation_errors import (
+    SDKValidationError,
+    report_response_validation_error,
+    sanitize_exception_message,
+)
 
 logger = logging.getLogger("snc_cribl_mcp.operations.common")
 
@@ -143,28 +147,33 @@ def serialize_model(obj: object) -> dict[str, Any]:
 
 
 def exception_detail(exc: BaseException) -> str:
-    """Return a non-empty, operator-facing exception description.
+    """Return a non-empty, sanitized, operator-facing exception description.
 
-    Some transport exceptions intentionally have an empty string representation.
-    Preserve useful messages when present and otherwise report the concrete error
-    type so network failures never collapse into a blank MCP error.
+    Delegates to ``sanitize_exception_message`` so SDK validation errors,
+    upstream HTTP bodies, and transport exceptions never expose raw secrets
+    or collapse into a blank MCP error.
     """
-    message = str(exc).strip()
-    return message or type(exc).__name__
+    return sanitize_exception_message(exc)
 
 
 def build_bounded_error_payload(exc: Exception) -> dict[str, Any]:
-    """Return a bounded structured error payload with optional status code."""
-    message = str(exc)
+    """Return a bounded, sanitized structured error payload with optional status code."""
+    # Request 4 extra characters so the ellipsis added by sanitize_exception_message
+    # falls past MAX_ERROR_MESSAGE_CHARS when slicing the bounded message.
+    sanitized = sanitize_exception_message(exc, max_length=MAX_ERROR_MESSAGE_CHARS + 4)
+    truncated = len(sanitized) > MAX_ERROR_MESSAGE_CHARS
+    message = sanitized[:MAX_ERROR_MESSAGE_CHARS] if truncated else sanitized
     payload: dict[str, Any] = {
         "type": type(exc).__name__,
-        "message": message[:MAX_ERROR_MESSAGE_CHARS],
+        "message": message,
     }
-    if len(message) > MAX_ERROR_MESSAGE_CHARS:
+    if truncated:
         payload["message_truncated"] = True
     status_code = getattr(exc, "status_code", None)
     if isinstance(status_code, int):
         payload["status_code"] = status_code
+    elif isinstance(exc, httpx.HTTPStatusError):
+        payload["status_code"] = exc.response.status_code
     return payload
 
 

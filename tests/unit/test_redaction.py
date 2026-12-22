@@ -52,6 +52,7 @@ _CANARY_SECRETS: dict[str, str] = {
         "clientSecret",
         "token",
         "secret",
+        "authorization",
         "credential",
         "credentials",
         "aws_secret_key",

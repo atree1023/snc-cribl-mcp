@@ -34,7 +34,7 @@ from .common import (
     unwrap_sdk_response,
 )
 from .groups import collect_product_groups
-from .validation_errors import report_response_validation_error
+from .validation_errors import report_response_validation_error, sanitize_exception_message
 
 STATUS_PAGE_LIMIT = 500
 PAGINATION_MAX_CONCURRENCY = 4
@@ -73,8 +73,8 @@ def _unavailable_result(message: str) -> dict[str, Any]:
 
 
 def _exception_text(exc: Exception) -> str:
-    """Return a useful exception description even when ``str(exc)`` is empty."""
-    return str(exc).strip() or type(exc).__name__
+    """Return a sanitized exception description even when ``str(exc)`` is empty."""
+    return sanitize_exception_message(exc)
 
 
 def _transient_error_result(
