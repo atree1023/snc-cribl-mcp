@@ -11,7 +11,8 @@ from cribl_control_plane.models.productscore import ProductsCore
 from fastmcp import Context
 
 from snc_cribl_mcp.operations import version_control as vc
-from snc_cribl_mcp.operations.version_control_jobs import VersionControlJobManager
+from snc_cribl_mcp.operations.version_control_jobs import JobContext, VersionControlJobManager
+from snc_cribl_mcp.operations.version_control_progress import FleetJobProgress
 from snc_cribl_mcp.tools.version_control import register
 
 from .test_version_control import _Counted, _group_payload, _Harness, _install_harness
@@ -180,4 +181,98 @@ async def test_leader_tool_dry_run_then_async_execution(monkeypatch: pytest.Monk
     result = await _wait_for_job(manager, accepted["job_id"])
     assert result["result"]["status"] == "committed"
     assert harness.global_dirty is False
+    manager.close()
+
+
+async def test_fleet_job_progress_batches_planned_and_rollout_commits(tmp_path: Path) -> None:
+    """FleetJobProgress must emit 1 commit for planned and at most 4N + 5 commits for N fleets."""
+    database = tmp_path / "fleet_progress.sqlite3"
+    manager = VersionControlJobManager(database_path=database)
+    await manager.get()
+    conn = manager._sqlite.connection
+    assert conn is not None
+
+    planned_commits = 0
+    total_commits = 0
+
+    async def _runner(context: JobContext) -> dict[str, Any]:
+        nonlocal planned_commits, total_commits
+        commits = 0
+
+        def _trace(sql: str) -> None:
+            nonlocal commits
+            if sql.strip().upper() == "COMMIT":
+                commits += 1
+
+        conn.set_trace_callback(_trace)
+        try:
+            targets = [{"product": "edge", "id": f"fleet-{idx}"} for idx in range(50)]
+            reporter = FleetJobProgress(context, "prod")
+            before_planned = commits
+            await reporter.event({"event": "planned", "targets": targets})
+            planned_commits = commits - before_planned
+            for target in targets:
+                await reporter.event(
+                    {
+                        "event": "running",
+                        "product": target["product"],
+                        "group": target["id"],
+                        "phase": "commit",
+                        "status": "running",
+                    }
+                )
+                await reporter.event(
+                    {
+                        "event": "target_complete",
+                        "product": target["product"],
+                        "group": target["id"],
+                        "phase": "commit",
+                        "status": "committed",
+                    }
+                )
+            for target in targets:
+                await reporter.event(
+                    {
+                        "event": "running",
+                        "product": target["product"],
+                        "group": target["id"],
+                        "phase": "deploy",
+                        "status": "running",
+                    }
+                )
+                await reporter.event(
+                    {
+                        "event": "target_complete",
+                        "product": target["product"],
+                        "group": target["id"],
+                        "phase": "deploy",
+                        "status": "deployed",
+                    }
+                )
+            await reporter.event({"event": "phase", "phase": "leader_commit"})
+            await reporter.event({"event": "phase", "phase": "push"})
+            await reporter.event(
+                {
+                    "event": "finished",
+                    "status": "completed",
+                    "summary": {},
+                    "errors": [],
+                    "push": {"status": "pushed"},
+                }
+            )
+            total_commits = commits
+        finally:
+            conn.set_trace_callback(None)
+        return {"status": "completed"}
+
+    accepted = await manager.submit_aggregate(
+        operation="commit_and_deploy_all",
+        servers=("prod",),
+        expected_plan_sha256="plan",
+        runner=_runner,
+    )
+    completed = await _wait_for_job(manager, str(accepted["job_id"]))
+    assert completed["status"] == "completed"
+    assert planned_commits == 1
+    assert total_commits <= 205
     manager.close()

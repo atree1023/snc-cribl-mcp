@@ -5,6 +5,7 @@ import json
 import logging
 import sqlite3
 import threading
+import weakref
 from collections.abc import Awaitable, Callable, Iterable
 from contextlib import AsyncExitStack, suppress
 from dataclasses import dataclass, field
@@ -121,6 +122,26 @@ class _JobRecord:
         return snapshot
 
 
+@dataclass(frozen=True, slots=True)
+class _JobRow:
+    """Immutable snapshot of a job row for off-lock SQLite persistence."""
+
+    job_id: str
+    operation: str
+    server: str
+    servers: tuple[str, ...]
+    expected_plan_sha256: str | None
+    status: JobStatus
+    submitted_at: str
+    started_at: str | None
+    completed_at: str | None
+    result: dict[str, Any] | None
+    error: dict[str, Any] | None
+    progress: dict[str, Any] | None
+    request: dict[str, Any] | None
+    resume_of: str | None
+
+
 class JobContext:
     """Thread-safe progress and detail writer supplied to aggregate job runners."""
 
@@ -141,6 +162,19 @@ class JobContext:
             detail,
         )
 
+    def record_snapshot(
+        self,
+        *,
+        progress: dict[str, Any] | None = None,
+        target_details: dict[str, dict[str, Any]] | None = None,
+    ) -> None:
+        """Atomically update and persist progress and multiple target details in one transaction."""
+        self._manager._record_snapshot(  # ruff: ignore[private-member-access]
+            self.job_id,
+            progress=progress,
+            target_details=target_details,
+        )
+
 
 class VersionControlJobManager:
     """Run mutations off the MCP event loop with optional durable SQLite state."""
@@ -157,27 +191,57 @@ class VersionControlJobManager:
             msg = "max_retained_jobs must be at least 1."
             raise ValueError(msg)
         self._max_retained_jobs = max_retained_jobs
+        self._database_path = database_path
         self.poll_interval = poll_interval
         self._jobs: dict[str, _JobRecord] = {}
         self._job_order: list[str] = []
         self._server_locks: dict[str, asyncio.Lock] = {}
         self._tasks: set[asyncio.Task[None]] = set()
+        # Strict lock separation: _state_lock and _db_lock are never nested.
         self._state_lock = threading.RLock()
+        self._db_lock = threading.RLock()
+        self._init_lock = threading.Lock()
+        self._database_ready = database_path is None
+        self._async_init_locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = weakref.WeakKeyDictionary()
         self._sqlite = SqliteConnectionLifecycle(
             database_path,
-            lock=self._state_lock,
+            lock=self._db_lock,
             memory_if_none=False,
             on_open=self._on_database_open,
         )
 
     def _ensure_database(self) -> None:
         """Open durable state and restore job history on first use."""
-        self._sqlite.ensure()
+        if self._database_path is None or (self._database_ready and self._sqlite.connection is not None):
+            return
+        with self._init_lock:
+            if self._database_ready and self._sqlite.connection is not None:
+                return
+            connection = self._sqlite.ensure()
+            if connection is None:
+                self._database_ready = True
+                return
+            try:
+                self._restore_jobs(connection)
+            except Exception:
+                self._sqlite.close()
+                raise
+            self._database_ready = True
+
+    async def _ensure_database_async(self) -> None:
+        """Open and restore durable state off the event loop with per-loop coalescing."""
+        if self._database_path is None or (self._database_ready and self._sqlite.connection is not None):
+            return
+        loop = asyncio.get_running_loop()
+        lock = self._async_init_locks.setdefault(loop, asyncio.Lock())
+        async with lock:
+            if self._database_ready and self._sqlite.connection is not None:
+                return
+            await asyncio.to_thread(self._ensure_database)
 
     def _on_database_open(self, connection: sqlite3.Connection) -> None:
-        """Initialize durable job tables and restore persisted history."""
+        """Initialize durable job tables when the SQLite connection opens."""
         self._initialize_database(connection)
-        self._restore_jobs(connection)
 
     @staticmethod
     def _json(value: object) -> str | None:
@@ -190,43 +254,68 @@ class VersionControlJobManager:
         decoded = json.loads(value)
         return cast("dict[str, Any]", decoded) if isinstance(decoded, dict) else None
 
+    @staticmethod
+    def _snapshot_row(record: _JobRecord) -> _JobRow:
+        """Capture an immutable row snapshot while holding _state_lock."""
+        return _JobRow(
+            job_id=record.job_id,
+            operation=record.operation,
+            server=record.server,
+            servers=record.servers,
+            expected_plan_sha256=record.expected_plan_sha256,
+            status=record.status,
+            submitted_at=record.submitted_at,
+            started_at=record.started_at,
+            completed_at=record.completed_at,
+            result=record.result,
+            error=record.error,
+            progress=record.progress,
+            request=record.request,
+            resume_of=record.resume_of,
+        )
+
     def _initialize_database(self, connection: sqlite3.Connection) -> None:
-        """Create durable job tables when absent."""
-        with self._state_lock, connection:
-            connection.execute(
-                """
-                CREATE TABLE IF NOT EXISTS config_jobs (
-                    job_id TEXT PRIMARY KEY,
-                    operation TEXT NOT NULL,
-                    server TEXT NOT NULL,
-                    servers_json TEXT NOT NULL,
-                    expected_plan_sha256 TEXT,
-                    status TEXT NOT NULL,
-                    submitted_at TEXT NOT NULL,
-                    started_at TEXT,
-                    completed_at TEXT,
-                    result_json TEXT,
-                    error_json TEXT,
-                    progress_json TEXT,
-                    request_json TEXT,
-                    resume_of TEXT
+        """Configure SQLite pragmas and create durable job tables when absent."""
+        with self._db_lock:
+            connection.execute("PRAGMA journal_mode=WAL")
+            connection.execute("PRAGMA synchronous=NORMAL")
+            with connection:
+                connection.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS config_jobs (
+                        job_id TEXT PRIMARY KEY,
+                        operation TEXT NOT NULL,
+                        server TEXT NOT NULL,
+                        servers_json TEXT NOT NULL,
+                        expected_plan_sha256 TEXT,
+                        status TEXT NOT NULL,
+                        submitted_at TEXT NOT NULL,
+                        started_at TEXT,
+                        completed_at TEXT,
+                        result_json TEXT,
+                        error_json TEXT,
+                        progress_json TEXT,
+                        request_json TEXT,
+                        resume_of TEXT
+                    )
+                    """
                 )
-                """
-            )
-            connection.execute(
-                """
-                CREATE TABLE IF NOT EXISTS config_job_target_details (
-                    job_id TEXT NOT NULL,
-                    target TEXT NOT NULL,
-                    detail_json TEXT NOT NULL,
-                    PRIMARY KEY (job_id, target)
+                connection.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS config_job_target_details (
+                        job_id TEXT NOT NULL,
+                        target TEXT NOT NULL,
+                        detail_json TEXT NOT NULL,
+                        PRIMARY KEY (job_id, target)
+                    )
+                    """
                 )
-                """
-            )
 
     def close(self) -> None:
         """Close the optional durable SQLite connection."""
-        self._sqlite.close()
+        with self._init_lock:
+            self._database_ready = self._database_path is None
+            self._sqlite.close()
 
     def __del__(self) -> None:
         """Best-effort cleanup for short-lived managers and test processes."""
@@ -234,9 +323,24 @@ class VersionControlJobManager:
             self.close()
 
     def _restore_jobs(self, connection: sqlite3.Connection) -> None:
-        """Restore jobs and mark process-owned active work as safely interrupted."""
-        with self._state_lock, connection:
+        """Restore jobs in two bulk queries and mark active work interrupted in one transaction."""
+        restored_records: list[_JobRecord] = []
+        interrupted_updates: list[tuple[str, str, str | None, str]] = []
+        with self._db_lock:
             rows = connection.execute("SELECT * FROM config_jobs ORDER BY submitted_at").fetchall()
+            detail_cursor = connection.cursor()
+            detail_cursor.row_factory = None
+            detail_rows = detail_cursor.execute("SELECT job_id, target, detail_json FROM config_job_target_details").fetchall()
+            detail_cursor.close()
+            loads = json.loads
+            details_by_job: dict[str, dict[str, dict[str, Any]]] = {}
+            for raw_job_id, raw_target, raw_detail in detail_rows:
+                job_id = str(raw_job_id)
+                target_map = details_by_job.get(job_id)
+                if target_map is None:
+                    target_map = {}
+                    details_by_job[job_id] = target_map
+                target_map[str(raw_target)] = cast("dict[str, Any]", loads(str(raw_detail)))
             for row in rows:
                 status = cast("JobStatus", row["status"])
                 completed_at = cast("str | None", row["completed_at"])
@@ -255,8 +359,9 @@ class VersionControlJobManager:
                     if isinstance(servers_value, list)
                     else (str(row["server"]),)
                 )
+                job_id = str(row["job_id"])
                 record = _JobRecord(
-                    job_id=str(row["job_id"]),
+                    job_id=job_id,
                     operation=str(row["operation"]),
                     server=str(row["server"]),
                     servers=servers,
@@ -270,51 +375,66 @@ class VersionControlJobManager:
                     progress=self._decoded(row["progress_json"]),
                     request=self._decoded(row["request_json"]),
                     resume_of=cast("str | None", row["resume_of"]),
+                    target_details=details_by_job.get(job_id, {}),
                 )
-                details = connection.execute(
-                    "SELECT target, detail_json FROM config_job_target_details WHERE job_id = ?",
-                    (record.job_id,),
-                ).fetchall()
-                record.target_details = {
-                    str(detail["target"]): cast("dict[str, Any]", json.loads(str(detail["detail_json"]))) for detail in details
-                }
+                restored_records.append(record)
+                if original_status != status and completed_at is not None:
+                    interrupted_updates.append((status, completed_at, self._json(error), job_id))
+            if interrupted_updates:
+                with connection:
+                    connection.executemany(
+                        """
+                        UPDATE config_jobs
+                        SET status = ?, completed_at = ?, error_json = ?
+                        WHERE job_id = ?
+                        """,
+                        interrupted_updates,
+                    )
+        with self._state_lock:
+            for record in restored_records:
                 if record.job_id not in self._jobs:
                     self._job_order.append(record.job_id)
                 self._jobs[record.job_id] = record
-                if original_status != status:
-                    self._persist(record)
+
+    def _persist_row(self, row: _JobRow) -> None:
+        """Persist one complete job snapshot without holding _state_lock."""
+        params = (
+            row.job_id,
+            row.operation,
+            row.server,
+            self._json(list(row.servers)),
+            row.expected_plan_sha256,
+            row.status,
+            row.submitted_at,
+            row.started_at,
+            row.completed_at,
+            self._json(row.result),
+            self._json(row.error),
+            self._json(row.progress),
+            self._json(row.request),
+            row.resume_of,
+        )
+        with self._db_lock:
+            connection = self._sqlite.connection
+            if connection is None:
+                return
+            with connection:
+                connection.execute(
+                    """
+                    INSERT OR REPLACE INTO config_jobs (
+                        job_id, operation, server, servers_json, expected_plan_sha256, status,
+                        submitted_at, started_at, completed_at, result_json, error_json,
+                        progress_json, request_json, resume_of
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    params,
+                )
 
     def _persist(self, record: _JobRecord) -> None:
-        """Persist one complete job snapshot."""
-        connection = self._sqlite.connection
-        if connection is None:
-            return
-        with self._state_lock, connection:
-            connection.execute(
-                """
-                INSERT OR REPLACE INTO config_jobs (
-                    job_id, operation, server, servers_json, expected_plan_sha256, status,
-                    submitted_at, started_at, completed_at, result_json, error_json,
-                    progress_json, request_json, resume_of
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    record.job_id,
-                    record.operation,
-                    record.server,
-                    self._json(list(record.servers)),
-                    record.expected_plan_sha256,
-                    record.status,
-                    record.submitted_at,
-                    record.started_at,
-                    record.completed_at,
-                    self._json(record.result),
-                    self._json(record.error),
-                    self._json(record.progress),
-                    self._json(record.request),
-                    record.resume_of,
-                ),
-            )
+        """Snapshot and persist one complete job record."""
+        with self._state_lock:
+            row = self._snapshot_row(record)
+        self._persist_row(row)
 
     async def submit(
         self,
@@ -359,18 +479,32 @@ class VersionControlJobManager:
         if not normalized_servers:
             msg = "Aggregate jobs require at least one server."
             raise ValueError(msg)
-        self._ensure_database()
-        self._prune_completed_jobs()
+        await self._ensure_database_async()
+        await self._prune_completed_jobs_async()
         if resume_of is not None:
-            prior = self._require_record(resume_of)
-            if prior.operation != operation:
-                msg = f"Job '{resume_of}' belongs to operation '{prior.operation}', not '{operation}'."
+            with self._state_lock:
+                prior = self._require_record(resume_of)
+                prior_operation = prior.operation
+                prior_status = prior.status
+            if prior_operation != operation:
+                msg = f"Job '{resume_of}' belongs to operation '{prior_operation}', not '{operation}'."
                 raise ValueError(msg)
-            if prior.status not in {"failed", "interrupted", "completed"}:
-                msg = f"Job '{resume_of}' is still {prior.status} and cannot be resumed."
+            if prior_status not in {"failed", "interrupted", "completed"}:
+                msg = f"Job '{resume_of}' is still {prior_status} and cannot be resumed."
                 raise ValueError(msg)
         job_id = str(uuid4())
         submitted_at = _now()
+        progress = (
+            dict(initial_progress)
+            if initial_progress is not None
+            else {
+                "unit": "targets",
+                "total": len(normalized_servers),
+                "completed": 0,
+                "failed": 0,
+                "running": 0,
+            }
+        )
         record = _JobRecord(
             job_id=job_id,
             operation=operation,
@@ -381,22 +515,14 @@ class VersionControlJobManager:
             submitted_at=submitted_at,
             request=request,
             resume_of=resume_of,
-            progress=(
-                dict(initial_progress)
-                if initial_progress is not None
-                else {
-                    "unit": "targets",
-                    "total": len(normalized_servers),
-                    "completed": 0,
-                    "failed": 0,
-                    "running": 0,
-                }
-            ),
+            progress=progress,
         )
         with self._state_lock:
             self._jobs[job_id] = record
             self._job_order.append(job_id)
-            self._persist(record)
+            row = self._snapshot_row(record)
+        if self._sqlite.connection is not None:
+            await asyncio.to_thread(self._persist_row, row)
         task = asyncio.create_task(self._execute(record, runner=runner), name=f"cribl-config-{operation}-{job_id}")
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
@@ -409,7 +535,7 @@ class VersionControlJobManager:
             "expected_plan_sha256": expected_plan_sha256,
             "submitted_at": submitted_at,
             "resume_of": resume_of,
-            "progress": dict(record.progress or {}),
+            "progress": dict(progress),
             "poll_with": "get_config_deployment_job",
             "poll_interval_seconds": poll_interval,
             "poll_guidance": "Use the configured long poll; do not add a short repeated polling loop.",
@@ -424,7 +550,7 @@ class VersionControlJobManager:
         wait_seconds: int = 0,
     ) -> dict[str, Any]:
         """Return one detailed job or a compact list of recent jobs."""
-        self._ensure_database()
+        await self._ensure_database_async()
         if (
             isinstance(wait_seconds, bool)
             or not isinstance(wait_seconds, int)
@@ -439,41 +565,48 @@ class VersionControlJobManager:
             msg = "target requires job_id."
             raise ValueError(msg)
         if job_id is not None:
-            record = self._require_record(job_id.strip())
-            normalized_target = record.target_key(target.strip()) if target is not None else None
-            # Validate target before waiting. Progress alone does not end the wait:
-            # frequent progress updates must not recreate the client's tight loop.
-            record.as_dict(include_result=False, target=normalized_target)
-            if wait_seconds and record.status in {"queued", "running"}:
+            with self._state_lock:
+                record = self._require_record(job_id.strip())
+                normalized_target = record.target_key(target.strip()) if target is not None else None
+                # Validate target before waiting. Progress alone does not end the wait:
+                # frequent progress updates must not recreate the client's tight loop.
+                record.as_dict(include_result=False, target=normalized_target)
+                should_wait = bool(wait_seconds and record.status in {"queued", "running"})
+            if should_wait:
                 with suppress(TimeoutError):
                     await asyncio.wait_for(record.finished.wait(), timeout=wait_seconds)
-            return record.as_dict(include_result=normalized_target is None, target=normalized_target)
+            with self._state_lock:
+                return record.as_dict(include_result=normalized_target is None, target=normalized_target)
 
         if wait_seconds:
             msg = "wait_seconds requires job_id."
             raise ValueError(msg)
 
-        records = [self._jobs[candidate] for candidate in reversed(self._job_order) if candidate in self._jobs][
-            :_MAX_JOB_LIMIT
-        ][:limit]
-        return {"count": len(records), "jobs": [record.as_dict(include_result=False) for record in records]}
+        with self._state_lock:
+            records = [self._jobs[candidate] for candidate in reversed(self._job_order) if candidate in self._jobs][
+                :_MAX_JOB_LIMIT
+            ][:limit]
+            snapshots = [record.as_dict(include_result=False) for record in records]
+        return {"count": len(snapshots), "jobs": snapshots}
 
     def resume_request(self, job_id: str, *, operation: str) -> dict[str, Any]:
         """Return the durable request payload for a compatible resumable job."""
         self._ensure_database()
-        record = self._require_record(job_id)
-        if record.operation != operation:
-            msg = f"Job '{job_id}' belongs to operation '{record.operation}', not '{operation}'."
-            raise ValueError(msg)
-        if record.request is None:
-            msg = f"Job '{job_id}' does not contain a resumable request."
-            raise ValueError(msg)
-        return dict(record.request)
+        with self._state_lock:
+            record = self._require_record(job_id)
+            if record.operation != operation:
+                msg = f"Job '{job_id}' belongs to operation '{record.operation}', not '{operation}'."
+                raise ValueError(msg)
+            if record.request is None:
+                msg = f"Job '{job_id}' does not contain a resumable request."
+                raise ValueError(msg)
+            return dict(record.request)
 
     def target_details(self, job_id: str) -> dict[str, dict[str, Any]]:
         """Return durable per-target details for resumption logic."""
         self._ensure_database()
-        return dict(self._require_record(job_id).target_details)
+        with self._state_lock:
+            return dict(self._require_record(job_id).target_details)
 
     async def _execute(self, record: _JobRecord, *, runner: ContextJobRunner) -> None:
         """Serialize mutations across all involved servers and isolate blocking SDK calls."""
@@ -484,7 +617,9 @@ class VersionControlJobManager:
             with self._state_lock:
                 record.status = "running"
                 record.started_at = _now()
-                self._persist(record)
+                running_row = self._snapshot_row(record)
+            if self._sqlite.connection is not None:
+                await asyncio.to_thread(self._persist_row, running_row)
             context = JobContext(self, record.job_id)
 
             async def _runner() -> dict[str, Any]:
@@ -509,7 +644,9 @@ class VersionControlJobManager:
                             record.progress["running"] = 0
                         if "source_running" in record.progress:
                             record.progress["source_running"] = 0
-                    self._persist(record)
+                    final_row = self._snapshot_row(record)
+                if self._sqlite.connection is not None:
+                    await asyncio.to_thread(self._persist_row, final_row)
                 record.finished.set()
 
     def _require_record(self, job_id: str) -> _JobRecord:
@@ -519,47 +656,107 @@ class VersionControlJobManager:
             raise ValueError(msg)
         return record
 
-    def _update_progress(self, job_id: str, progress: dict[str, Any]) -> None:
-        """Replace and persist one aggregate progress snapshot."""
-        with self._state_lock:
-            record = self._require_record(job_id)
-            record.progress = dict(progress)
-            self._persist(record)
+    @staticmethod
+    def _normalize_target_details(target_details: dict[str, dict[str, Any]] | None) -> list[tuple[str, dict[str, Any]]]:
+        """Validate and copy target detail entries before acquiring _state_lock."""
+        if not target_details:
+            return []
+        normalized: list[tuple[str, dict[str, Any]]] = []
+        for target, detail in target_details.items():
+            cleaned = target.strip()
+            if not cleaned:
+                msg = "Target detail key must not be blank."
+                raise ValueError(msg)
+            normalized.append((cleaned, dict(detail)))
+        return normalized
 
-    def _set_target_detail(self, job_id: str, target: str, detail: dict[str, Any]) -> None:
-        """Replace and persist one target detail snapshot."""
-        normalized = target.strip()
-        if not normalized:
-            msg = "Target detail key must not be blank."
-            raise ValueError(msg)
+    def _record_snapshot(
+        self,
+        job_id: str,
+        *,
+        progress: dict[str, Any] | None = None,
+        target_details: dict[str, dict[str, Any]] | None = None,
+    ) -> None:
+        """Update progress and target details in memory and persist them in one transaction."""
+        normalized_details = self._normalize_target_details(target_details)
+        if progress is None and not normalized_details:
+            return
+        progress_copy = dict(progress) if progress is not None else None
+        resolved_details: list[tuple[str, dict[str, Any]]] = []
         with self._state_lock:
             record = self._require_record(job_id)
-            normalized = record.target_key(normalized)
-            record.target_details[normalized] = dict(detail)
+            if progress_copy is not None:
+                record.progress = progress_copy
+            for cleaned, detail_copy in normalized_details:
+                resolved_key = record.target_key(cleaned)
+                record.target_details[resolved_key] = detail_copy
+                resolved_details.append((resolved_key, detail_copy))
+        if self._sqlite.connection is None:
+            return
+        progress_json = self._json(progress_copy) if progress_copy is not None else None
+        detail_rows = [(job_id, key, self._json(detail)) for key, detail in resolved_details]
+        with self._db_lock:
             connection = self._sqlite.connection
-            if connection is not None:
-                with connection:
+            if connection is None:
+                return
+            with connection:
+                if progress_copy is not None:
                     connection.execute(
+                        "UPDATE config_jobs SET progress_json = ? WHERE job_id = ?",
+                        (progress_json, job_id),
+                    )
+                if detail_rows:
+                    connection.executemany(
                         """
                         INSERT OR REPLACE INTO config_job_target_details (job_id, target, detail_json)
                         VALUES (?, ?, ?)
                         """,
-                        (job_id, normalized, self._json(detail)),
+                        detail_rows,
                     )
+
+    def _update_progress(self, job_id: str, progress: dict[str, Any]) -> None:
+        """Replace and persist one aggregate progress snapshot."""
+        self._record_snapshot(job_id, progress=progress)
+
+    def _set_target_detail(self, job_id: str, target: str, detail: dict[str, Any]) -> None:
+        """Replace and persist one target detail snapshot."""
+        self._record_snapshot(job_id, target_details={target: detail})
+
+    def _pop_pruned_job_ids(self) -> list[str]:
+        """Remove expired terminal jobs from in-memory tracking and return their IDs."""
+        terminal = {"completed", "failed", "interrupted"}
+        pruned: list[str] = []
+        with self._state_lock:
+            removable = [job_id for job_id in self._job_order if self._jobs[job_id].status in terminal]
+            while len(self._jobs) >= self._max_retained_jobs and removable:
+                job_id = removable.pop(0)
+                self._jobs.pop(job_id, None)
+                self._job_order.remove(job_id)
+                pruned.append(job_id)
+        return pruned
+
+    def _delete_jobs(self, job_ids: list[str]) -> None:
+        """Delete pruned jobs and their target details in one SQLite transaction."""
+        if not job_ids:
+            return
+        params = [(job_id,) for job_id in job_ids]
+        with self._db_lock:
+            connection = self._sqlite.connection
+            if connection is None:
+                return
+            with connection:
+                connection.executemany("DELETE FROM config_job_target_details WHERE job_id = ?", params)
+                connection.executemany("DELETE FROM config_jobs WHERE job_id = ?", params)
 
     def _prune_completed_jobs(self) -> None:
         """Bound retained history without discarding active jobs."""
-        terminal = {"completed", "failed", "interrupted"}
-        removable = [job_id for job_id in self._job_order if self._jobs[job_id].status in terminal]
-        while len(self._jobs) >= self._max_retained_jobs and removable:
-            job_id = removable.pop(0)
-            self._jobs.pop(job_id, None)
-            self._job_order.remove(job_id)
-            connection = self._sqlite.connection
-            if connection is not None:
-                with self._state_lock, connection:
-                    connection.execute("DELETE FROM config_job_target_details WHERE job_id = ?", (job_id,))
-                    connection.execute("DELETE FROM config_jobs WHERE job_id = ?", (job_id,))
+        self._delete_jobs(self._pop_pruned_job_ids())
+
+    async def _prune_completed_jobs_async(self) -> None:
+        """Bound retained history and offload batched SQLite deletions off the event loop."""
+        pruned = self._pop_pruned_job_ids()
+        if pruned and self._sqlite.connection is not None:
+            await asyncio.to_thread(self._delete_jobs, pruned)
 
 
 __all__ = ["ContextJobRunner", "JobContext", "JobRunner", "VersionControlJobManager"]
