@@ -681,6 +681,73 @@ def test_invalid_allowed_pack_source_hosts_is_rejected(bad_hosts: object) -> Non
         )
 
 
+def test_pack_upload_config_defaults_and_overrides(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pack upload directory and byte limit should canonicalize paths and merge [defaults] with per-server overrides."""
+    default_dir = tmp_path / "default-packs"
+    override_dir = tmp_path / "override-packs"
+    default_dir.mkdir()
+    override_dir.mkdir()
+
+    config_path = tmp_path / "config.toml"
+    _write_config(
+        config_path,
+        f"""
+        [defaults]
+        pack_upload_dir = "{default_dir / "sub" / ".."}"
+        max_pack_upload_bytes = 2048
+
+        [alpha]
+        url = "https://alpha.example.com"
+        username = "user"
+        password = "pass"
+
+        [beta]
+        url = "https://beta.example.com"
+        username = "user"
+        password = "pass"
+        pack_upload_dir = "{override_dir}"
+        max_pack_upload_bytes = 4096
+        """,
+    )
+    monkeypatch.setattr(config_module, "CONFIG_PATH", config_path)
+    config_module.clear_config_cache()
+
+    alpha = CriblConfig.resolve("alpha")
+    beta = CriblConfig.resolve("beta")
+    bare = CriblConfig(url="https://bare.example.com", username="user", password="pass")
+
+    assert bare.pack_upload_dir is None
+    assert bare.max_pack_upload_bytes == config_module.DEFAULT_MAX_PACK_UPLOAD_BYTES
+    assert alpha.pack_upload_dir == default_dir.resolve()
+    assert alpha.max_pack_upload_bytes == 2048
+    assert beta.pack_upload_dir == override_dir.resolve()
+    assert beta.max_pack_upload_bytes == 4096
+
+
+@pytest.mark.parametrize("bad_dir", ["", "   ", 123, ["packs"]])
+def test_invalid_pack_upload_dir_is_rejected(bad_dir: object) -> None:
+    """Blank or non-path pack_upload_dir values should fail model validation."""
+    with pytest.raises(ValidationError):
+        CriblConfig(
+            url="https://cribl.example.com",
+            username="user",
+            password="pass",
+            pack_upload_dir=cast("Any", bad_dir),
+        )
+
+
+@pytest.mark.parametrize("bad_limit", [0, -1, True, False, "invalid"])
+def test_invalid_max_pack_upload_bytes_is_rejected(bad_limit: object) -> None:
+    """Non-positive or boolean max_pack_upload_bytes values should fail model validation."""
+    with pytest.raises(ValidationError):
+        CriblConfig(
+            url="https://cribl.example.com",
+            username="user",
+            password="pass",
+            max_pack_upload_bytes=cast("Any", bad_limit),
+        )
+
+
 def test_cribl_config_accepts_url_alias_and_base_url_name() -> None:
     """CriblConfig should validate both url and base_url inputs with identical normalization."""
     from_alias = CriblConfig.model_validate(

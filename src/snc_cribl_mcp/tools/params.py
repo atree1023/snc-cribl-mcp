@@ -409,7 +409,8 @@ type PackFilePath = Annotated[
     str,
     Field(
         description=(
-            "Path to a .crbl file on the MCP server host; relative paths resolve against the server's working directory."
+            "Path to a regular .crbl file inside the configured pack_upload_dir on the MCP server host; "
+            "relative paths resolve against pack_upload_dir and symlinks are rejected."
         ),
     ),
 ]

@@ -22,6 +22,11 @@ manifest_root = "manifests"
 # upload_pack as the default safe path. Configure allowed_pack_source_hosts with
 # explicit hostnames, *.domain wildcards, IPs, or CIDRs to permit remote sources.
 # allowed_pack_source_hosts = ["artifacts.internal.example", "10.20.0.0/16"]
+# Allowed base directory for local .crbl uploads via upload_pack (required before
+# local Pack uploads are permitted; symlinks are rejected).
+# pack_upload_dir = "packs"
+# Maximum local .crbl upload size in bytes (default: 100 MiB).
+# max_pack_upload_bytes = 104_857_600
 
 
 # Begin list of on-prem or cloud servers.

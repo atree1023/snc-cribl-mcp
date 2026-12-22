@@ -838,7 +838,7 @@ async def test_install_pack_rejects_unknown_request_fields(mock_client: MagicMoc
 
 @pytest.mark.asyncio
 async def test_upload_pack_reads_file_and_forwards_filename(mock_client: MagicMock, tmp_path: Path) -> None:
-    """Pack upload should stream the selected local file to the SDK."""
+    """Pack upload should stream the selected local file inside allowed_dir to the SDK."""
     pack_file = tmp_path / "cribl-duo-1.0.0.crbl"
     pack_file.write_bytes(b"pack-bytes")
 
@@ -850,8 +850,31 @@ async def test_upload_pack_reads_file_and_forwards_filename(mock_client: MagicMo
 
     mock_client.packs.upload_async = AsyncMock(side_effect=upload_async)
 
-    result = await packs.upload_pack(mock_client, timeout_ms=1234, file_path=pack_file)
+    result = await packs.upload_pack(mock_client, timeout_ms=1234, file_path=pack_file, allowed_dir=tmp_path)
 
+    assert result == {"status": "ok", "source": "cribl-duo-1.0.0.crbl"}
+
+
+@pytest.mark.asyncio
+async def test_upload_pack_supports_relative_path_and_uppercase_extension(mock_client: MagicMock, tmp_path: Path) -> None:
+    """Pack upload should accept relative paths inside allowed_dir and case-insensitive .CRBL extensions."""
+    nested = tmp_path / "nested"
+    nested.mkdir()
+    pack_file = nested / "RELEASE.CRBL"
+    pack_file.write_bytes(b"uppercase-pack")
+
+    result = await packs.upload_pack(
+        mock_client,
+        timeout_ms=1234,
+        file_path="nested/RELEASE.CRBL",
+        allowed_dir=tmp_path,
+    )
+
+    mock_client.packs.upload_async.assert_awaited_once_with(
+        filename="RELEASE.CRBL",
+        request_body=b"uppercase-pack",
+        timeout_ms=1234,
+    )
     assert result == {"status": "ok", "source": "cribl-duo-1.0.0.crbl"}
 
 
@@ -861,7 +884,7 @@ async def test_upload_pack_rejects_missing_file(mock_client: MagicMock, tmp_path
     missing = tmp_path / "missing.crbl"
 
     with pytest.raises(ValueError, match="Pack file not found"):
-        await packs.upload_pack(mock_client, timeout_ms=1234, file_path=missing)
+        await packs.upload_pack(mock_client, timeout_ms=1234, file_path=missing, allowed_dir=tmp_path)
 
     mock_client.packs.upload_async.assert_not_called()
 
@@ -873,9 +896,156 @@ async def test_upload_pack_rejects_non_crbl_file(mock_client: MagicMock, tmp_pat
     not_a_pack.write_text("not a pack")
 
     with pytest.raises(ValueError, match="Invalid Pack file extension"):
-        await packs.upload_pack(mock_client, timeout_ms=1234, file_path=not_a_pack)
+        await packs.upload_pack(mock_client, timeout_ms=1234, file_path=not_a_pack, allowed_dir=tmp_path)
 
     mock_client.packs.upload_async.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_upload_pack_requires_configured_allowed_dir(mock_client: MagicMock, tmp_path: Path) -> None:
+    """Pack upload should fail closed when allowed_dir is unset, blank, or missing."""
+    pack_file = tmp_path / "valid.crbl"
+    pack_file.write_bytes(b"pack")
+
+    with pytest.raises(ValueError, match="pack_upload_dir"):
+        await packs.upload_pack(mock_client, timeout_ms=1234, file_path=pack_file)
+
+    with pytest.raises(ValueError, match="pack_upload_dir"):
+        await packs.upload_pack(mock_client, timeout_ms=1234, file_path=pack_file, allowed_dir="   ")
+
+    with pytest.raises(ValueError, match="does not exist or is not a directory"):
+        await packs.upload_pack(mock_client, timeout_ms=1234, file_path=pack_file, allowed_dir=tmp_path / "missing-dir")
+
+    mock_client.packs.upload_async.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_upload_pack_rejects_traversal_outside_paths_and_directories(
+    mock_client: MagicMock,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pack upload should reject ../ traversal, external paths, ~ expansion, and non-regular files."""
+    allowed_dir = tmp_path / "allowed"
+    outside_dir = tmp_path / "outside"
+    allowed_dir.mkdir()
+    outside_dir.mkdir()
+    outside_pack = outside_dir / "inert-canary.crbl"
+    outside_pack.write_bytes(b"canary-secret")
+
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    (fake_home / "home-secret.crbl").write_bytes(b"home-secret")
+    monkeypatch.setenv("HOME", str(fake_home))
+
+    dir_as_pack = allowed_dir / "folder.crbl"
+    dir_as_pack.mkdir()
+
+    with pytest.raises(ValueError, match="within the configured pack_upload_dir") as exc_info:
+        await packs.upload_pack(
+            mock_client,
+            timeout_ms=1234,
+            file_path="../outside/inert-canary.crbl",
+            allowed_dir=allowed_dir,
+        )
+    assert str(outside_dir) not in str(exc_info.value)
+
+    with pytest.raises(ValueError, match="within the configured pack_upload_dir"):
+        await packs.upload_pack(mock_client, timeout_ms=1234, file_path=outside_pack, allowed_dir=allowed_dir)
+
+    with pytest.raises(ValueError, match="Pack file not found"):
+        await packs.upload_pack(mock_client, timeout_ms=1234, file_path="~/home-secret.crbl", allowed_dir=allowed_dir)
+
+    with pytest.raises(ValueError, match="must not be blank"):
+        await packs.upload_pack(mock_client, timeout_ms=1234, file_path="   ", allowed_dir=allowed_dir)
+
+    with pytest.raises(ValueError, match="null bytes"):
+        await packs.upload_pack(mock_client, timeout_ms=1234, file_path="bad\x00.crbl", allowed_dir=allowed_dir)
+
+    with pytest.raises(ValueError, match="regular file"):
+        await packs.upload_pack(mock_client, timeout_ms=1234, file_path="folder.crbl", allowed_dir=allowed_dir)
+
+    mock_client.packs.upload_async.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_upload_pack_rejects_symlinks_and_symlinked_parents(mock_client: MagicMock, tmp_path: Path) -> None:
+    """Pack upload should reject symlinks to external or internal files as well as symlinked parent dirs."""
+    allowed_dir = tmp_path / "allowed"
+    outside_dir = tmp_path / "outside"
+    allowed_dir.mkdir()
+    outside_dir.mkdir()
+
+    outside_txt = outside_dir / "inert-target.txt"
+    outside_txt.write_text("secret-text", encoding="utf-8")
+    outside_pack = outside_dir / "external.crbl"
+    outside_pack.write_bytes(b"external-pack")
+    internal_pack = allowed_dir / "internal.crbl"
+    internal_pack.write_bytes(b"internal-pack")
+
+    link_to_txt = allowed_dir / "inert-link.crbl"
+    link_to_txt.symlink_to(outside_txt)
+    link_to_external_pack = allowed_dir / "external-link.crbl"
+    link_to_external_pack.symlink_to(outside_pack)
+    link_to_internal_pack = allowed_dir / "internal-link.crbl"
+    link_to_internal_pack.symlink_to(internal_pack)
+    link_dir = allowed_dir / "linked-dir"
+    link_dir.symlink_to(outside_dir)
+
+    for candidate in (
+        "inert-link.crbl",
+        str(link_to_txt),
+        "external-link.crbl",
+        "internal-link.crbl",
+        "linked-dir/external.crbl",
+        str(link_dir / "external.crbl"),
+    ):
+        with pytest.raises(ValueError, match="Symlinks are not allowed"):
+            await packs.upload_pack(mock_client, timeout_ms=1234, file_path=candidate, allowed_dir=allowed_dir)
+
+    mock_client.packs.upload_async.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_upload_pack_enforces_max_bytes_before_sdk_call(mock_client: MagicMock, tmp_path: Path) -> None:
+    """Pack upload should reject oversized files and invalid byte limits before calling the SDK."""
+    pack_file = tmp_path / "sized.crbl"
+    pack_file.write_bytes(b"12345")
+
+    with pytest.raises(ValueError, match="exceeds maximum allowed size of 4 bytes"):
+        await packs.upload_pack(mock_client, timeout_ms=1234, file_path=pack_file, allowed_dir=tmp_path, max_bytes=4)
+    mock_client.packs.upload_async.assert_not_called()
+
+    with pytest.raises(ValueError, match="positive integer"):
+        await packs.upload_pack(mock_client, timeout_ms=1234, file_path=pack_file, allowed_dir=tmp_path, max_bytes=0)
+    mock_client.packs.upload_async.assert_not_called()
+
+    result = await packs.upload_pack(mock_client, timeout_ms=1234, file_path=pack_file, allowed_dir=tmp_path, max_bytes=5)
+    assert result == {"status": "ok", "source": "cribl-duo-1.0.0.crbl"}
+    mock_client.packs.upload_async.assert_awaited_once_with(
+        filename="sized.crbl",
+        request_body=b"12345",
+        timeout_ms=1234,
+    )
+
+
+def test_read_pack_file_bytes_rejects_toctou_symlink_and_non_regular_file(tmp_path: Path) -> None:
+    """_read_pack_file_bytes should enforce O_NOFOLLOW and S_ISREG at open/fstat time."""
+    target = tmp_path / "real.crbl"
+    target.write_bytes(b"data")
+    symlink = tmp_path / "swapped.crbl"
+    symlink.symlink_to(target)
+
+    with pytest.raises(ValueError, match="Symlinks are not allowed"):
+        packs._read_pack_file_bytes(symlink, max_bytes=1024)
+
+    subdir = tmp_path / "subdir.crbl"
+    subdir.mkdir()
+    with pytest.raises(ValueError, match="regular file"):
+        packs._read_pack_file_bytes(subdir, max_bytes=1024)
+
+    with pytest.raises(ValueError, match="Pack file not found"):
+        packs._read_pack_file_bytes(tmp_path / "gone.crbl", max_bytes=1024)
 
 
 @pytest.mark.asyncio

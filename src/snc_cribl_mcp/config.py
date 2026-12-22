@@ -27,6 +27,7 @@ CONFIG_PATH = Path(__file__).resolve().parents[2] / "config.toml"
 _ENV_PATTERN = re.compile(r"\$\{([A-Z0-9_]+)\}")
 _KEYRING_SERVICE_PREFIX = "snc-cribl-mcp"
 MAX_JOB_POLL_INTERVAL_SECONDS = 300
+DEFAULT_MAX_PACK_UPLOAD_BYTES = 100 * 1024 * 1024
 
 logger = logging.getLogger("snc_cribl_mcp.config")
 
@@ -458,12 +459,42 @@ class CriblConfig(BaseModel):
     server_name: str | None = None
     allow_custom_pack_functions: bool = False
     allowed_pack_source_hosts: tuple[str, ...] = ()
+    pack_upload_dir: Path | None = None
+    max_pack_upload_bytes: int = Field(default=DEFAULT_MAX_PACK_UPLOAD_BYTES, ge=1)
 
     @field_validator("base_url", mode="before")
     @classmethod
     def _normalize_url(cls, value: str) -> str:
         """Normalize the base URL and ensure /api/v1 is present."""
         return _normalize_base_url(value)
+
+    @field_validator("pack_upload_dir", mode="before")
+    @classmethod
+    def _normalize_pack_upload_dir(cls, value: object) -> Path | None:
+        """Resolve and store the canonical allowed base directory for local Pack uploads."""
+        if value is None:
+            return None
+        if isinstance(value, Path):
+            raw_path = value
+        elif isinstance(value, str):
+            cleaned = value.strip()
+            if not cleaned:
+                msg = "pack_upload_dir must not be blank."
+                raise ValueError(msg)
+            raw_path = Path(cleaned)
+        else:
+            msg = "pack_upload_dir must be a directory path."
+            raise ValueError(msg)  # ruff: ignore[type-check-without-type-error]
+        return raw_path.expanduser().resolve()
+
+    @field_validator("max_pack_upload_bytes", mode="before")
+    @classmethod
+    def _validate_max_pack_upload_bytes(cls, value: object) -> object:
+        """Reject boolean values for max_pack_upload_bytes."""
+        if isinstance(value, bool):
+            msg = "max_pack_upload_bytes must be a positive integer."
+            raise ValueError(msg)  # ruff: ignore[type-check-without-type-error]
+        return value
 
     @field_validator("allowed_pack_source_hosts", mode="before")
     @classmethod
@@ -541,6 +572,7 @@ class CriblConfig(BaseModel):
 
 __all__ = [
     "CONFIG_PATH",
+    "DEFAULT_MAX_PACK_UPLOAD_BYTES",
     "CriblConfig",
     "clear_config_cache",
     "config_manifest_root",
