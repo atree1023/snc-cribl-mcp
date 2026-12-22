@@ -1,5 +1,6 @@
 """Tests for durable manifest plan and receipt storage."""
 
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -59,3 +60,54 @@ def test_latest_receipt_requires_same_path_and_source_intent(tmp_path: Path) -> 
     store.close()
     assert store.latest_receipt(manifest_path="wave.yaml", intent_sha256="intent") == {"receipt_sha256": "receipt-1"}
     assert store.latest_receipt(manifest_path="wave.yaml", intent_sha256="missing") is None
+
+
+def test_memory_fallback_is_isolated_and_close_is_idempotent() -> None:
+    """ManifestStateStore(None) must use an isolated :memory: database and support idempotent close()."""
+    first = ManifestStateStore(None)
+    second = ManifestStateStore(None)
+    first.close()
+    first.save_plan(
+        plan_sha256="plan-mem",
+        operation="replicate_config_manifest",
+        intent_sha256="intent-mem",
+        manifest_path="wave.yaml",
+        created_at="now",
+        payload={"plan_sha256": "plan-mem"},
+    )
+    assert first.get_plan("plan-mem") == {"plan_sha256": "plan-mem"}
+    with pytest.raises(ValueError, match="Unknown"):
+        second.get_plan("plan-mem")
+
+    first.close()
+    first.close()
+    second.close()
+
+
+def test_inactive_finalizer_fallback_closes_connection_and_reopens(tmp_path: Path) -> None:
+    """close() must still close the connection when its finalizer is inactive and allow clean reopen."""
+    store = ManifestStateStore(tmp_path / "nested" / "state.sqlite3")
+    store.save_plan(
+        plan_sha256="plan-1",
+        operation="replicate_config_manifest",
+        intent_sha256="intent-1",
+        manifest_path="wave.yaml",
+        created_at="now",
+        payload={"plan_sha256": "plan-1"},
+    )
+
+    connection = store._sqlite.connection
+    finalizer = store._sqlite._finalizer
+    assert connection is not None
+    assert finalizer is not None
+    finalizer.detach()
+    assert not finalizer.alive
+
+    store.close()
+    assert store._sqlite.connection is None
+    with pytest.raises(sqlite3.ProgrammingError):
+        connection.execute("SELECT 1")
+
+    store.close()
+    assert store.get_plan("plan-1") == {"plan_sha256": "plan-1"}
+    store.close()

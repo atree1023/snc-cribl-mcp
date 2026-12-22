@@ -320,3 +320,59 @@ async def test_long_poll_timeout_and_cancellation_leave_job_running() -> None:
     finally:
         release.set()
     assert (await asyncio.wait_for(manager.get(job_id=accepted["job_id"], wait_seconds=60), 1))["status"] == "completed"
+
+
+async def test_job_manager_without_database_path_skips_sqlite_and_closes_idempotently() -> None:
+    """Passing database_path=None must keep job state purely in memory without opening SQLite."""
+    manager = VersionControlJobManager(database_path=None)
+
+    async def _runner() -> dict[str, Any]:
+        return {"status": "completed"}
+
+    manager.close()
+    accepted = await manager.submit(operation="probe", server="prod", expected_plan_sha256=None, runner=_runner)
+    completed = await _wait_for_terminal(manager, str(accepted["job_id"]))
+    assert completed["status"] == "completed"
+    assert manager._sqlite.connection is None
+
+    manager.close()
+    manager.close()
+    assert (await manager.get(job_id=str(accepted["job_id"])))["status"] == "completed"
+    assert manager._sqlite.connection is None
+
+
+async def test_durable_job_manager_close_fallback_and_reopen(tmp_path: Path) -> None:
+    """Durable managers must close via fallback when finalizer is inactive and reopen cleanly."""
+    database = tmp_path / "nested" / "jobs.sqlite3"
+    manager = VersionControlJobManager(database_path=database)
+
+    async def _runner() -> dict[str, Any]:
+        return {"status": "completed"}
+
+    manager.close()
+    accepted = await manager.submit(operation="probe", server="prod", expected_plan_sha256=None, runner=_runner)
+    await _wait_for_terminal(manager, str(accepted["job_id"]))
+
+    connection = manager._sqlite.connection
+    finalizer = manager._sqlite._finalizer
+    assert connection is not None
+    assert finalizer is not None
+    mode_row = connection.execute("PRAGMA journal_mode").fetchone()
+    assert mode_row is not None
+    assert str(mode_row[0]).lower() == "wal"
+
+    finalizer.detach()
+    assert not finalizer.alive
+    manager.close()
+    assert manager._sqlite.connection is None
+    with pytest.raises(sqlite3.ProgrammingError):
+        connection.execute("SELECT 1")
+
+    manager.close()
+
+    reopened = await manager.get(job_id=str(accepted["job_id"]))
+    assert reopened["status"] == "completed"
+    assert manager._sqlite.connection is not None
+    recent = await manager.get()
+    assert recent["count"] == 1
+    manager.close()
