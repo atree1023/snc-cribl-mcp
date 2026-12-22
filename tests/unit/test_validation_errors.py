@@ -5,15 +5,17 @@ user-friendly error responses.
 """
 
 import json
+from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
 from cribl_control_plane.errors import ResponseValidationError
-from fastmcp import Context
+from fastmcp import Client, Context
 from pydantic import BaseModel, ValidationError
 
+import snc_cribl_mcp.config as config_module
 from snc_cribl_mcp.operations.validation_errors import (
     ErrorMessageContext,
     SDKValidationError,
@@ -30,6 +32,7 @@ from snc_cribl_mcp.operations.validation_errors import (
     parse_validation_error,
     report_response_validation_error,
 )
+from snc_cribl_mcp.server import app
 
 
 class TestSDKValidationError:
@@ -853,6 +856,23 @@ class TestFormatValidationErrorResponse:
         [
             "api_keys",
             "auth",
+            "authKey",
+            "accessKey",
+            "awsSecretKey",
+            "SQSAwsSecretKey",
+            "workspaceKey",
+            "connectionString",
+            "privKey",
+            "secretKey",
+            "clientSecretParamValue",
+            "keytab",
+            "pem",
+            "authTokensExt",
+            "authRequestHeaders",
+            "authRequestParams",
+            "oauthHeaders",
+            "oauthParams",
+            "authentication",
             "bearer",
             "clientCredentials",
             "cookies",
@@ -868,6 +888,151 @@ class TestFormatValidationErrorResponse:
         redacted = _redact_sensitive_values({field_name: "sensitive-value", "safe": "kept"})
 
         assert redacted == {field_name: "[REDACTED]", "safe": "kept"}
+
+    def test_redacts_cribl_credential_keys_in_actual_value(self) -> None:
+        """Redacts Cribl-specific credential keys while keeping non-sensitive diagnostics readable."""
+        validation_errors = [
+            ValidationErrorDetails(
+                object_index=0,
+                object_type="s3",
+                field_path="s3.bucket",
+                error_type="missing",
+                error_message="Field required",
+                raw_location=("body", "items", 0, "s3", "bucket"),
+            )
+        ]
+        canaries = {
+            "awsSecretKey": "CANARY_AWS_SECRET_KEY",
+            "SQSAwsSecretKey": "CANARY_SQS_AWS_SECRET_KEY",
+            "privKey": "CANARY_SNMP_PRIV_KEY",
+            "authKey": "CANARY_SNMP_AUTH_KEY",
+            "connectionString": "CANARY_AZURE_CONN_STRING",
+            "secretKey": "CANARY_SECRET_KEY",
+            "accessKey": "CANARY_ACCESS_KEY",
+            "workspaceKey": "CANARY_WORKSPACE_KEY",
+            "clientSecretParamValue": "CANARY_CLIENT_SECRET_PARAM",
+            "keytab": "CANARY_KEYTAB",
+            "pem": "CANARY_PEM",
+        }
+        body = json.dumps(
+            {
+                "items": [
+                    {
+                        "id": "dest-1",
+                        "type": "s3",
+                        "s3": {
+                            "host": "s3.example.test",
+                            "port": 443,
+                            "authType": "manual",
+                            "keyExpr": "event.key",
+                            "metadataKeys": ["env"],
+                            **canaries,
+                        },
+                    }
+                ]
+            }
+        )
+
+        result = format_validation_error_response(
+            resource_type="destinations",
+            product="stream",
+            group_id="default",
+            body=body,
+            validation_errors=validation_errors,
+        )
+
+        actual_value = result["errors"][0]["actual_value"]
+        for secret in canaries.values():
+            assert secret not in actual_value
+        assert '"host": "s3.example.test"' in actual_value
+        assert '"port": 443' in actual_value
+        assert '"authType": "manual"' in actual_value
+        assert '"keyExpr": "event.key"' in actual_value
+        assert '"metadataKeys"' in actual_value
+
+    def test_redacts_parent_key_stripped_scalar_and_list_values(self) -> None:
+        """Redacts scalar and list values extracted from under sensitive parent keys."""
+        scalar_errors = [
+            ValidationErrorDetails(
+                object_index=0,
+                object_type="auth",
+                field_path="auth",
+                error_type="dict_type",
+                error_message="Input should be a valid dictionary",
+                raw_location=("body", "items", 0, "auth"),
+            )
+        ]
+        scalar_body = json.dumps({"items": [{"id": "src-auth", "type": "http", "auth": "CANARY_SCALAR_AUTH"}]})
+
+        scalar_result = format_validation_error_response(
+            resource_type="sources",
+            product="stream",
+            group_id="default",
+            body=scalar_body,
+            validation_errors=scalar_errors,
+        )
+        scalar_actual = scalar_result["errors"][0]["actual_value"]
+        assert "CANARY_SCALAR_AUTH" not in scalar_actual
+        assert json.loads(scalar_actual) == "[REDACTED]"
+
+        list_errors = [
+            ValidationErrorDetails(
+                object_index=0,
+                object_type="http",
+                field_path="http.authTokens.1",
+                error_type="string_type",
+                error_message="Input should be a valid string",
+                raw_location=("body", "items", 0, "http", "authTokens", 1),
+            )
+        ]
+        list_body = json.dumps(
+            {
+                "items": [
+                    {
+                        "id": "src-http",
+                        "type": "http",
+                        "http": {"authTokens": ["CANARY_TOKEN_0", "CANARY_TOKEN_1"]},
+                    }
+                ]
+            }
+        )
+
+        list_result = format_validation_error_response(
+            resource_type="sources",
+            product="stream",
+            group_id="default",
+            body=list_body,
+            validation_errors=list_errors,
+        )
+        list_actual = list_result["errors"][0]["actual_value"]
+        assert "CANARY_TOKEN_0" not in list_actual
+        assert "CANARY_TOKEN_1" not in list_actual
+        assert json.loads(list_actual) == ["[REDACTED]", "[REDACTED]"]
+
+    def test_non_present_union_type_field_does_not_over_redact_item(self) -> None:
+        """Only treat type_field as a traversed sensitive key when it exists in item."""
+        validation_errors = [
+            ValidationErrorDetails(
+                object_index=0,
+                object_type="auth",
+                field_path="auth.host",
+                error_type="missing",
+                error_message="Field required",
+                raw_location=("body", "items", 0, "auth", "host"),
+            )
+        ]
+        body = json.dumps({"items": [{"id": "src-1", "type": "http", "port": 8080, "apiKey": "CANARY_KEY"}]})
+
+        result = format_validation_error_response(
+            resource_type="sources",
+            product="stream",
+            group_id="default",
+            body=body,
+            validation_errors=validation_errors,
+        )
+        redacted = json.loads(result["errors"][0]["actual_value"])
+        assert redacted == {"id": "src-1", "type": "http", "port": 8080, "apiKey": "[REDACTED]"}
+        assert "CANARY_KEY" not in result["errors"][0]["actual_value"]
 
     def test_uses_default_message_when_no_errors(self) -> None:
         """Uses default message when validation_errors list is empty."""
@@ -1167,3 +1332,75 @@ class TestReportResponseValidationError:
         assert "CANARY-RAW-EXC" not in log_message
         assert "CANARY-CAUSE-SECRET" not in log_message
         assert "CANARY-BODY-SECRET" not in log_message
+
+    async def test_list_packs_validation_error_redacts_cribl_canary_secrets_end_to_end(self, tmp_path: Path) -> None:
+        """End-to-end FastMCP list_packs call redacts Cribl secret keys on schema-invalid pack payloads."""
+        mock_packs = {
+            "count": 1,
+            "items": [
+                {
+                    "id": "canary-pack",
+                    "awsSecretKey": "CANARY_AWS_SECRET_KEY",
+                    "connectionString": "CANARY_AZURE_CONN_STRING",
+                    "privKey": "CANARY_SNMP_PRIV_KEY",
+                    "authKey": "CANARY_SNMP_AUTH_KEY",
+                }
+            ],
+        }
+        canaries = (
+            "CANARY_AWS_SECRET_KEY",
+            "CANARY_AZURE_CONN_STRING",
+            "CANARY_SNMP_PRIV_KEY",
+            "CANARY_SNMP_AUTH_KEY",
+        )
+
+        def _handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/auth/login"):
+                return httpx.Response(
+                    200,
+                    json={"token": "mock-token", "forcePasswordChange": False},
+                    request=request,
+                )
+            if request.url.path.endswith("/packs"):
+                return httpx.Response(200, json=mock_packs, request=request)
+            return httpx.Response(404, json={"message": f"Unhandled path: {request.url.path}"}, request=request)
+
+        config_file = tmp_path / "config.toml"
+        config_file.write_text(
+            """
+[leader]
+url = "https://leader.example.test/api/v1"
+username = "admin"
+password = "login-pass"
+""".strip(),
+            encoding="utf-8",
+        )
+
+        original_path = config_module.CONFIG_PATH
+        config_module.CONFIG_PATH = config_file
+        config_module.clear_config_cache()
+        mock_http_client = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
+        try:
+            with (
+                patch(
+                    "snc_cribl_mcp.client.cribl_client.get_http_client",
+                    new=AsyncMock(return_value=mock_http_client),
+                ),
+                patch(
+                    "snc_cribl_mcp.client.token_manager.get_http_client",
+                    new=AsyncMock(return_value=mock_http_client),
+                ),
+            ):
+                async with Client(app) as client:
+                    tool_result = await client.call_tool("list_packs", {})
+        finally:
+            await mock_http_client.aclose()
+            config_module.CONFIG_PATH = original_path
+            config_module.clear_config_cache()
+
+        output_text = str(tool_result)
+        assert "validation_error" in output_text
+        assert "[REDACTED]" in output_text
+        assert "canary-pack" in output_text
+        for canary in canaries:
+            assert canary not in output_text
