@@ -10,9 +10,9 @@ external systems like S3, REST APIs, databases, and other upstreams.
 
 import asyncio
 import contextlib
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Sequence
 from functools import partial
-from typing import Any, cast
+from typing import Any
 
 from cribl_control_plane import CriblControlPlane
 from cribl_control_plane.models.productscore import ProductsCore
@@ -27,12 +27,6 @@ from .common import (
     discover_product_group_ids,
 )
 from .lossless_api import collect_connectors
-
-type CollectorListMethod = Callable[..., Awaitable[Any]]
-
-
-class UnsupportedCollectorsSdkError(RuntimeError):
-    """Raised when the installed SDK lacks collector listing support."""
 
 
 async def collect_product_sources(
@@ -75,7 +69,6 @@ async def collect_product_sources(
     if discovery.early_result is not None:
         return discovery.early_result
 
-    collector_list_method = _require_collectors_list_method(client)
     group_ids = discovery.group_ids or []
 
     regular_task = asyncio.create_task(
@@ -88,7 +81,6 @@ async def collect_product_sources(
     collector_task = asyncio.create_task(
         _collect_collector_sources(
             coll_ctx,
-            collector_list_method=collector_list_method,
             group_ids=group_ids,
         )
     )
@@ -114,14 +106,12 @@ async def collect_product_sources(
 async def _collect_collector_sources(
     coll_ctx: CollectionContext,
     *,
-    collector_list_method: CollectorListMethod,
     group_ids: Sequence[str],
 ) -> ProductResult:
     """Collect collector sources for all groups of a product via the SDK.
 
     Args:
         coll_ctx: Collection context with client, product, timeout, ctx.
-        collector_list_method: Group-scoped SDK method used to list collector jobs.
         group_ids: Pre-discovered group IDs for the product.
 
     Returns:
@@ -139,7 +129,7 @@ async def _collect_collector_sources(
 
     result = await collect_items_via_sdk(
         collector_ctx,
-        collector_list_method,
+        coll_ctx.client.collectors.list_async,
         group_ids=group_ids,
     )
 
@@ -173,19 +163,6 @@ def filter_collector_jobs(jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
     """
     return [job for job in jobs if job.get("type") == "collection"]
-
-
-def _require_collectors_list_method(client: CriblControlPlane) -> CollectorListMethod:
-    """Return the collector list method or fail fast on unsupported SDK versions."""
-    collectors = getattr(client, "collectors", None)
-    list_async = getattr(collectors, "list_async", None)
-    if not callable(list_async):
-        msg = (
-            "Installed cribl-control-plane SDK does not expose client.collectors.list_async. "
-            "snc_cribl_mcp requires cribl-control-plane>=0.11.0."
-        )
-        raise UnsupportedCollectorsSdkError(msg)
-    return cast("CollectorListMethod", list_async)
 
 
 def _merge_source_results(
