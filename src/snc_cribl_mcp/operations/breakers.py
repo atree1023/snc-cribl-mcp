@@ -24,9 +24,9 @@ async def collect_product_breakers(
 ) -> ProductResult:
     """Fetch all configured event breakers for all groups of a product.
 
-    Unlike sources and destinations (which use SDK methods scoped to a
-    group/product), breakers do not have a corresponding SDK method. Therefore, this
-    function performs direct HTTP requests to the `/m/{group_id}/lib/breakers` endpoint.
+    Event breakers do not have a corresponding SDK method, so this function
+    uses ``collect_items_via_http`` to perform direct HTTP requests to the
+    ``/m/{group_id}/lib/breakers`` endpoint.
 
     Args:
         client: The Cribl Control Plane client.
