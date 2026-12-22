@@ -1902,8 +1902,17 @@ def test_regex_tool_param_types_enforce_max_length() -> None:
             adapter.validate_python("(a+)+$")
 
 
+@pytest.mark.parametrize(
+    ("item_regex", "exclude_item_regex"),
+    [
+        (r"(a+)+$", None),
+        (None, r"(a+)+$"),
+    ],
+)
 async def test_validate_resource_sync_rejects_backtracking_regex_without_stalling(
     monkeypatch: pytest.MonkeyPatch,
+    item_regex: str | None,
+    exclude_item_regex: str | None,
 ) -> None:
     """validate_resource_sync should fail fast on nested-quantifier regex filters before connecting."""
     connect_mock = AsyncMock(side_effect=AssertionError("connect_server_pair should not be called"))
@@ -1915,15 +1924,9 @@ async def test_validate_resource_sync_rejects_backtracking_regex_without_stallin
             "groups",
             "leader_a",
             "leader_b",
-            item_regex="(a+)+$",
+            item_regex=item_regex,
+            exclude_item_regex=exclude_item_regex,
         )
     elapsed = time.perf_counter() - started
 
     assert elapsed < 0.2
-    with pytest.raises(ValueError, match="nested quantifiers"):
-        await sync_module.validate_resource_sync(
-            "groups",
-            "leader_a",
-            "leader_b",
-            exclude_item_regex="(a+)+$",
-        )
