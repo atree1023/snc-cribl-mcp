@@ -379,7 +379,7 @@ def register(  # ruff: ignore[complex-structure, too-many-statements]
 
         plan_hash = _require_plan_hash(expected_plan_sha256)
         loaded = load_config_manifest(manifest_path)
-        stored_plan = state_store.get_plan(plan_hash, operation="commit_and_deploy_manifest")
+        stored_plan = await state_store.aget_plan(plan_hash, operation="commit_and_deploy_manifest")
         stored_targets = cast("list[dict[str, Any]]", stored_plan.get("targets", []))
         fleet_total = 0
         for target_plan in stored_targets:

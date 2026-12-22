@@ -788,7 +788,7 @@ async def plan_config_manifest_replication(
     intent = _intent(loaded, source_snapshot)
     effective_concurrency = resolve_manifest_concurrency(loaded.manifest, concurrency)
     prior_receipt = (
-        state_store.latest_receipt(manifest_path=loaded.relative_path, intent_sha256=str(intent["intent_sha256"]))
+        await state_store.alatest_receipt(manifest_path=loaded.relative_path, intent_sha256=str(intent["intent_sha256"]))
         if _manifest_leader_files(loaded.manifest)
         else None
     )
@@ -819,7 +819,7 @@ async def plan_config_manifest_replication(
         "plan_sha256": plan_sha256,
         "created_at": _now(),
     }
-    state_store.save_plan(
+    await state_store.asave_plan(
         plan_sha256=plan_sha256,
         operation="replicate_config_manifest",
         intent_sha256=str(intent["intent_sha256"]),
@@ -1068,7 +1068,7 @@ async def execute_config_manifest_replication(  # ruff: ignore[complex-structure
     resume_details: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Execute a reviewed replication plan and emit a durable apply receipt."""
-    stored = state_store.get_plan(expected_plan_sha256, operation="replicate_config_manifest")
+    stored = await state_store.aget_plan(expected_plan_sha256, operation="replicate_config_manifest")
     loaded = load_config_manifest(manifest_path)
     if stored.get("manifest_path") != loaded.relative_path:
         msg = "The reviewed plan belongs to a different manifest path."
@@ -1108,7 +1108,9 @@ async def execute_config_manifest_replication(  # ruff: ignore[complex-structure
     drift_policy = on_drift or loaded.manifest.options.on_drift
     prior = resume_details or {}
     stored_receipt = (
-        state_store.get_receipt(receipt_sha256=stored["prior_receipt_sha256"]) if stored.get("prior_receipt_sha256") else {}
+        await state_store.aget_receipt(receipt_sha256=stored["prior_receipt_sha256"])
+        if stored.get("prior_receipt_sha256")
+        else {}
     )
     receipts = {**stored_receipt.get("targets", {}), **{target: _detail_receipt(detail) for target, detail in prior.items()}}
     progress["phase"] = "revalidating"
@@ -1231,7 +1233,7 @@ async def execute_config_manifest_replication(  # ruff: ignore[complex-structure
     }
     receipt_sha256 = canonical_json_digest(receipt_body)
     receipt = {**receipt_body, "receipt_sha256": receipt_sha256}
-    state_store.save_receipt(
+    await state_store.asave_receipt(
         receipt_sha256=receipt_sha256,
         job_id=job_context.job_id,
         intent_sha256=str(current_intent["intent_sha256"]),
@@ -1490,7 +1492,7 @@ async def check_manifest_receipt_validity(
 ) -> dict[str, Any]:
     """Check whether an apply receipt still authorizes commit/deploy without mutating configuration."""
     loaded = load_config_manifest(manifest_path)
-    receipt = state_store.get_receipt(receipt_sha256=apply_receipt_sha256, job_id=apply_job_id)
+    receipt = await state_store.aget_receipt(receipt_sha256=apply_receipt_sha256, job_id=apply_job_id)
     receipt_targets = cast("dict[str, dict[str, Any]]", receipt.get("targets", {}))
     selected_targets = sorted(receipt_targets)
     if target is not None:
@@ -1592,7 +1594,7 @@ async def plan_manifest_commit_deploy(
 ) -> dict[str, Any]:
     """Build and store a receipt-gated commit/deploy plan for all applied targets."""
     loaded = load_config_manifest(manifest_path)
-    receipt = state_store.get_receipt(receipt_sha256=apply_receipt_sha256, job_id=apply_job_id)
+    receipt = await state_store.aget_receipt(receipt_sha256=apply_receipt_sha256, job_id=apply_job_id)
     if receipt.get("manifest_path") != loaded.relative_path or receipt.get("manifest_sha256") != loaded.manifest_sha256:
         msg = "The apply receipt does not match the current manifest."
         raise ValueError(msg)
@@ -1657,7 +1659,7 @@ async def plan_manifest_commit_deploy(
     }
     plan_sha256 = canonical_json_digest(body)
     stored = {**body, "plan_sha256": plan_sha256, "created_at": _now()}
-    state_store.save_plan(
+    await state_store.asave_plan(
         plan_sha256=plan_sha256,
         operation="commit_and_deploy_manifest",
         intent_sha256=str(receipt["intent_sha256"]),
@@ -1692,7 +1694,7 @@ async def execute_manifest_commit_deploy(  # ruff: ignore[complex-structure, too
     resume_details: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Commit and deploy receipt-guarded changes to target leaders in parallel."""
-    stored = state_store.get_plan(expected_plan_sha256, operation="commit_and_deploy_manifest")
+    stored = await state_store.aget_plan(expected_plan_sha256, operation="commit_and_deploy_manifest")
     loaded = load_config_manifest(manifest_path)
     if stored.get("manifest_path") != loaded.relative_path or stored.get("manifest_sha256") != loaded.manifest_sha256:
         msg = "The reviewed commit/deploy plan does not match the current manifest."
@@ -1700,7 +1702,7 @@ async def execute_manifest_commit_deploy(  # ruff: ignore[complex-structure, too
     if stored.get("message") != message or bool(stored.get("push")) != push:
         msg = "The commit message or push option changed after review."
         raise ValueError(msg)
-    receipt = state_store.get_receipt(receipt_sha256=str(stored["receipt_sha256"]))
+    receipt = await state_store.aget_receipt(receipt_sha256=str(stored["receipt_sha256"]))
     expected = _expected_target_plans(stored)
     groups = cast("list[str]", stored["groups"])
     targets = sorted(expected)
