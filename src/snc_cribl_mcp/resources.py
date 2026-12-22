@@ -10,7 +10,7 @@ from typing import Any
 
 from fastmcp import Context, FastMCP
 
-from .tools.common import collect_for_products, resolve_tool_deps
+from .tools.common import collect_for_products, resolve_tool_deps_async
 
 
 def register(app: FastMCP, *, deps: SimpleNamespace) -> None:  # ruff: ignore[complex-structure] (many nested resource definitions)
@@ -117,7 +117,7 @@ def register(app: FastMCP, *, deps: SimpleNamespace) -> None:  # ruff: ignore[co
         tags={"groups", "config"},
     )
     async def get_groups(ctx: Context) -> dict[str, Any]:
-        resolved_deps = resolve_tool_deps(deps, server=None)
+        resolved_deps = await resolve_tool_deps_async(deps, server=None)
         data = await _collect_resource_payload(
             ctx,
             collect_fn=deps.collect_product_groups,
@@ -136,7 +136,7 @@ def register(app: FastMCP, *, deps: SimpleNamespace) -> None:  # ruff: ignore[co
         tags={"sources", "config"},
     )
     async def get_sources(ctx: Context) -> dict[str, Any]:
-        resolved_deps = resolve_tool_deps(deps, server=None)
+        resolved_deps = await resolve_tool_deps_async(deps, server=None)
         data = await _collect_resource_payload(
             ctx,
             collect_fn=deps.collect_product_sources,
@@ -155,7 +155,7 @@ def register(app: FastMCP, *, deps: SimpleNamespace) -> None:  # ruff: ignore[co
         tags={"destinations", "config"},
     )
     async def get_destinations(ctx: Context) -> dict[str, Any]:
-        resolved_deps = resolve_tool_deps(deps, server=None)
+        resolved_deps = await resolve_tool_deps_async(deps, server=None)
         data = await _collect_resource_payload(
             ctx,
             collect_fn=deps.collect_product_destinations,
@@ -174,7 +174,7 @@ def register(app: FastMCP, *, deps: SimpleNamespace) -> None:  # ruff: ignore[co
         tags={"pipelines", "config"},
     )
     async def get_pipelines(ctx: Context) -> dict[str, Any]:
-        resolved_deps = resolve_tool_deps(deps, server=None)
+        resolved_deps = await resolve_tool_deps_async(deps, server=None)
         data = await _collect_resource_payload(
             ctx,
             collect_fn=deps.collect_product_pipelines,
@@ -193,7 +193,7 @@ def register(app: FastMCP, *, deps: SimpleNamespace) -> None:  # ruff: ignore[co
         tags={"routes", "config"},
     )
     async def get_routes(ctx: Context) -> dict[str, Any]:
-        resolved_deps = resolve_tool_deps(deps, server=None)
+        resolved_deps = await resolve_tool_deps_async(deps, server=None)
         data = await _collect_resource_payload(
             ctx,
             collect_fn=deps.collect_product_routes,
@@ -212,7 +212,7 @@ def register(app: FastMCP, *, deps: SimpleNamespace) -> None:  # ruff: ignore[co
         tags={"breakers", "config"},
     )
     async def get_breakers(ctx: Context) -> dict[str, Any]:
-        resolved_deps = resolve_tool_deps(deps, server=None)
+        resolved_deps = await resolve_tool_deps_async(deps, server=None)
         data = await _collect_resource_payload(
             ctx,
             collect_fn=deps.collect_product_breakers,
@@ -231,7 +231,7 @@ def register(app: FastMCP, *, deps: SimpleNamespace) -> None:  # ruff: ignore[co
         tags={"lookups", "config"},
     )
     async def get_lookups(ctx: Context) -> dict[str, Any]:
-        resolved_deps = resolve_tool_deps(deps, server=None)
+        resolved_deps = await resolve_tool_deps_async(deps, server=None)
         data = await _collect_resource_payload(
             ctx,
             collect_fn=deps.collect_product_lookups,
@@ -250,7 +250,7 @@ def register(app: FastMCP, *, deps: SimpleNamespace) -> None:  # ruff: ignore[co
         tags={"variables", "config"},
     )
     async def get_variables(ctx: Context) -> dict[str, Any]:
-        resolved_deps = resolve_tool_deps(deps, server=None)
+        resolved_deps = await resolve_tool_deps_async(deps, server=None)
         data = await _collect_resource_payload(
             ctx,
             collect_fn=deps.collect_product_variables,
@@ -269,7 +269,7 @@ def register(app: FastMCP, *, deps: SimpleNamespace) -> None:  # ruff: ignore[co
     )
     async def get_packs(ctx: Context) -> dict[str, Any]:
         _ = ctx
-        resolved_deps = resolve_tool_deps(deps, server=None)
+        resolved_deps = await resolve_tool_deps_async(deps, server=None)
         data = await _collect_top_level_resource_payload(
             collect_fn=deps.collect_packs,
             resolved_deps=resolved_deps,

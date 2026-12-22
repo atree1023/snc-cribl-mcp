@@ -99,7 +99,7 @@ async def create_control_plane(
 @asynccontextmanager
 async def connect_to_server(server: str | None) -> AsyncGenerator[ResolvedControlPlane]:
     """Resolve a configured server name and yield an authenticated SDK client."""
-    config = CriblConfig.resolve(server)
+    config = await CriblConfig.resolve_async(server)
     token_manager = get_token_manager(config)
     security = await token_manager.get_security()
     resolved_name = config.server_name or server or "default"

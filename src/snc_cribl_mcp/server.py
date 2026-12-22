@@ -137,7 +137,7 @@ async def list_groups_impl(ctx: Context, server: str | None = None) -> dict[str,
     """Return worker groups and Edge fleets from the Cribl deployment as JSON."""
     await ctx.info("Listing Cribl worker groups and Edge fleets.")
 
-    config = CriblConfig.resolve(server)
+    config = await CriblConfig.resolve_async(server)
     token_manager = get_token_manager(config)
     deps = SimpleNamespace(
         config=config,
@@ -168,7 +168,7 @@ def _register_capabilities() -> None:
     """Import tool and resource modules and register them with the app instance."""
     register_list_groups(app, impl=list_groups_impl)
     deps = SimpleNamespace(
-        resolve_config=CriblConfig.resolve,
+        resolve_config=CriblConfig.resolve_async,
         get_token_manager=get_token_manager,
         products=PRODUCTS,
         create_cp=create_control_plane,

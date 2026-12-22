@@ -5,6 +5,7 @@ from ``config.toml``. Server sections (for example, ``[golden.oak]``) are merged
 with ``[defaults]`` and selected by name at runtime.
 """
 
+import asyncio
 import getpass
 import logging
 import os
@@ -568,6 +569,26 @@ class CriblConfig(BaseModel):
 
         """
         return _load_config(resolve_server_name(server))
+
+    @classmethod
+    async def resolve_async(cls, server: str | None = None) -> CriblConfig:
+        """Resolve server config off the event loop in a worker thread.
+
+        Delegates to :meth:`resolve` via ``asyncio.to_thread`` so synchronous
+        file reads, local username lookup, and OS keyring IPC do not block
+        concurrent async handlers.
+
+        Args:
+            server: Optional server name from the tool parameter.
+
+        Returns:
+            Resolved CriblConfig instance.
+
+        Raises:
+            RuntimeError: When no valid configuration is found.
+
+        """
+        return await asyncio.to_thread(cls.resolve, server)
 
 
 __all__ = [

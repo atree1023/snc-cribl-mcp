@@ -4,6 +4,7 @@ Provides factories and helpers for registering tools with consistent patterns.
 """
 
 import asyncio
+import inspect
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -139,11 +140,15 @@ def build_tool_response(
     }
 
 
-def resolve_tool_deps(
+async def resolve_tool_deps_async(
     deps: SimpleNamespace,
     server: str | None,
 ) -> SimpleNamespace:
-    """Resolve per-request dependencies for a tool invocation.
+    """Resolve per-request dependencies for a tool or resource invocation.
+
+    Awaits ``deps.resolve_config(server)`` when it returns an awaitable
+    (such as ``CriblConfig.resolve_async``), and accepts a synchronous
+    return value directly for test stubs.
 
     Args:
         deps: Base dependency namespace with resolve_config and get_token_manager.
@@ -153,7 +158,8 @@ def resolve_tool_deps(
         Resolved dependency namespace containing config and token_manager.
 
     """
-    config = deps.resolve_config(server)
+    resolved = deps.resolve_config(server)
+    config = await resolved if inspect.isawaitable(resolved) else resolved
     token_manager = deps.get_token_manager(config)
     base = dict(vars(deps))
     base.pop("config", None)
@@ -184,7 +190,7 @@ async def generic_list_tool(
     """
     await ctx.info(tool_config.log_message)
 
-    resolved_deps = resolve_tool_deps(deps, server)
+    resolved_deps = await resolve_tool_deps_async(deps, server)
     deps_with_ctx = SimpleNamespace(**vars(resolved_deps), ctx=ctx)
 
     results = await collect_for_products(
@@ -202,5 +208,5 @@ __all__ = [
     "collect_for_products",
     "collect_products_concurrently",
     "generic_list_tool",
-    "resolve_tool_deps",
+    "resolve_tool_deps_async",
 ]
