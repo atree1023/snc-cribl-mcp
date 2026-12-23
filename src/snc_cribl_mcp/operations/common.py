@@ -322,6 +322,32 @@ def is_counted_sdk_response(response: object | None) -> bool:
     return _has_explicit_attribute(payload, "count")
 
 
+def _explicit_int_attribute(value: object, name: str) -> int | None:
+    """Return an explicit non-boolean integer attribute without triggering dynamic mocks."""
+    if not _has_explicit_attribute(value, name):
+        return None
+    raw = getattr(value, name, None)
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return raw
+    return None
+
+
+def _sdk_page_is_complete(response: object, *, page_item_count: int, collected_count: int) -> bool:
+    """Return whether SDK pagination metadata proves no further pages exist."""
+    if page_item_count == 0:
+        return True
+
+    payload = unwrap_sdk_response(response)
+    total_count = _explicit_int_attribute(payload, "total_count")
+    if total_count is not None:
+        offset = _explicit_int_attribute(payload, "offset")
+        if (offset is not None and offset + page_item_count >= total_count) or collected_count >= total_count:
+            return True
+
+    limit = _explicit_int_attribute(payload, "limit")
+    return limit is not None and limit > 0 and page_item_count < limit
+
+
 async def collect_paginated_sdk_response_items(
     response: object | None,
     *,
@@ -337,11 +363,14 @@ async def collect_paginated_sdk_response_items(
     current = response
     page = 1
     while current is not None:
-        items.extend(counted_sdk_response_items(current, context=f"{context} page {page}"))
+        page_items = counted_sdk_response_items(current, context=f"{context} page {page}")
+        items.extend(page_items)
         current_count = counted_sdk_response_count(current)
         if reported_count is None:
             reported_count = current_count
 
+        if _sdk_page_is_complete(current, page_item_count=len(page_items), collected_count=len(items)):
+            break
         if not _has_explicit_attribute(current, "next"):
             break
         next_func = getattr(current, "next", None)

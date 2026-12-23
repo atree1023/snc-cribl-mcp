@@ -75,6 +75,191 @@ async def test_sdk_pagination_holds_shared_permit_only_during_requests() -> None
     assert not permits.locked()
 
 
+class TestCollectPaginatedSdkResponseItems:
+    """Tests for metadata-aware termination in collect_paginated_sdk_response_items."""
+
+    async def test_stops_before_next_on_empty_page(self) -> None:
+        """An empty page terminates pagination without calling next()."""
+        next_mock = AsyncMock(side_effect=AssertionError("next() should not be called on an empty page"))
+        page = SimpleNamespace(result=SimpleNamespace(items=[], count=0), next=next_mock)
+
+        items, count = await collect_paginated_sdk_response_items(page)
+
+        assert items == []
+        assert count == 0
+        next_mock.assert_not_called()
+
+    async def test_stops_before_next_when_total_count_met_with_offset(self) -> None:
+        """Wrapped responses with offset + page size >= total_count stop before next()."""
+        next_mock = AsyncMock(side_effect=AssertionError("next() should not be called on completed page"))
+        page = SimpleNamespace(
+            result=SimpleNamespace(items=["a", "b"], count=2, offset=0, total_count=2),
+            next=next_mock,
+        )
+
+        items, count = await collect_paginated_sdk_response_items(page)
+
+        assert items == ["a", "b"]
+        assert count == 2
+        next_mock.assert_not_called()
+
+    async def test_stops_before_next_when_total_count_met_without_offset(self) -> None:
+        """Direct responses with collected items >= total_count stop before next()."""
+        next_mock = AsyncMock(side_effect=AssertionError("next() should not be called on completed page"))
+        page = SimpleNamespace(items=["a", "b"], total_count=2, next=next_mock)
+
+        items, count = await collect_paginated_sdk_response_items(page)
+
+        assert items == ["a", "b"]
+        assert count == 2
+        next_mock.assert_not_called()
+
+    async def test_follows_next_until_total_count_met_across_pages(self) -> None:
+        """Multi-page responses follow next() until total_count is reached, then stop."""
+        page2_next = AsyncMock(side_effect=AssertionError("next() should not be called after final page"))
+        page2 = SimpleNamespace(
+            result=SimpleNamespace(items=list(range(50, 70)), count=20, offset=50, limit=50, total_count=70),
+            next=page2_next,
+        )
+        page1_next = AsyncMock(return_value=page2)
+        page1 = SimpleNamespace(
+            result=SimpleNamespace(items=list(range(50)), count=50, offset=0, limit=50, total_count=70),
+            next=page1_next,
+        )
+
+        items, count = await collect_paginated_sdk_response_items(page1)
+
+        assert items == list(range(70))
+        assert count == 70
+        page1_next.assert_awaited_once()
+        page2_next.assert_not_called()
+
+    async def test_stops_before_next_on_partial_page_limit(self) -> None:
+        """A page shorter than a positive limit stops before next()."""
+        next_mock = AsyncMock(side_effect=AssertionError("next() should not be called on partial page"))
+        page = SimpleNamespace(result=SimpleNamespace(items=["a", "b"], limit=10), next=next_mock)
+
+        items, count = await collect_paginated_sdk_response_items(page)
+
+        assert items == ["a", "b"]
+        assert count is None
+        next_mock.assert_not_called()
+
+    async def test_continues_when_page_equals_limit_or_limit_non_positive(self) -> None:
+        """Full pages (len == limit) and non-positive limits continue calling next()."""
+        page2_next = AsyncMock(side_effect=AssertionError("next() should not be called on partial final page"))
+        page2 = SimpleNamespace(items=["c"], limit=2, next=page2_next)
+        page1_next = AsyncMock(return_value=page2)
+        page1 = SimpleNamespace(items=["a", "b"], limit=2, next=page1_next)
+
+        items, count = await collect_paginated_sdk_response_items(page1)
+        assert items == ["a", "b", "c"]
+        assert count == 3
+        page1_next.assert_awaited_once()
+        page2_next.assert_not_called()
+
+        zero_limit_next = AsyncMock(return_value=None)
+        zero_limit_page = SimpleNamespace(items=["only"], limit=0, next=zero_limit_next)
+        zero_items, zero_count = await collect_paginated_sdk_response_items(zero_limit_page)
+        assert zero_items == ["only"]
+        assert zero_count == 1
+        zero_limit_next.assert_awaited_once()
+
+    async def test_does_not_stop_early_on_per_page_count_without_total_count(self) -> None:
+        """Per-page count never terminates pagination when total_count and limit are absent."""
+        page2_next = AsyncMock(return_value=None)
+        page2 = SimpleNamespace(result=SimpleNamespace(items=["c"], count=1), next=page2_next)
+        page1_next = AsyncMock(return_value=page2)
+        page1 = SimpleNamespace(result=SimpleNamespace(items=["a", "b"], count=2), next=page1_next)
+
+        items, count = await collect_paginated_sdk_response_items(page1)
+
+        assert items == ["a", "b", "c"]
+        assert count == 3
+        page1_next.assert_awaited_once()
+        page2_next.assert_awaited_once()
+
+    async def test_ignores_boolean_metadata_and_dynamic_magicmock_attributes(self) -> None:
+        """Booleans and dynamic MagicMock attributes never trigger early termination."""
+        bool_next = AsyncMock(return_value=None)
+        bool_page = SimpleNamespace(
+            items=["a"],
+            total_count=True,
+            offset=False,
+            limit=True,
+            next=bool_next,
+        )
+        items, count = await collect_paginated_sdk_response_items(bool_page)
+        assert items == ["a"]
+        assert count == 1
+        bool_next.assert_awaited_once()
+
+        mock_page2 = MagicMock()
+        mock_page2.items = ["b"]
+        mock_page2.next = AsyncMock(return_value=None)
+        mock_page1 = MagicMock()
+        mock_page1.items = ["a"]
+        mock_page1.next = AsyncMock(return_value=mock_page2)
+
+        mock_items, mock_count = await collect_paginated_sdk_response_items(mock_page1)
+        assert mock_items == ["a", "b"]
+        assert mock_count == 2
+        mock_page1.next.assert_awaited_once()
+        mock_page2.next.assert_awaited_once()
+
+    async def test_real_sdk_list_groups_avoids_trailing_http_request(self) -> None:
+        """Real cribl-control-plane pagination stops without an extra ?offset=N HTTP request."""
+        single_page_requests: list[str] = []
+
+        def _single_page_handler(request: httpx.Request) -> httpx.Response:
+            single_page_requests.append(str(request.url))
+            groups = [{"id": f"group-{idx}", "name": f"Group {idx}"} for idx in range(5)]
+            return httpx.Response(
+                200,
+                json={"items": groups, "count": 5, "offset": 0, "totalCount": 5},
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_single_page_handler)) as http_client:
+            sdk_client = CriblControlPlane(
+                server_url="https://cribl.example.com/api/v1",
+                security=Security(bearer_auth="test-token"),
+                async_client=http_client,
+            )
+            groups = await list_groups_minimal(sdk_client, product=ProductsCore.STREAM, timeout_ms=5000)
+
+        assert len(groups) == 5
+        assert len(single_page_requests) == 1
+
+        two_page_requests: list[str] = []
+
+        def _two_page_handler(request: httpx.Request) -> httpx.Response:
+            two_page_requests.append(str(request.url))
+            offset = int(request.url.params.get("offset", "0"))
+            all_groups = [{"id": f"group-{idx}", "name": f"Group {idx}"} for idx in range(70)]
+            page_slice = all_groups[offset : offset + 50]
+            return httpx.Response(
+                200,
+                json={
+                    "items": page_slice,
+                    "count": len(page_slice),
+                    "offset": offset,
+                    "limit": 50,
+                    "totalCount": 70,
+                },
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_two_page_handler)) as http_client:
+            sdk_client = CriblControlPlane(
+                server_url="https://cribl.example.com/api/v1",
+                security=Security(bearer_auth="test-token"),
+                async_client=http_client,
+            )
+            groups = await list_groups_minimal(sdk_client, product=ProductsCore.STREAM, timeout_ms=5000)
+
+        assert len(groups) == 70
+        assert len(two_page_requests) == 2
+
+
 class TestSerializeModel:
     """Tests for the serialize_model helper function."""
 
