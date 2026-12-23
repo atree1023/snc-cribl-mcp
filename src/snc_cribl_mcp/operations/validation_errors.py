@@ -209,7 +209,11 @@ def _extract_field_value(
     *,
     item: dict[str, Any] | _Unset | None = _UNSET,
 ) -> JsonValue:
-    """Extract the actual field value from the response body or a pre-parsed item.
+    """Extract the parent container for a field from the response body or a pre-parsed item.
+
+    Navigates ``field_path[:-1]`` to return the container holding the failing field.
+    If traversal crosses a sensitive key, all values in the returned container are
+    redacted via ``_redact_all_values``.
 
     Args:
         body: The raw JSON response body.
@@ -219,7 +223,8 @@ def _extract_field_value(
         item: Optional pre-parsed item dictionary to avoid re-parsing ``body``.
 
     Returns:
-        The field value or None if not found.
+        The parent container (with all values redacted via ``_redact_all_values``
+        if traversal crossed a sensitive key), or None if not found.
 
     """
     resolved_item = _extract_item(body, index) if isinstance(item, _Unset) else item

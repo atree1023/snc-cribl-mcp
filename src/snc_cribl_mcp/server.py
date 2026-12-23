@@ -165,7 +165,7 @@ __all__ = [
 
 
 def _register_capabilities() -> None:
-    """Import tool and resource modules and register them with the app instance."""
+    """Register imported tool and resource modules with the app instance."""
     register_list_groups(app, impl=list_groups_impl)
     deps = SimpleNamespace(
         resolve_config=CriblConfig.resolve_async,
