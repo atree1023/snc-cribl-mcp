@@ -617,7 +617,9 @@ type LeaderDiffFilename = Annotated[
     Field(
         description=(
             "Literal relative Leader file path to diff; the default, local/cribl/groups.yml, records deployments. "
-            "Group paths, traversal segments, '.git', leading dashes, and Git pathspecs are rejected."
+            "Group paths, traversal segments, '.git', leading dashes, Git pathspecs, and sensitive Leader paths "
+            "(local/cribl/auth, local/cribl/auth/, local/cribl/git.yml, local/cribl/secrets, and .pem, .key, "
+            ".p12, .pfx, and .jks files) are rejected."
         ),
     ),
     AfterValidator(validate_leader_diff_filename),

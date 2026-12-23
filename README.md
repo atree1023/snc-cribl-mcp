@@ -549,13 +549,16 @@ Shows the configuration diff for one Stream worker group or Edge fleet/subfleet.
 
 - **File selection** matches either side of a rename. The diff, summary, pages and `diff_sha256` include only matching files. The separate `pending_diff_sha256` still covers every pending group change.
 - **Baselines:** `compare_to="deployed"` validates the complete pending deployment against the active `configVersion`; `compare_to="head"` shows only uncommitted changes.
-- **Returns:** A bounded diff plus hashes and summaries of the complete diff. `diff_line_limit` is enforced locally across all returned hunk lines, even if Cribl ignores its own limit. `diff_page` reports truncation, total/returned lines, and `next_line_offset`; pass that offset as `line_offset` to continue with the same baseline and filename. Check `diff_sha256` between pages to detect drift.
+- **Returns:** A bounded diff plus hashes (`diff_sha256` and `pending_diff_sha256`) and summaries of the full unredacted diff. `diff_line_limit` is enforced locally across all returned hunk lines, even if Cribl ignores its own limit. `diff_page` reports truncation, total/returned lines, and `next_line_offset`; pass that offset as `line_offset` to continue with the same baseline and filename. Check `diff_sha256` between pages to detect drift.
+- **Secret redaction:** Returned hunk lines replace secrets with `[REDACTED]`, covering PEM private key blocks, credentialed URLs, Bearer tokens, and sensitive JSON, YAML, and inline key-value pairs. Both `diff_sha256` and `pending_diff_sha256` cover the full unredacted diff before redaction.
 - **Size limits:** Diff pages also cap serialized content at 256 KB and 100 files, and clip exceptionally long strings with `content_truncated=true`. `diff_line_limit=0` removes only the line cap. Use `filename` to narrow large file sets. `upstream_truncated=true` means Cribl did not return a complete diff.
 
 #### `get_leader_git_diff`
 
 Shows a Leader-scoped file diff, defaulting to `local/cribl/groups.yml`, which records deployed group/fleet versions.
-Use it when a plan is blocked by pre-existing Leader deployment metadata, or set `filename` to inspect another Leader file before committing it. It uses the same local line/byte limits and `line_offset` continuation as `get_group_git_diff`.
+Use it when a plan is blocked by pre-existing Leader deployment metadata, or set `filename` to inspect another Leader file before committing it. It uses the same local line/byte limits, `line_offset` continuation, `[REDACTED]` hunk redaction, and full unredacted `diff_sha256` hashing as `get_group_git_diff`.
+
+Sensitive Leader paths are blocked: `local/cribl/auth`, `local/cribl/auth/`, `local/cribl/git.yml`, `local/cribl/secrets`, and `.pem`, `.key`, `.p12`, `.pfx`, and `.jks` files cannot be diffed over MCP.
 
 The tool checks the full status for the requested file. For a default-only fleet mapping that has no pending file, it checks the full Leader diff and returns only exact path matches. Missing or incomplete evidence blocks a mapping receipt. After a mapping write, the manifest also requires a reviewable change to `local/cribl/fleet-mappings.yml`.
 

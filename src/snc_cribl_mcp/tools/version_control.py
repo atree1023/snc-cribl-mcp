@@ -134,7 +134,8 @@ def register(  # ruff: ignore[complex-structure]
             "shows only pending uncommitted changes. The response includes a full pending_diff_sha256 drift guard. "
             "diff_line_limit bounds returned hunk lines across all files. Responses also have byte/file caps. "
             "Use diff_page.next_line_offset as line_offset to continue, or filename for one file. "
-            "diff_line_limit=0 removes only the line cap. Hashes and summaries cover the full diff."
+            "diff_line_limit=0 removes only the line cap. Returned hunk lines redact secrets with [REDACTED], "
+            "while diff_sha256, pending_diff_sha256, and summaries cover the full unredacted diff."
         ),
         annotations={
             "title": "Get group or fleet Git diff",
@@ -152,7 +153,7 @@ def register(  # ruff: ignore[complex-structure]
         diff_line_limit: DiffLineLimit = 1000,
         line_offset: DiffLineOffset = 0,
     ) -> dict[str, Any]:
-        """Get one group/fleet diff with deployed and pending baselines."""
+        """Get a group/fleet diff with [REDACTED] hunk lines and full unredacted diff_sha256/pending_diff_sha256 hashes."""
         validated_filename = validate_group_diff_filename(filename)
         await ctx.info(f"Getting the Cribl {product} configuration diff for '{group}'.")
         return await diff_impl(
@@ -170,9 +171,10 @@ def register(  # ruff: ignore[complex-structure]
         description=(
             "Get a Leader-scoped file diff; filename defaults to local/cribl/groups.yml, which records deployments. "
             "Use this when a commit/deploy plan reports pre-existing Leader deployment-metadata changes; group-scoped "
-            "diffs intentionally cannot inspect this file. diff_line_limit bounds returned hunk lines locally; "
-            "byte/file caps also apply, even with diff_line_limit=0. Use diff_page.next_line_offset as line_offset "
-            "to continue. Hashes and summaries cover the full diff."
+            "diffs intentionally cannot inspect this file. Sensitive Leader auth, secrets, Git credential, and key "
+            "files are blocked. diff_line_limit bounds returned hunk lines locally; byte/file caps also apply, even "
+            "with diff_line_limit=0. Use diff_page.next_line_offset as line_offset to continue. Returned hunk lines "
+            "redact secrets with [REDACTED], while diff_sha256 and summaries cover the full unredacted diff."
         ),
         annotations={
             "title": "Get Leader deployment metadata diff",
@@ -187,7 +189,10 @@ def register(  # ruff: ignore[complex-structure]
         filename: LeaderDiffFilename = "local/cribl/groups.yml",
         line_offset: DiffLineOffset = 0,
     ) -> dict[str, Any]:
-        """Get a bounded diff of one explicitly selected Leader file."""
+        """Get a bounded diff of one non-sensitive Leader file with [REDACTED] hunk lines and unredacted diff_sha256.
+
+        Blocks sensitive Leader auth, secrets, Git credential, and key files.
+        """
         validated_filename = validate_leader_diff_filename(filename)
         await ctx.info("Getting the Cribl Leader deployment-metadata diff.")
         return await leader_diff_impl(
