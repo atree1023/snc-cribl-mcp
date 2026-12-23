@@ -290,7 +290,8 @@ def register(app: FastMCP, *, deps: SimpleNamespace) -> None:  # ruff: ignore[co
             "an uploaded source identifier returned by upload_pack (the default safe path), or an https:// / "
             "git+https:// remote URL whose host is explicitly allowlisted in allowed_pack_source_hosts in "
             "config.toml. Remote URLs are rejected by default unless allowlisted; allowlisted https:// Pack "
-            "archives are fetched on the MCP server (without following redirects) and uploaded before install. "
+            "archives are fetched on the MCP server (without following redirects), blocking unsafe IP ranges "
+            "and pinning connections to a validated IP to prevent DNS rebinding, and uploaded before install. "
             "Disallowed schemes and embedded credentials are rejected. allowCustomFunctions defaults to false "
             "and true is rejected unless allow_custom_pack_functions = true is configured in config.toml. "
             f"{_PACK_SCOPE_DESCRIPTION}"
@@ -347,9 +348,10 @@ def register(app: FastMCP, *, deps: SimpleNamespace) -> None:  # ruff: ignore[co
     @app.tool(
         name="upload_pack",
         description=(
-            "Upload a local .crbl Pack file and return the source value to pass to install_pack. "
-            "Files must be regular .crbl files inside the configured pack_upload_dir (symlinks are rejected) "
-            "and must not exceed max_pack_upload_bytes. "
+            "Upload a local .crbl Pack file and return the source value to pass to install_pack or update_pack. "
+            "Uploads are rejected until pack_upload_dir is configured in config.toml. "
+            "Files must be regular .crbl files inside the configured pack_upload_dir (symlinks and path traversal "
+            "are rejected) and must not exceed max_pack_upload_bytes (default 100 MiB). "
             f"{_PACK_SCOPE_DESCRIPTION}"
         ),
         annotations={
@@ -405,7 +407,8 @@ def register(app: FastMCP, *, deps: SimpleNamespace) -> None:  # ruff: ignore[co
             "Upgrade an installed Cribl Pack from an uploaded source identifier returned by upload_pack (the "
             "default safe path), or an https:// / git+https:// remote URL whose host is explicitly allowlisted "
             "in allowed_pack_source_hosts in config.toml. Remote URLs are rejected by default unless allowlisted; "
-            "allowlisted https:// Pack archives are fetched on the MCP server (without following redirects) and "
+            "allowlisted https:// Pack archives are fetched on the MCP server (without following redirects), "
+            "blocking unsafe IP ranges and pinning connections to a validated IP to prevent DNS rebinding, and "
             "uploaded before upgrade. Disallowed schemes and embedded credentials are rejected. "
             "allow_custom_functions defaults to false and true is rejected unless allow_custom_pack_functions = true "
             f"is configured in config.toml. {_PACK_SCOPE_DESCRIPTION}"
