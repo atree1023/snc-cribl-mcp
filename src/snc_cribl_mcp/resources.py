@@ -72,7 +72,8 @@ def register(app: FastMCP, *, deps: SimpleNamespace) -> None:  # ruff: ignore[co
             resolved_deps: Dependencies resolved for the current server.
 
         Returns:
-            Collected result dictionary, or an error payload on failure.
+            Collected result dictionary, or a structured error payload whose
+            error message is sanitized via ``sanitize_exception_message``.
 
         """
         security = await resolved_deps.token_manager.get_security()
@@ -90,15 +91,16 @@ def register(app: FastMCP, *, deps: SimpleNamespace) -> None:  # ruff: ignore[co
                 }
 
     def _build_response(section: str, data: dict[str, Any], *, base_url: str) -> dict[str, Any]:
-        """Build a standard resource response with metadata.
+        """Build a standard resource response with metadata and redacted payload data.
 
         Args:
             section: Name of the data section (e.g., "groups", "sources").
-            data: Collected data to include in the response.
+            data: Collected data to pass through ``redact_sensitive_values`` before
+                including it in the response.
             base_url: Base URL used for the request.
 
         Returns:
-            Response dictionary with timestamp, base_url, and data section.
+            Response dictionary with timestamp, base_url, and redacted data section.
 
         """
         timestamp = datetime.now(UTC).isoformat()

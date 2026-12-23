@@ -42,7 +42,8 @@ async def collect_products_concurrently(
         products: Ordered sequence of Cribl products to collect.
         collect_one: Async callback invoked once per product.
         downgrade_errors: When True, convert collector exceptions into structured
-            error payloads per product instead of failing the whole request.
+            error payloads per product (with error messages sanitized via
+            ``sanitize_exception_message``) instead of failing the whole request.
 
     Returns:
         Dictionary mapping product names to their collected results in the exact
@@ -84,7 +85,8 @@ async def collect_for_products(
         requires_security: Whether the collector requires a security parameter.
         collector_kwargs: Extra keyword arguments forwarded to the collector.
         downgrade_errors: When True, convert per-product exceptions into structured
-            error payloads instead of propagating them.
+            error payloads (with error messages sanitized via
+            ``sanitize_exception_message``) instead of propagating them.
 
     Returns:
         Dictionary mapping product names to their collected results.
@@ -124,15 +126,16 @@ def build_tool_response(
     section_name: str,
     data: dict[str, ProductResult],
 ) -> dict[str, Any]:
-    """Build a standard tool response with metadata.
+    """Build a standard tool response with metadata and redacted payload data.
 
     Args:
         deps: Dependencies namespace with config.
         section_name: Name of the data section (e.g., "sources", "destinations").
-        data: Collected data to include in the response.
+        data: Collected data to pass through ``redact_sensitive_values`` before
+            including it in the response.
 
     Returns:
-        Standard response dictionary with metadata.
+        Standard response dictionary with metadata and redacted section data.
 
     """
     return {

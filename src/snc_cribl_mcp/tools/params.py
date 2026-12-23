@@ -255,8 +255,8 @@ type ComparePayloads = Annotated[
     bool,
     Field(
         description=(
-            "Include canonical source and target payloads for items present on both sides. Oversized responses drop "
-            "payloads first."
+            "Include canonical source and target payloads (with sensitive fields redacted to [REDACTED]) for items "
+            "present on both sides. Oversized responses drop payloads first."
         ),
     ),
 ]
@@ -288,7 +288,10 @@ type SettingsValidateAfter = Annotated[
     bool,
     Field(description="Re-read the target settings afterwards and attach a validation result. Does not change the action."),
 ]
-type SettingsPayloads = Annotated[bool, Field(description="Include the raw source and target settings in the response.")]
+type SettingsPayloads = Annotated[
+    bool,
+    Field(description="Include full source and target settings in the response, with sensitive fields redacted to [REDACTED]."),
+]
 
 # Local users
 
@@ -364,7 +367,8 @@ type ConfigDetail = Annotated[
     ConfigObjectDetail,
     Field(
         description=(
-            "'summary' returns compact rows, 'refs' also fills dependency refs, and 'full' adds each object's raw payload."
+            "'summary' returns compact rows, 'refs' also fills dependency refs, and 'full' adds each object's full "
+            "payload with sensitive fields redacted to [REDACTED]."
         ),
     ),
 ]
@@ -404,7 +408,8 @@ type PackDetail = Annotated[
     PackObjectDetail,
     Field(
         description=(
-            "'full' adds each object's raw payload and needs a concrete kind; 'summary' and 'refs' return the same rows."
+            "'full' adds each object's full payload (with sensitive fields redacted to [REDACTED]) and needs a "
+            "concrete kind; 'summary' and 'refs' return the same rows."
         ),
     ),
 ]
