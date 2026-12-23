@@ -40,7 +40,7 @@ uv run ty check                            # then type check
 uv run python scripts/check_dead_code.py   # AST reachability gate (also run by uv run pytest)
 # pyproject's ruff `ignore` uses rule names, not codes; after a ruff upgrade, check them for renames (0.17 renamed 12).
 # Ruff `flake8-tidy-imports` bans `from __future__ import annotations` (`pyproject.toml` banned-api) because Python 3.15+ evaluates annotations lazily by default (PEP 649 / PEP 749).
-# `scripts/check_dead_code.py` walks `src/snc_cribl_mcp/` from `snc_cribl_mcp.server:main` without importing `tests/`; any orphaned module or unreachable top-level function, class, type alias, variable, or `__all__` re-export fails `uv run pytest` unless allowlisted in `TEST_HOOK_ALLOWLIST`.
+# `scripts/check_dead_code.py` walks `src/snc_cribl_mcp/` from `snc_cribl_mcp.server:main` without importing or scanning `tests/`; any orphaned module, unreachable top-level function, class, type alias, variable, or unused `__all__` re-export fails `uv run pytest` unless allowlisted in `TEST_HOOK_ALLOWLIST`.
 ```
 
 ## Architecture Decisions
@@ -48,8 +48,8 @@ uv run python scripts/check_dead_code.py   # AST reachability gate (also run by 
 **Why three layers?**
 
 - **Client** (`client/`): Isolates authentication complexity, token refresh, and shared event-loop-scoped `httpx.AsyncClient` pooling (`client/http_pool.py`)
-- **Operations** (`operations/`): Contains all Cribl API logic; makes testing easier
-- **Tools** (`tools/`): Thin wrappers that register MCP tools; keeps FastMCP coupling minimal
+- **Operations** (`operations/`): Contains all Cribl API logic; makes testing easier. Route direct JSON HTTP calls through `direct_request_json` and `request_resolved_json` (`operations/common.py`) so they reuse the SDK-owned `httpx.AsyncClient` with bearer auth headers and configured timeouts.
+- **Tools** (`tools/`): Thin wrappers that register MCP tools; keeps FastMCP coupling minimal. Resolve per-request dependencies with `resolve_tool_deps_async` (`tools/common.py`) and `CriblConfig.resolve_async` (`config.py`) so config file reads, local username lookup, and OS keyring IPC run off the event loop via `asyncio.to_thread`.
 
 **Why two collection patterns?**
 
@@ -69,6 +69,7 @@ uv run python scripts/check_dead_code.py   # AST reachability gate (also run by 
 - Pack tools support both leader-level and distributed use. When `group` is provided, resolve it against the requested `product` (`stream` or `edge`) and pass `server_url=f"{base}/m/{resolved_group_id}"` to the SDK Pack methods.
 - `get_pack` is the single Pack inspection surface: without `kind`, it returns a bounded summary of Pack metadata, sources, destinations, pipelines, routes, settings, and knowledge; with a concrete `kind`, `object_id`, and `detail`, it drills into a Pack section or object. Use `cursor` and `limit` only with concrete section/category kinds.
 - Prefer SDK Pack subresources for `sources`, `destinations`, and `routes`; use read-only direct HTTP against `/p/{pack}/...` for Pack knowledge/settings categories that are missing from the installed SDK.
+- Pack uploads and remote installs enforce `PackSecurityPolicy` (`operations/packs.py`): local `.crbl` uploads must stay inside `pack_upload_dir`, stay within `max_pack_upload_bytes`, and reject symlinks (`lstat` plus `O_NOFOLLOW`). Remote HTTPS Pack downloads resolve and validate allowlisted hosts/IPs via `_resolve_pinned_download_target`, connect to the pinned IP with explicit `Host` and `sni_hostname`, and reject redirects.
 - SDK 0.14 list responses can wrap counted payloads under `result`; exhaust `next()` through the shared pagination helper for top-level Packs, Pack subresources, nodes, groups, and version-control target discovery.
 - SDK 0.14–0.15 have incomplete schemas that can discard nested or newer fields (for example, `local_search_datatype_schema_mapper` in pipelines, and OpenTelemetry input or Cribl Lake output fields on regular connectors). Keep group and Pack pipeline reads and pipeline writes on `operations/pipeline_api.py`, and keep regular group source (`/system/inputs`) and destination (`/system/outputs`) reads and writes on `operations/lossless_api.py` (`CONNECTOR_ENDPOINTS`, `collect_connectors`, `request_config`), using the SDK-owned HTTP client (backed by the shared event-loop-scoped `httpx.AsyncClient` pool in `client/http_pool.py`) and bearer security. Preserve every page, arbitrary fields, and explicit null values; do not restore generated serialization without round-trip contract tests. Saved collector jobs (`/lib/jobs`) and Pack source/destination subresources remain on SDK methods.
 - SDK 0.14–0.15 fix the routing-table id inside their request models (`routes.get_async()` takes no `id`, `update_async` has no `id_param` and its `id` argument only sets the body field, `append_async` has no `id`), and the route-group model has no `disabled` field. Keep routes on the direct HTTP transport in `operations/resource_actions.py` (`GET`/`PATCH /m/{group}/routes/default`, `POST .../routes/default/append`): a routes update replaces the whole table, so an SDK round trip silently re-enables a disabled route group. Route comparison treats absent `comments`/`groups` as empty and compares every other stored field. `list_routes`, `get_config_objects`, and `cribl://routes` read the same endpoint through `collect_items_via_http`, so `collect_product_routes` takes `security` like the breaker, lookup, and variable collectors.
@@ -97,7 +98,7 @@ uv run python scripts/check_dead_code.py   # AST reachability gate (also run by 
 - `commit_leader_config` requires explicit individual Leader `files`, defaults to dry-run and no push, and guards complete selected-file diffs plus Git state. Never pass an empty or omitted file list to a Leader commit.
 - Standalone `commit_and_deploy_all` jobs report durable fleet progress and Leader/fleet detail. Terminal `completed` includes success, noop, failed and skipped fleets; check outcome counters and `leaders_failed`. Preserve the manifest callback contract of one terminal report per fleet.
 - Version-control mutations always default to a dry-run. Execute only by returning the plan's exact `plan_sha256` as `expected_plan_sha256`; the implementation recomputes the plan and rejects state drift.
-- Mutation executions run in a worker-thread job and return immediately with a `job_id`; poll `get_config_deployment_job` for the bounded final result or request one target's detail. Jobs and resumable request metadata are persisted in SQLite, restored as `interrupted` after a process restart, retained in a bounded registry, and serialized per configured server.
+- Mutation executions run in a worker-thread job and return immediately with a `job_id`; poll `get_config_deployment_job` for the bounded final result or request one target's detail. Jobs and resumable request metadata are persisted in SQLite via `SqliteConnectionLifecycle` (`operations/sqlite_state.py`), which enforces WAL mode, POSIX `0o700` state-directory and `0o600` DB/WAL/SHM file permissions, and `weakref.finalize` cleanup while state stores offload SQLite I/O via `asyncio.to_thread`. Jobs are restored as `interrupted` after a process restart, retained in a bounded registry, and serialized per configured server.
 - Review plans return one capped changed-path preview plus complete path/diff digests. Execution results must not embed full plans, diffs, changed-path arrays, or raw SDK commit/deployment responses; use `get_group_git_diff` for scoped drill-down and `get_leader_git_diff` for `local/cribl/groups.yml`.
 - Group/fleet commits and diffs use a group-scoped SDK client. Deployments use the immutable hash of that group-scoped commit; the single-group tools then commit only `local/cribl/groups.yml` at Leader scope to record the active deployment version.
 - Commit/deploy order is fixed and shared by `commit_and_deploy_all` and `commit_and_deploy_manifest` (`operations/leader_git.py` holds the Leader half): commit each selected group/fleet with pending changes, deploy each at its own group-scoped commit, commit the Leader, push. Never deploy the hash of a Leader-scoped commit and never put `groups/...` paths in a Leader commit: Cribl reports a group's `git.commit` as a 7-character hash and a Leader commit as a 40-character hash, so deploying the Leader hash leaves `configVersion` permanently different from `git.commit`, and a Leader commit without an explicit Leader-only file list also commits other groups' edits without deploying them. Groups/fleets outside the selection keep their pending edits untouched.
@@ -119,6 +120,18 @@ uv run python scripts/check_dead_code.py   # AST reachability gate (also run by 
 - Repeated field/cause pairs are collapsed into one entry with `occurrence_count`
 - Leader overview can recover raw counted node items while retaining compact schema warnings
 - Never raises to caller; always returns gracefully
+
+**Secret redaction** (`operations/redaction.py`):
+
+- Use `is_sensitive_field_name`, `redact_sensitive_text`, `redact_sensitive_values`, and `sanitize_persisted_payload` to strip bearer tokens, auth headers, URL credentials, raw HTTP bodies, and secret config fields from tool responses and SQLite state before persistence or reload.
+
+**Exception sanitization** (`operations/validation_errors.py`, `operations/common.py`):
+
+- Format surfaced exceptions through `sanitize_exception_message` (`operations/validation_errors.py`), `exception_detail`, and `build_bounded_error_payload` (`operations/common.py`) so SDK/Pydantic validation errors omit raw `input_value` dumps, HTTP errors return bounded status summaries with redacted JSON bodies only, and errors never leak raw secrets.
+
+**Sensitive Leader path blocking** (`operations/version_control.py`):
+
+- `_is_sensitive_leader_path` (enforced by `validate_leader_diff_filename`) blocks Leader Git diffs targeting `local/cribl/auth`, `local/cribl/auth/...`, `local/cribl/secrets*`, `local/cribl/git.yml`, or `.pem`/`.key`/`.p12`/`.pfx`/`.jks` files.
 
 ## Testing Patterns
 
