@@ -48,7 +48,7 @@ The server handles authentication with bearer tokens, manages token refresh auto
   - Retrieve configured variables across all products and groups.
 - **Pack Management**:
   - List and inspect installed Packs.
-  - Install Packs from IDs, previously uploaded Pack files (`upload_pack`, the default safe path), or allowlisted `https://` / `git+https://` remote URLs.
+  - Install Packs from IDs, previously uploaded Pack files (`upload_pack`, the default safe path once `pack_upload_dir` is configured), or allowlisted `https://` / `git+https://` remote URLs.
   - Upload, upgrade, and uninstall Packs through the cribl-control-plane SDK.
 - **Cross-Leader Sync Workflows**:
   - Copy supported resources between configured leaders.
@@ -133,6 +133,11 @@ manifest_root = "manifests"
 # upload_pack as the default safe path. Configure allowed_pack_source_hosts with
 # explicit hostnames, *.domain wildcards, IPs, or CIDRs to permit remote sources.
 # allowed_pack_source_hosts = ["artifacts.internal.example", "10.20.0.0/16"]
+# Allowed base directory for local .crbl uploads via upload_pack (required before
+# local Pack uploads are permitted; symlinks are rejected).
+# pack_upload_dir = "packs"
+# Maximum local .crbl upload size in bytes (default: 100 MiB).
+# max_pack_upload_bytes = 104_857_600
 
 [golden.oak]
 url = "http://localhost:19000"
@@ -205,6 +210,8 @@ sqlite3 .snc-cribl-mcp/state.sqlite3 "
 | `[defaults]`              | `manifest_root`               | Safe root for YAML configuration manifests                                                                                                | No       |
 | `[defaults]` / `[server]` | `allow_custom_pack_functions` | Allow Packs to install or upgrade custom JavaScript functions (default: `false`; can be overridden per server)                            | No       |
 | `[defaults]` / `[server]` | `allowed_pack_source_hosts`   | Allowlist of remote Pack source hostnames, `*.domain` wildcards, IPs, or CIDRs (default: `[]`, denies remote URLs; overridable per server) | No       |
+| `[defaults]` / `[server]` | `pack_upload_dir`             | Allowed base directory for local `.crbl` uploads via `upload_pack` (default: unset, rejects local uploads; overridable per server)         | No       |
+| `[defaults]` / `[server]` | `max_pack_upload_bytes`       | Maximum local `.crbl` upload size in bytes for `upload_pack` (default: `104_857_600` / 100 MiB; overridable per server)                    | No       |
 | `[server]`                | `url`                         | Base URL of your Cribl deployment (auto-appends `/api/v1`)                                                                                | Yes      |
 | `[server]`                | `username`                    | On-prem username; defaults to local macOS user                                                                                            | No\*     |
 | `[server]`                | `password`                    | On-prem password; defaults to Keychain/env lookup                                                                                         | No\*     |
@@ -217,13 +224,15 @@ resolved username/password pair, but the password can come from macOS Keychain o
 
 ### Pack Security Policy
 
-Pack installation (`install_pack`) and upgrades (`update_pack`) enforce a default-deny security policy that can be configured in `[defaults]` and overridden per `[server]` section in `config.toml`:
+Pack uploads (`upload_pack`), installation (`install_pack`), and upgrades (`update_pack`) enforce a default-deny security policy that can be configured in `[defaults]` and overridden per `[server]` section in `config.toml`:
 
-- **Default-deny remote URLs:** When `allowed_pack_source_hosts` is empty (the default), all remote Pack URLs are rejected. Use `upload_pack` to upload a local `.crbl` file as the default safe path.
+- **Default-deny remote URLs:** When `allowed_pack_source_hosts` is empty (the default), all remote Pack URLs are rejected. Configure `pack_upload_dir` and use `upload_pack` to upload a local `.crbl` file as the default safe path.
+- **Local upload confinement (`upload_pack`):** Local Pack uploads fail closed when `pack_upload_dir` is unset. `file_path` must resolve to a regular `.crbl` file inside `pack_upload_dir` (relative paths resolve against `pack_upload_dir`), symlinks and path traversal are rejected, and file size is capped by `max_pack_upload_bytes` (default: 100 MiB / `104_857_600` bytes).
 - **Allowlist entries and validation:** `allowed_pack_source_hosts` accepts a list of exact hostnames, `*.domain` wildcards, IP addresses, or CIDR ranges. Entries are normalized (trimmed, lowercased, trailing `.` removed, deduplicated); blank entries and entries containing schemes (`://`), whitespace, or `@` are rejected.
 - **Allowed schemes and credential ban:** Only `https://` and `git+https://` remote URLs (or safe uploaded Pack identifiers) are allowed. Any URL with embedded credentials (such as `user:pass@` or `@` in the authority) is rejected.
 - **`localhost` block and `git+https://` matching:** `localhost` and `*.localhost` are blocked, and `git+https://` sources require an explicit hostname or `*.domain` wildcard (or IP literal) match in `allowed_pack_source_hosts` rather than DNS-to-IP/CIDR matching. For `https://` hostnames matched via IP/CIDR allowlist entries, every resolved IP must be allowlisted.
-- **MCP-side fetch for `https://` archives:** Allowlisted `https://` Pack archives are downloaded on the MCP server host with redirects disabled (`follow_redirects=False`; HTTP 3xx responses are rejected) and a 50 MiB size cap before being uploaded to Cribl.
+- **Unsafe IP range blocking:** Loopback, link-local, unspecified, multicast, and reserved IP ranges (including IPv4-mapped IPv6 addresses, which are unwrapped before range checks) are blocked even for allowlisted hostnames unless explicitly matched by an IP or CIDR entry in `allowed_pack_source_hosts`.
+- **MCP-side fetch and IP pinning for `https://` archives:** Allowlisted `https://` Pack archives resolve DNS once, validate every resolved IP, and pin the download connection to the first validated IP while preserving the `Host` header and TLS `sni_hostname` to prevent DNS rebinding. Downloads run on the MCP server host with redirects disabled (`follow_redirects=False`; HTTP 3xx responses are rejected) and a 50 MiB size cap before being uploaded to Cribl.
 - **Custom JavaScript functions opt-in:** Custom JavaScript functions in Packs are disabled by default (`allowCustomFunctions` / `allow_custom_functions` defaults to `false`). Passing `true` is rejected unless `allow_custom_pack_functions = true` is configured in `[defaults]` or the target server section.
 
 ## Usage
@@ -316,21 +325,21 @@ Gets one installed Pack by Pack ID. By default, this returns the Pack metadata p
 
 #### `install_pack`
 
-Installs a Pack using the SDK Pack request body as JSON: an `id` for an empty Pack, an uploaded source identifier returned by `upload_pack` (the default safe path), or an `https://` / `git+https://` remote URL whose host is allowlisted in `allowed_pack_source_hosts`. Remote URLs are rejected by default unless allowlisted; allowlisted `https://` archives are fetched on the MCP server host without following redirects (up to 50 MiB) and uploaded before install, while disallowed schemes and embedded credentials are rejected. `allowCustomFunctions` defaults to `false`, and `true` is rejected unless `allow_custom_pack_functions = true` is configured in `config.toml`. See [Pack Security Policy](#pack-security-policy) for full rules.
+Installs a Pack using the SDK Pack request body as JSON: an `id` for an empty Pack, an uploaded source identifier returned by `upload_pack` (the default safe path once `pack_upload_dir` is configured), or an `https://` / `git+https://` remote URL whose host is allowlisted in `allowed_pack_source_hosts`. Remote URLs are rejected by default unless allowlisted; allowlisted `https://` archives are fetched on the MCP server host without following redirects (up to 50 MiB), blocking unsafe IP ranges and pinning connections to a validated IP (preserving `Host` and TLS `sni_hostname` to prevent DNS rebinding), and uploaded before install, while disallowed schemes and embedded credentials are rejected. `allowCustomFunctions` defaults to `false`, and `true` is rejected unless `allow_custom_pack_functions = true` is configured in `config.toml`. See [Pack Security Policy](#pack-security-policy) for full rules.
 
 - **Returns:** JSON containing installed Pack metadata and any warnings returned by Cribl.
 - **Distributed scope:** Supports the same optional `product` and `group` arguments as `list_packs`.
 
 #### `upload_pack`
 
-Uploads a local `.crbl` Pack file and returns the uploaded `source` value to pass to `install_pack` or `update_pack`. This is the default safe path when remote Pack URLs are not allowlisted. `file_path` is resolved on the MCP server host. See [Pack Security Policy](#pack-security-policy).
+Uploads a local `.crbl` Pack file and returns the uploaded `source` value to pass to `install_pack` or `update_pack`. This is the default safe path when remote Pack URLs are not allowlisted, and fails closed until `pack_upload_dir` is configured in `config.toml`. `file_path` is resolved on the MCP server host (relative paths resolve against `pack_upload_dir`) and must point to a regular `.crbl` file inside `pack_upload_dir`; symlinks and path traversal are rejected, and uploads are capped by `max_pack_upload_bytes` (default: 100 MiB). See [Pack Security Policy](#pack-security-policy).
 
 - **Returns:** JSON containing the uploaded `source` value to pass to `install_pack` or `update_pack`.
 - **Distributed scope:** Supports the same optional `product` and `group` arguments as `list_packs`.
 
 #### `update_pack`
 
-Upgrades an installed Pack from an uploaded source identifier returned by `upload_pack` (the default safe path), or an `https://` / `git+https://` remote URL whose host is allowlisted in `allowed_pack_source_hosts`. Remote URLs are rejected by default unless allowlisted; allowlisted `https://` archives are fetched on the MCP server host without following redirects (up to 50 MiB) and uploaded before upgrade, while disallowed schemes and embedded credentials are rejected. `allow_custom_functions` defaults to `false`, and `true` is rejected unless `allow_custom_pack_functions = true` is configured in `config.toml`. See [Pack Security Policy](#pack-security-policy) for full rules.
+Upgrades an installed Pack from an uploaded source identifier returned by `upload_pack` (the default safe path once `pack_upload_dir` is configured), or an `https://` / `git+https://` remote URL whose host is allowlisted in `allowed_pack_source_hosts`. Remote URLs are rejected by default unless allowlisted; allowlisted `https://` archives are fetched on the MCP server host without following redirects (up to 50 MiB), blocking unsafe IP ranges and pinning connections to a validated IP (preserving `Host` and TLS `sni_hostname` to prevent DNS rebinding), and uploaded before upgrade, while disallowed schemes and embedded credentials are rejected. `allow_custom_functions` defaults to `false`, and `true` is rejected unless `allow_custom_pack_functions = true` is configured in `config.toml`. See [Pack Security Policy](#pack-security-policy) for full rules.
 
 - **Returns:** JSON containing the upgraded Pack metadata.
 - **Distributed scope:** Supports the same optional `product` and `group` arguments as `list_packs`.
