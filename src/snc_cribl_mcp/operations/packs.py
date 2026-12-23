@@ -1018,22 +1018,6 @@ def _validate_pack_source_static(
     return source, None
 
 
-def validate_pack_source(source: object, *, policy: PackSecurityPolicy | None = None) -> str:
-    """Validate a Pack source as a safe uploaded Pack identifier or allowlisted https/git+https URL."""
-    effective_policy = policy or PackSecurityPolicy()
-    validated_source, dns_target = _validate_pack_source_static(source, policy=effective_policy)
-    if dns_target is not None:
-        normalized_host, port = dns_target
-        resolved_ips = _resolve_host_ips(normalized_host, port)
-        _validate_resolved_ips(
-            normalized_host=normalized_host,
-            resolved_ips=resolved_ips,
-            allowed_hosts=effective_policy.allowed_source_hosts,
-            host_matched=False,
-        )
-    return validated_source
-
-
 async def validate_pack_source_async(source: object, *, policy: PackSecurityPolicy | None = None) -> str:
     """Asynchronously validate a Pack source, offloading CIDR-allowlist DNS resolution off the event loop."""
     effective_policy = policy or PackSecurityPolicy()
@@ -1934,7 +1918,6 @@ __all__ = [
     "update_pack",
     "upload_pack",
     "validate_pack_install_request_async",
-    "validate_pack_source",
     "validate_pack_source_async",
     "validate_pack_update_request_async",
     "validate_pack_upload_request",

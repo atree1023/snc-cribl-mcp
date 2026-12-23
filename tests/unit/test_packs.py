@@ -1147,9 +1147,9 @@ async def test_resolve_pack_group_scope_rejects_blank_missing_and_idless_matches
         "pack_name-1.2.3+build1.crbl",
     ],
 )
-def test_validate_pack_source_allows_uploaded_ids_without_allowlist(source: str) -> None:
+async def test_validate_pack_source_allows_uploaded_ids_without_allowlist(source: str) -> None:
     """Safe uploaded Pack identifiers should pass validation without any remote host allowlist."""
-    assert packs.validate_pack_source(source) == source
+    assert await packs.validate_pack_source_async(source) == source
 
 
 @pytest.mark.parametrize(
@@ -1188,16 +1188,16 @@ def test_validate_pack_source_allows_uploaded_ids_without_allowlist(source: str)
         ("pack.crbl\n", "whitespace or control"),
     ],
 )
-def test_validate_pack_source_rejects_disallowed_sources(source: str, match: str) -> None:
+async def test_validate_pack_source_rejects_disallowed_sources(source: str, match: str) -> None:
     """Disallowed schemes, credentials, unallowlisted remote URLs, and path traversal must be rejected."""
     with pytest.raises(ValueError, match=match):
-        packs.validate_pack_source(source)
+        await packs.validate_pack_source_async(source)
 
 
-def test_validate_pack_source_rejects_non_string_and_dns_failures(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_validate_pack_source_rejects_non_string_and_dns_failures(monkeypatch: pytest.MonkeyPatch) -> None:
     """Non-string sources, DNS resolution failures, and unallowlisted DNS answers must fail cleanly."""
     with pytest.raises(TypeError, match="must be a string"):
-        packs.validate_pack_source(123)
+        await packs.validate_pack_source_async(123)
 
     cidr_policy = packs.PackSecurityPolicy(allowed_source_hosts=("10.20.0.0/16",))
 
@@ -1207,11 +1207,11 @@ def test_validate_pack_source_rejects_non_string_and_dns_failures(monkeypatch: p
 
     monkeypatch.setattr(packs.socket, "getaddrinfo", _raise_gaierror)
     with pytest.raises(ValueError, match="Could not resolve Pack source host"):
-        packs.validate_pack_source("https://missing.example.invalid/pack.crbl", policy=cidr_policy)
+        await packs.validate_pack_source_async("https://missing.example.invalid/pack.crbl", policy=cidr_policy)
 
     monkeypatch.setattr(packs.socket, "getaddrinfo", lambda _host, _port, **_kwargs: [])
     with pytest.raises(ValueError, match="did not resolve to any IP address"):
-        packs.validate_pack_source("https://empty.example.invalid/pack.crbl", policy=cidr_policy)
+        await packs.validate_pack_source_async("https://empty.example.invalid/pack.crbl", policy=cidr_policy)
 
     monkeypatch.setattr(
         packs.socket,
@@ -1219,51 +1219,55 @@ def test_validate_pack_source_rejects_non_string_and_dns_failures(monkeypatch: p
         lambda _host, port, **_kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", port))],
     )
     with pytest.raises(ValueError, match="not in allowed_pack_source_hosts"):
-        packs.validate_pack_source("https://rebind.example.com/pack.crbl", policy=cidr_policy)
+        await packs.validate_pack_source_async("https://rebind.example.com/pack.crbl", policy=cidr_policy)
 
     with pytest.raises(ValueError, match="not allowed"):
-        packs.validate_pack_source("https://localhost/pack.crbl", policy=cidr_policy)
+        await packs.validate_pack_source_async("https://localhost/pack.crbl", policy=cidr_policy)
 
 
-def test_validate_pack_source_respects_operator_allowlist(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_validate_pack_source_respects_operator_allowlist(monkeypatch: pytest.MonkeyPatch) -> None:
     """Operator-configured allowed_source_hosts should permit explicit hosts and CIDRs and deny others."""
     policy = packs.PackSecurityPolicy(
         allowed_source_hosts=("artifacts.internal.local", "*.corp.internal", "10.20.0.0/16"),
     )
 
-    assert packs.validate_pack_source("https://artifacts.internal.local/pack.crbl", policy=policy) == (
+    assert await packs.validate_pack_source_async("https://artifacts.internal.local/pack.crbl", policy=policy) == (
         "https://artifacts.internal.local/pack.crbl"
     )
-    assert packs.validate_pack_source("git+https://packs.corp.internal/org/repo", policy=policy) == (
+    assert await packs.validate_pack_source_async("git+https://packs.corp.internal/org/repo", policy=policy) == (
         "git+https://packs.corp.internal/org/repo"
     )
-    assert packs.validate_pack_source("https://10.20.1.5/pack.crbl", policy=policy) == "https://10.20.1.5/pack.crbl"
-    assert packs.validate_pack_source("git+https://10.20.1.5/org/repo", policy=policy) == "git+https://10.20.1.5/org/repo"
+    assert await packs.validate_pack_source_async("https://10.20.1.5/pack.crbl", policy=policy) == (
+        "https://10.20.1.5/pack.crbl"
+    )
+    assert await packs.validate_pack_source_async("git+https://10.20.1.5/org/repo", policy=policy) == (
+        "git+https://10.20.1.5/org/repo"
+    )
 
     monkeypatch.setattr(
         packs.socket,
         "getaddrinfo",
         lambda _host, port, **_kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.20.9.9", port))],
     )
-    assert packs.validate_pack_source("https://internal-alias.example/pack.crbl", policy=policy) == (
+    assert await packs.validate_pack_source_async("https://internal-alias.example/pack.crbl", policy=policy) == (
         "https://internal-alias.example/pack.crbl"
     )
 
     # git+https must explicitly match an allowlisted host/IP rather than MCP-local DNS resolution.
     with pytest.raises(ValueError, match="must explicitly match allowed_pack_source_hosts"):
-        packs.validate_pack_source("git+https://internal-alias.example/org/repo", policy=policy)
+        await packs.validate_pack_source_async("git+https://internal-alias.example/org/repo", policy=policy)
 
     # Host-only allowlist rejects unallowlisted hosts without DNS resolution.
     host_only_policy = packs.PackSecurityPolicy(allowed_source_hosts=("artifacts.internal.local",))
     with pytest.raises(ValueError, match="not in allowed_pack_source_hosts"):
-        packs.validate_pack_source("https://other.example.com/pack.crbl", policy=host_only_policy)
+        await packs.validate_pack_source_async("https://other.example.com/pack.crbl", policy=host_only_policy)
     with pytest.raises(ValueError, match="not in allowed_pack_source_hosts"):
-        packs.validate_pack_source("https://10.20.1.5/pack.crbl", policy=host_only_policy)
+        await packs.validate_pack_source_async("https://10.20.1.5/pack.crbl", policy=host_only_policy)
 
     with pytest.raises(ValueError, match="Unsupported Pack source URL scheme"):
-        packs.validate_pack_source("http://artifacts.internal.local/pack.crbl", policy=policy)
+        await packs.validate_pack_source_async("http://artifacts.internal.local/pack.crbl", policy=policy)
     with pytest.raises(ValueError, match="embedded credentials"):
-        packs.validate_pack_source("https://user:pass@artifacts.internal.local/pack.crbl", policy=policy)
+        await packs.validate_pack_source_async("https://user:pass@artifacts.internal.local/pack.crbl", policy=policy)
 
 
 async def test_install_pack_enforces_allow_custom_functions_and_empty_pack(mock_client: MagicMock) -> None:

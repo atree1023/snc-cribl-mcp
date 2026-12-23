@@ -35,11 +35,6 @@ TEST_HOOK_ALLOWLIST: dict[str, str] = {
     "snc_cribl_mcp.config.clear_config_cache": (
         "Intentional test-reset hook for clearing cached config.toml state in unit tests."
     ),
-    # Public synchronous Pack source validator preserved for direct synchronous
-    # callers and unit tests after production MCP flows moved to async validation.
-    "snc_cribl_mcp.operations.packs.validate_pack_source": (
-        "Public synchronous Pack source validator retained for backwards compatibility and unit tests."
-    ),
 }
 
 # Pre-existing unreachable modules and symbols recorded when the reachability
