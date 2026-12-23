@@ -30,6 +30,7 @@ class _ReportLike(Protocol):
     stale_allowlist: tuple[str, ...]
     stale_baseline: tuple[str, ...]
     invalid_allowlist: tuple[str, ...]
+    unreferenced_allowlist: tuple[str, ...]
 
     @property
     def ok(self) -> bool: ...
@@ -287,6 +288,11 @@ def test_allowlist_and_stale_entry_enforcement(tmp_path: Path) -> None:
         "src/demo_pkg/server.py",
         "def main() -> int:\n    return 0\n\ndef reset_cache() -> None:\n    pass\n",
     )
+    _write_file(
+        tmp_path,
+        "tests/unit/test_server.py",
+        "from demo_pkg.server import reset_cache\n\nreset_cache()\n",
+    )
 
     valid_report = CHECKER.analyze_reachability(
         repo_root=tmp_path,
@@ -376,6 +382,11 @@ def test_unused_dunder_all_passthrough_reexport_fails_and_supports_allowlist_and
         "from .pool import close_pool\n\n"
         "def main() -> int:\n"
         "    return connect() + close_pool()\n",
+    )
+    _write_file(
+        tmp_path,
+        "tests/unit/test_client.py",
+        "from demo_pkg.client import close_pool\n\nassert close_pool() == 1\n",
     )
 
     failing = CHECKER.analyze_reachability(
@@ -559,3 +570,285 @@ def test_global_defaults_decorators_annotations_and_class_methods_remain_reachab
         baseline=frozenset(),
     )
     assert report.ok, CHECKER.format_report(report)
+
+
+def test_unreachable_private_method_fails_while_same_module_caller_passes(tmp_path: Path) -> None:
+    """Flag uncalled private methods while allowing intra-class and same-module collaborator callers."""
+    _write_minimal_pyproject(tmp_path)
+    _write_file(tmp_path, "src/demo_pkg/__init__.py", "")
+    _write_file(
+        tmp_path,
+        "src/demo_pkg/jobs.py",
+        "class JobContext:\n"
+        "    def __init__(self, manager: 'Manager') -> None:\n"
+        "        self._manager = manager\n\n"
+        "    def update(self) -> int:\n"
+        "        return self._manager._update_progress()\n\n"
+        "class Manager:\n"
+        "    def run(self) -> int:\n"
+        "        return self._live_helper() + JobContext(self).update()\n\n"
+        "    def _live_helper(self) -> int:\n"
+        "        return 1\n\n"
+        "    def _update_progress(self) -> int:\n"
+        "        return 2\n\n"
+        "    def _persist(self) -> int:\n"
+        "        return self._dead_chain()\n\n"
+        "    def _dead_chain(self) -> int:\n"
+        "        return 3\n",
+    )
+    _write_file(
+        tmp_path,
+        "src/demo_pkg/server.py",
+        "from .jobs import Manager\n\ndef main() -> int:\n    return Manager().run()\n",
+    )
+    _write_file(
+        tmp_path,
+        "tests/unit/test_jobs.py",
+        "from demo_pkg.jobs import Manager\n\nassert Manager()._persist() == 3\n",
+    )
+
+    report = CHECKER.analyze_reachability(
+        repo_root=tmp_path,
+        package_name="demo_pkg",
+        allowlist={},
+        baseline=frozenset(),
+    )
+    assert not report.ok
+    assert [(f.path, f.lineno, f.kind, f.symbol) for f in report.unexpected_unreachable] == [
+        ("src/demo_pkg/jobs.py", 18, "method", "demo_pkg.jobs.Manager._persist"),
+        ("src/demo_pkg/jobs.py", 21, "method", "demo_pkg.jobs.Manager._dead_chain"),
+    ]
+    formatted = CHECKER.format_report(report)
+    assert "src/demo_pkg/jobs.py:18: unreachable method demo_pkg.jobs.Manager._persist" in formatted
+
+
+def test_same_named_private_method_on_other_class_does_not_mask_dead_method(tmp_path: Path) -> None:
+    """Same-name private methods on other classes (same-module or cross-module) must not mask dead methods."""
+    _write_minimal_pyproject(tmp_path)
+    _write_file(tmp_path, "src/demo_pkg/__init__.py", "")
+    _write_file(
+        tmp_path,
+        "src/demo_pkg/progress.py",
+        "class FleetProgress:\n"
+        "    def start(self) -> int:\n"
+        "        return self._persist()\n\n"
+        "    def _persist(self) -> int:\n"
+        "        return 1\n",
+    )
+    _write_file(
+        tmp_path,
+        "src/demo_pkg/jobs.py",
+        "class ActiveWorker:\n"
+        "    def run(self) -> int:\n"
+        "        return self._persist()\n\n"
+        "    def _persist(self) -> int:\n"
+        "        return 2\n\n"
+        "class JobManager:\n"
+        "    def run(self) -> int:\n"
+        "        return 3\n\n"
+        "    def _persist(self) -> int:\n"
+        "        return 4\n",
+    )
+    _write_file(
+        tmp_path,
+        "src/demo_pkg/server.py",
+        "from .jobs import ActiveWorker, JobManager\n"
+        "from .progress import FleetProgress\n\n"
+        "def main() -> int:\n"
+        "    return FleetProgress().start() + ActiveWorker().run() + JobManager().run()\n",
+    )
+
+    report = CHECKER.analyze_reachability(
+        repo_root=tmp_path,
+        package_name="demo_pkg",
+        allowlist={},
+        baseline=frozenset(),
+    )
+    assert not report.ok
+    assert [(f.path, f.lineno, f.kind, f.symbol) for f in report.unexpected_unreachable] == [
+        ("src/demo_pkg/jobs.py", 12, "method", "demo_pkg.jobs.JobManager._persist"),
+    ]
+
+
+def test_private_method_exempts_pydantic_validators_dunders_public_and_properties(tmp_path: Path) -> None:
+    """Allow field_validator, model_validator, dunder methods, public methods, and @property accessors."""
+    _write_minimal_pyproject(tmp_path)
+    _write_file(tmp_path, "src/demo_pkg/__init__.py", "")
+    _write_file(
+        tmp_path,
+        "src/demo_pkg/validators.py",
+        "from collections.abc import Callable\n\n"
+        "def field_validator(_field: str) -> Callable[[Callable[..., object]], Callable[..., object]]:\n"
+        "    return lambda fn: fn\n\n"
+        "def model_validator(*, mode: str = 'after') -> Callable[[Callable[..., object]], Callable[..., object]]:\n"
+        "    _ = mode\n"
+        "    return lambda fn: fn\n",
+    )
+    _write_file(
+        tmp_path,
+        "src/demo_pkg/server.py",
+        "from . import validators\n"
+        "from .validators import field_validator, model_validator\n\n"
+        "class ConfigModel:\n"
+        "    def __init__(self, value: int) -> None:\n"
+        "        self._value = value\n\n"
+        "    def __repr__(self) -> str:\n"
+        "        return f'ConfigModel({self._value})'\n\n"
+        "    def construct_object(self) -> int:\n"
+        "        return self._value\n\n"
+        "    @property\n"
+        "    def public_prop(self) -> int:\n"
+        "        return self._value\n\n"
+        "    @property\n"
+        "    def _private_prop(self) -> int:\n"
+        "        return self._value\n\n"
+        "    @field_validator('value')\n"
+        "    @classmethod\n"
+        "    def _check_value(cls, value: int) -> int:\n"
+        "        return value\n\n"
+        "    @validators.model_validator(mode='after')\n"
+        "    def _check_model(self) -> 'ConfigModel':\n"
+        "        return self\n\n"
+        "    @model_validator(mode='after')\n"
+        "    def _check_again(self) -> 'ConfigModel':\n"
+        "        return self\n\n"
+        "def main() -> int:\n"
+        "    _ = ConfigModel(1)\n"
+        "    return 0\n",
+    )
+
+    report = CHECKER.analyze_reachability(
+        repo_root=tmp_path,
+        package_name="demo_pkg",
+        allowlist={},
+        baseline=frozenset(),
+    )
+    assert report.ok, CHECKER.format_report(report)
+
+
+def test_private_method_supports_allowlist_and_baseline_keys(tmp_path: Path) -> None:
+    """Support module.Class._method keys in allowlist and baseline with staleness and reason checks."""
+    _write_minimal_pyproject(tmp_path)
+    _write_file(tmp_path, "src/demo_pkg/__init__.py", "")
+    _write_file(
+        tmp_path,
+        "src/demo_pkg/server.py",
+        "class Manager:\n"
+        "    def run(self) -> int:\n"
+        "        return 0\n\n"
+        "    def _prune(self) -> int:\n"
+        "        return 1\n\n"
+        "def main() -> int:\n"
+        "    return Manager().run()\n",
+    )
+    _write_file(
+        tmp_path,
+        "tests/unit/test_manager.py",
+        "from demo_pkg.server import Manager\n\nassert Manager()._prune() == 1\n",
+    )
+
+    key = "demo_pkg.server.Manager._prune"
+    allowlisted = CHECKER.analyze_reachability(
+        repo_root=tmp_path,
+        package_name="demo_pkg",
+        allowlist={key: "Exercised directly by unit tests."},
+        baseline=frozenset(),
+    )
+    assert allowlisted.ok, CHECKER.format_report(allowlisted)
+
+    baselined = CHECKER.analyze_reachability(
+        repo_root=tmp_path,
+        package_name="demo_pkg",
+        allowlist={},
+        baseline=frozenset({key}),
+    )
+    assert baselined.ok, CHECKER.format_report(baselined)
+
+    empty_reason = CHECKER.analyze_reachability(
+        repo_root=tmp_path,
+        package_name="demo_pkg",
+        allowlist={key: "  "},
+        baseline=frozenset(),
+    )
+    assert not empty_reason.ok
+    assert empty_reason.invalid_allowlist == (key,)
+
+    # Calling _prune from production makes both allowlist and baseline entries stale.
+    _write_file(
+        tmp_path,
+        "src/demo_pkg/server.py",
+        "class Manager:\n"
+        "    def run(self) -> int:\n"
+        "        return self._prune()\n\n"
+        "    def _prune(self) -> int:\n"
+        "        return 1\n\n"
+        "def main() -> int:\n"
+        "    return Manager().run()\n",
+    )
+    stale = CHECKER.analyze_reachability(
+        repo_root=tmp_path,
+        package_name="demo_pkg",
+        allowlist={key: "No longer test-only."},
+        baseline=frozenset({key}),
+    )
+    assert not stale.ok
+    assert stale.stale_allowlist == (key,)
+    assert stale.stale_baseline == (key,)
+
+
+def test_allowlist_requires_exact_ast_reference_in_tests_excluding_self_test(tmp_path: Path) -> None:
+    """Flag unreferenced allowlist entries, reject substring matches, and exclude self-test file."""
+    _write_minimal_pyproject(tmp_path)
+    _write_file(tmp_path, "src/demo_pkg/__init__.py", "")
+    _write_file(
+        tmp_path,
+        "src/demo_pkg/packs.py",
+        "def validate_pack() -> int:\n    return 1\n\nasync def validate_pack_async() -> int:\n    return 2\n",
+    )
+    _write_file(
+        tmp_path,
+        "src/demo_pkg/server.py",
+        "from .packs import validate_pack_async\n\ndef main() -> object:\n    return validate_pack_async\n",
+    )
+    # Only calls validate_pack_async and mentions validate_pack in a comment/string — must NOT match.
+    _write_file(
+        tmp_path,
+        "tests/unit/test_packs.py",
+        "from demo_pkg import packs\n\n"
+        "# validate_pack was replaced by validate_pack_async\n"
+        "NAME = 'validate_pack'\n"
+        "assert packs.validate_pack_async is not None\n",
+    )
+    # Self-test file referencing validate_pack must be excluded from allowlist verification.
+    _write_file(
+        tmp_path,
+        "tests/unit/test_dead_code_reachability.py",
+        "from demo_pkg.packs import validate_pack\n\nassert validate_pack() == 1\n",
+    )
+
+    key = "demo_pkg.packs.validate_pack"
+    unreferenced = CHECKER.analyze_reachability(
+        repo_root=tmp_path,
+        package_name="demo_pkg",
+        allowlist={key: "Legacy sync validator."},
+        baseline=frozenset(),
+    )
+    assert not unreferenced.ok
+    assert unreferenced.unreferenced_allowlist == (key,)
+    formatted = CHECKER.format_report(unreferenced)
+    assert "Unreferenced allowlist entries" in formatted
+    assert key in formatted
+
+    # Adding an exact AST attribute reference in another test satisfies the allowlist check.
+    _write_file(
+        tmp_path,
+        "tests/unit/test_packs.py",
+        "from demo_pkg import packs\n\nassert packs.validate_pack() == 1\n",
+    )
+    referenced = CHECKER.analyze_reachability(
+        repo_root=tmp_path,
+        package_name="demo_pkg",
+        allowlist={key: "Legacy sync validator."},
+        baseline=frozenset(),
+    )
+    assert referenced.ok, CHECKER.format_report(referenced)

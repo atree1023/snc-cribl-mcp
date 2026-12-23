@@ -1099,19 +1099,6 @@ def _finalize_install_pack_request(validated: dict[str, Any], *, policy: PackSec
     return validated
 
 
-def validate_pack_install_request(
-    request: Mapping[str, Any],
-    *,
-    policy: PackSecurityPolicy | None = None,
-) -> dict[str, Any]:
-    """Validate and normalize a Pack install request before invoking Cribl."""
-    effective_policy = policy or PackSecurityPolicy()
-    validated = _validate_install_request_unknown_fields(request)
-    if "source" in validated and validated["source"] is not None:
-        validated["source"] = validate_pack_source(validated["source"], policy=effective_policy)
-    return _finalize_install_pack_request(validated, policy=effective_policy)
-
-
 async def validate_pack_install_request_async(
     request: Mapping[str, Any],
     *,
@@ -1123,23 +1110,6 @@ async def validate_pack_install_request_async(
     if "source" in validated and validated["source"] is not None:
         validated["source"] = await validate_pack_source_async(validated["source"], policy=effective_policy)
     return ValidatedPackInstallRequest(payload=_finalize_install_pack_request(validated, policy=effective_policy))
-
-
-def validate_pack_update_request(
-    *,
-    pack_id: str,
-    request: PackUpdateRequest,
-    policy: PackSecurityPolicy | None = None,
-) -> tuple[str, bool]:
-    """Validate a Pack upgrade target ID, source, and custom-function policy."""
-    effective_policy = policy or PackSecurityPolicy()
-    validate_path_segment(pack_id, field_name="pack_id")
-    validated_source = validate_pack_source(request.source, policy=effective_policy)
-    allow_custom_functions = _resolve_allow_custom_functions(
-        request.options.allow_custom_functions,
-        policy=effective_policy,
-    )
-    return validated_source, allow_custom_functions
 
 
 async def validate_pack_update_request_async(
@@ -1963,11 +1933,9 @@ __all__ = [
     "resolve_pack_group_scope",
     "update_pack",
     "upload_pack",
-    "validate_pack_install_request",
     "validate_pack_install_request_async",
     "validate_pack_source",
     "validate_pack_source_async",
-    "validate_pack_update_request",
     "validate_pack_update_request_async",
     "validate_pack_upload_request",
 ]
