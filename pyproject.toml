@@ -4,9 +4,9 @@ version = "0.3.0"
 description = "Cribl MCP for the Cribl-to-Code project"
 readme = "README.md"
 requires-python = ">=3.15"
-license = { text = "MIT-0" }
+license = "MIT-0"
+license-files = ["LICENSE"]
 classifiers = [
-  "License :: OSI Approved :: MIT No Attribution License (MIT-0)",
   "Programming Language :: Python :: 3",
 ]
 dependencies = [
