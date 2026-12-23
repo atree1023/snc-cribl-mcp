@@ -436,12 +436,6 @@ class VersionControlJobManager:
                 )
             self._sqlite.enforce_permissions()
 
-    def _persist(self, record: _JobRecord) -> None:
-        """Snapshot and persist one complete job record."""
-        with self._state_lock:
-            row = self._snapshot_row(record)
-        self._persist_row(row)
-
     async def submit(
         self,
         *,
