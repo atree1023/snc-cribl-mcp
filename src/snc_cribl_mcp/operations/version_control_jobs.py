@@ -749,10 +749,6 @@ class VersionControlJobManager:
                 connection.executemany("DELETE FROM config_job_target_details WHERE job_id = ?", params)
                 connection.executemany("DELETE FROM config_jobs WHERE job_id = ?", params)
 
-    def _prune_completed_jobs(self) -> None:
-        """Bound retained history without discarding active jobs."""
-        self._delete_jobs(self._pop_pruned_job_ids())
-
     async def _prune_completed_jobs_async(self) -> None:
         """Bound retained history and offload batched SQLite deletions off the event loop."""
         pruned = self._pop_pruned_job_ids()
