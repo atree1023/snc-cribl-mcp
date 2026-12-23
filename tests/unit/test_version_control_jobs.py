@@ -535,7 +535,7 @@ async def test_record_snapshot_updates_progress_in_place_and_batches_prune(tmp_p
     prune_statements: list[str] = []
     conn.set_trace_callback(prune_statements.append)
     try:
-        manager._prune_completed_jobs()
+        await manager._prune_completed_jobs_async()
     finally:
         conn.set_trace_callback(None)
     prune_commits = [stmt for stmt in prune_statements if stmt.strip().upper() == "COMMIT"]

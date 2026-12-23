@@ -40,11 +40,6 @@ TEST_HOOK_ALLOWLIST: dict[str, str] = {
     "snc_cribl_mcp.operations.packs.validate_pack_source": (
         "Public synchronous Pack source validator retained for backwards compatibility and unit tests."
     ),
-    # Called directly by tests/unit/test_version_control_jobs.py to verify batched
-    # SQLite transaction pruning synchronously while production calls _prune_completed_jobs_async.
-    "snc_cribl_mcp.operations.version_control_jobs.VersionControlJobManager._prune_completed_jobs": (
-        "Synchronous pruning helper exercised directly by unit tests for single-transaction SQLite batching."
-    ),
 }
 
 # Pre-existing unreachable modules and symbols recorded when the reachability
