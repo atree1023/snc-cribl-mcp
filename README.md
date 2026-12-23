@@ -16,6 +16,7 @@ A Model Context Protocol (MCP) server that provides tools for querying Cribl dep
 - [Features](#features)
 - [Installation](#installation)
 - [Configuration](#configuration)
+  - [Local State Permissions, Redaction, and Retention](#local-state-permissions-redaction-and-retention)
   - [Pack Security Policy](#pack-security-policy)
 - [Usage](#usage)
   - [Running the MCP Server](#running-the-mcp-server)
@@ -355,7 +356,7 @@ Semantically compares groups, sources, destinations, pipelines, routes, breakers
 - **Large comparisons** classify every difference in each available pair. `difference_counts` contains the full totals. The preview prioritizes functional changes and shows up to 100 examples per object. `differences_truncated` indicates more examples exist.
 - **Completeness** is reported separately in `semantic_evaluation_complete`. Removing payloads or examples to fit the response limit preserves the classification and counts for each evaluated pair. If evaluation is incomplete, check `omitted_item_count` and `semantic_counts.not_evaluated` and retry with a smaller selection.
 - **Returns:** Functional validation results that classify differences as blocking functional drift, non-blocking environment identity differences, or volatile metadata differences. Hostnames, endpoint server lists, generated IDs, credential references, and timestamps are reported but do not count as functional drift.
-- **Subset matching:** Use `item_pattern`, `item_regex`, `exclude_item_pattern`, `exclude_item_regex`, and `case_sensitive` to validate selected config IDs without first listing every object.
+- **Subset matching:** Use `item_pattern`, `item_regex`, `exclude_item_pattern`, `exclude_item_regex`, and `case_sensitive` to validate selected config IDs without first listing every object. `item_pattern` and `exclude_item_pattern` allow up to 4096 characters, 256 tokens, and 32 nesting levels; `item_regex` and `exclude_item_regex` allow up to 256 characters and reject nested quantifiers, overlapping quantified alternations, backreferences, and lookarounds.
 
 #### `copy_resource_config`
 
@@ -366,7 +367,7 @@ Copies groups, sources, destinations, pipelines, routes, breakers, lookups, or v
 - **Lookup comparisons** use portable metadata and the SHA-256 digest of the file bytes. A timestamp change alone does not trigger a copy. The tool applies ID filters before downloading files and uses the same comparison for plan review, drift detection and post-copy validation. Returned payloads omit the file contents.
 - **Returns:** Dry-run plans describe would-create, would-update, would-append, skip, unsupported, and failed actions and include a content-addressed `plan_sha256`. Semantically identical targets are skipped without an API write; real updates include bounded added, changed, and removed config-path summaries so YAML key-order normalization cannot hide functional drift. Execution results report the matching `executed_plan_sha256` plus created, updated, appended, skipped, unsupported, and failed items. For group-scoped resources, both responses include the requested selectors and resolved group IDs.
 - **Safe execution:** The tool defaults to `dry_run=true`. Review the plan, then pass its exact `plan_sha256` as `expected_plan_sha256` with `dry_run=false`. Source or target config drift causes execution to stop before any write.
-- **Subset matching:** Use `item_pattern` for wildcard boolean selectors like `oodp-* but not oodp-source-*`, `item_regex` for regex selectors, and the explicit exclude filters to plan or copy only selected IDs.
+- **Subset matching:** Use `item_pattern` for wildcard boolean selectors like `oodp-* but not oodp-source-*`, `item_regex` for regex selectors, and the explicit exclude filters (`exclude_item_pattern`, `exclude_item_regex`) to plan or copy only selected IDs. Enforces the same pattern limits (up to 4096 characters, 256 tokens, and 32 nesting levels) and regex limits (up to 256 characters; nested quantifiers, overlapping quantified alternations, backreferences, and lookarounds are rejected) as `validate_config_objects`.
 - **Routes:** The routing table (`item_id` `default`) is read, replaced, or appended as one object over direct HTTP, so route groups (including a disabled group), comments, and every stored route field are preserved. `append_routes=true` adds the source routes to the end of the target table instead of replacing it.
 - **Post-copy validation:** Batch copies re-list the target scope after all writes and compare the same list representation used by `validate_resource_sync` and `validate_config_objects`, avoiding false drift from list-versus-detail response differences.
 
@@ -375,7 +376,7 @@ Copies groups, sources, destinations, pipelines, routes, breakers, lookups, or v
 Compares groups, sources, destinations, pipelines, routes, breakers, lookups, or variables between two configured leaders.
 
 - **Returns:** JSON describing whether the selected item or scope is in sync, along with per-item status and differing paths. For group-scoped resources, the response includes both the requested source and target group selectors and the resolved group IDs used on each leader.
-- **Subset matching:** Use the same `item_pattern`, `item_regex`, exclude filters, and `case_sensitive` controls as `copy_resource_config`.
+- **Subset matching:** Use the same `item_pattern`, `item_regex`, exclude filters, and `case_sensitive` controls—and the same pattern (4096 characters, 256 tokens, 32 nesting levels) and regex (256 characters; rejects nested quantifiers, overlapping quantified alternations, backreferences, and lookarounds) limits—as `copy_resource_config`.
 
 #### `sync_user`
 
@@ -460,7 +461,7 @@ are retained.
 
 Plans or applies explicit resources from one source leader to every target in a strict YAML manifest, including Edge fleet declarations and Leader mapping rulesets.
 
-- **Safe input:** Manifests are limited to the configured manifest root, 1 MiB, schema version 1, configured server names, explicit item IDs, and known fields. Duplicate YAML keys, aliases, arbitrary inline resource payloads, environment expansion, duplicate targets, and duplicate group/kind sections are rejected.
+- **Safe input:** Manifests are limited to the configured manifest root, 1 MiB, 20 YAML nesting levels, schema version 1, configured server names, explicit item IDs, and known fields. Duplicate YAML keys, aliases, arbitrary inline resource payloads, environment expansion, duplicate targets, and duplicate group/kind sections are rejected.
 - **Efficient fan-out:** Source objects are resolved and snapshotted once, then targets run concurrently (manifest `options.concurrency` by default, explicit tool override when supplied; maximum 10). Each target creates declared fleets in parent-first order, copies group content as variables, breakers, lookups, destinations, pipelines, sources, then routes, and copies fleet mapping rulesets last.
 - **Safe execution:** Dry-run returns `intent_sha256`, aggregate `plan_sha256`, a `target_plan_sha256` for each leader, bounded item identities for every action bucket, and the dependency-aware `apply_order`. Execution requires the aggregate hash, revalidates each target independently with a visible `revalidated` counter, skips or aborts on drift, and never executes a target with preflight blockers.
 - **Returns:** Execution immediately returns a durable `job_id`. Progress uses `unit: items`, counts item work across all targets, and reports active target slots plus the effective concurrency. Drift skips produce `partial_skip` and `skipped_targets`, distinct from real failures. The final bounded result includes an `apply_receipt_sha256`; target detail is retrieved with `get_config_deployment_job(job_id, target)`.
@@ -662,7 +663,8 @@ snc-cribl-mcp/
 │   │   ├── edge_provisioning.py  # Edge fleet creation and mapping-ruleset replication
 │   │   ├── config_manifest.py  # Parallel, review-gated manifest workflows
 │   │   ├── manifest_state.py # Durable SQLite manifest plans and apply receipts
-│   │   ├── git_diff.py       # Bounded Git diff pagination and size limits
+│   │   ├── sqlite_state.py   # Shared SQLite connection lifecycle, permissions, and canonical JSON helpers
+│   │   ├── git_diff.py       # Bounded, secret-redacted Git diff pagination and size limits
 │   │   ├── leader_git.py     # Leader-level Git review and finalization helpers
 │   │   ├── leader_overview.py  # Compact leader operational overview builder
 │   │   ├── version_control.py # Group/fleet Git commit, deployment, and push workflows
@@ -674,7 +676,8 @@ snc-cribl-mcp/
 │   │   ├── resource_actions.py  # Context-free SDK and HTTP resource operations
 │   │   ├── semantic_diff.py  # Functional vs environment identity comparison
 │   │   ├── sync.py           # Cross-leader copy and validation helpers
-│   │   └── validation_errors.py  # SDK validation error handling
+│   │   ├── redaction.py      # Shared recursive secret redaction and persisted-error sanitization helpers
+│   │   └── validation_errors.py  # SDK validation error handling and centralized exception sanitization
 │   ├── tools/            # MCP tool registrations
 │   │   ├── common.py         # Shared tool registration utilities
 │   │   ├── params.py         # Described parameter types for MCP tool signatures
