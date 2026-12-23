@@ -54,7 +54,8 @@ def register(
         description=(
             "Compare global Cribl system settings (/system/settings/conf) between two configured leaders. "
             "The raw payloads are compared without semantic normalization, so environment-specific values "
-            "count as differences. Read-only."
+            "count as differences; when include_payloads=true, returned payloads redact sensitive values to "
+            "[REDACTED]. Read-only."
         ),
         annotations={
             "title": "Validate system settings",

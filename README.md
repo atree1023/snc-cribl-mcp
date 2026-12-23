@@ -73,7 +73,8 @@ The server handles authentication with bearer tokens, manages token refresh auto
   - Keep review and execution responses bounded with one capped changed-path preview, complete drift digests, and compact final results.
 - **Strict Schema Models**: Strict (`extra="forbid"`) Pydantic models for YAML configuration manifests and Edge fleet declarations (`config_manifest.py`, `edge_fleet.py`), paired with shared JSON typing and canonical digest helpers (`json_types.py`).
 - **Lossless JSON Transport**: Paginated raw-JSON transport (`lossless_api.py`, `pipeline_api.py`) for pipelines and regular group sources and destinations that preserves arbitrary fields and explicit `null` values omitted by generated SDK models.
-- **Graceful Error Handling**: SDK validation errors return structured, user-friendly responses with actionable guidance instead of crashing. Repeated errors with the same field and cause are collapsed into one counted entry.
+- **Response Secret Redaction**: Tool and resource responses recursively replace sensitive configuration fields (passwords, tokens, API keys, auth headers, private keys, and secrets) with `[REDACTED]` so callers never receive live credentials in returned payloads.
+- **Graceful Error Handling and Sanitization**: SDK validation errors return structured, user-friendly responses with actionable guidance instead of crashing, collapsing repeated errors with the same field and cause into one counted entry. Centralized SDK and HTTP exception sanitization redacts secrets, omits non-JSON response bodies, strips raw validation input dumps, and bounds error message length.
 - **Robust Authentication**: Automatic token management and refresh for customer-managed deployments.
 - **FastMCP Integration**: Built with [FastMCP 4.x](https://gofastmcp.com) for easy integration with Claude and other AI assistants.
 - **Quality Assurance**: Comprehensive unit test coverage with full typing support.
@@ -243,7 +244,7 @@ uv run python -m snc_cribl_mcp.server
 
 ### Available MCP Tools
 
-The server exposes forty-three MCP tools, and also mirrors the read-oriented data as MCP resources (e.g., `cribl://groups`, `cribl://sources`, `cribl://destinations`, `cribl://pipelines`, `cribl://routes`, `cribl://breakers`, `cribl://lookups`, `cribl://variables`, `cribl://packs`):
+The server exposes forty-three MCP tools, and also mirrors the read-oriented data as MCP resources (e.g., `cribl://groups`, `cribl://sources`, `cribl://destinations`, `cribl://pipelines`, `cribl://routes`, `cribl://breakers`, `cribl://lookups`, `cribl://variables`, `cribl://packs`). All tool and resource responses redact sensitive fields to `[REDACTED]` (do not copy redacted placeholders back into Cribl as live secrets), and surfaced SDK and HTTP errors pass through centralized secret-redacted, length-bounded sanitization:
 
 #### `get_leader_overview`
 
@@ -307,7 +308,7 @@ Lists installed Packs. Optionally pass `with_="inputs"`, `with_="outputs"`, `wit
 
 #### `get_pack`
 
-Gets one installed Pack by Pack ID. By default, this returns the Pack metadata plus a bounded summary of the Pack's sources, destinations, pipelines, routes, knowledge categories, and settings categories. Pass `kind` to drill into one concrete section or category, `object_id` to fetch one object, `detail="full"` to include raw payloads from that selected section/category, and `cursor`/`limit` to page that selected section/category.
+Gets one installed Pack by Pack ID. By default, this returns the Pack metadata plus a bounded summary of the Pack's sources, destinations, pipelines, routes, knowledge categories, and settings categories. Pass `kind` to drill into one concrete section or category, `object_id` to fetch one object, `detail="full"` to include full payloads (with sensitive fields redacted to `[REDACTED]`) from that selected section/category, and `cursor`/`limit` to page that selected section/category.
 
 - **Supported `kind` values:** `sources`, `destinations`, `pipelines`, `routes`, `knowledge`, `knowledge.lookups`, `knowledge.breakers`, `knowledge.parsers`, `knowledge.variables`, `knowledge.samples`, `knowledge.regexes`, `knowledge.grok`, `knowledge.schemas`, `knowledge.functions`, `knowledge.hmac_functions`, `knowledge.appscope_configs`, `knowledge.database_connections`, `settings`, `settings.system`, `settings.cribl`, `settings.conf`, `settings.auth`, `settings.git`.
 - **Returns:** JSON containing Pack metadata and either section summaries or the requested Pack object details.
@@ -409,7 +410,7 @@ Replicates global Cribl system settings from one configured leader to another.
 
 Validates global Cribl system settings between two configured leaders.
 
-- **Returns:** JSON with an in-sync flag and differing setting paths. Use `include_payloads=true` when the raw source and target setting payloads are needed.
+- **Returns:** JSON with an in-sync flag and differing setting paths. Use `include_payloads=true` to include full source and target setting payloads with sensitive fields redacted to `[REDACTED]`.
 
 #### `create_edge_fleet`
 

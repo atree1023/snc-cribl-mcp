@@ -229,8 +229,8 @@ def register(app: FastMCP, *, deps: SimpleNamespace) -> None:  # ruff: ignore[co
         description=(
             "Return JSON describing one installed Cribl Pack by Pack ID. By default this summarizes Pack contents "
             "including sources, destinations, pipelines, routes, settings, and knowledge. Pass kind to drill into "
-            'one concrete section, object_id to fetch one object, detail="full" for raw payloads from that '
-            f"section, and cursor/limit to page that section. {_PACK_SCOPE_DESCRIPTION}"
+            'one concrete section, object_id to fetch one object, detail="full" for full payloads (with sensitive '
+            f"values redacted) from that section, and cursor/limit to page that section. {_PACK_SCOPE_DESCRIPTION}"
         ),
         annotations={
             "title": "Get Pack",
