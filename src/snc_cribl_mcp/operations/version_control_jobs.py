@@ -187,7 +187,12 @@ class VersionControlJobManager:
         database_path: Path | None = None,
         poll_interval: Callable[[], int] = lambda: 60,
     ) -> None:
-        """Initialize a bounded job registry and restore durable history when configured."""
+        """Initialize a bounded job registry and configure lazy SQLite lifecycle state.
+
+        When ``database_path`` is set, opening the SQLite database and restoring
+        durable job history are deferred until first use via ``_ensure_database``
+        or ``_ensure_database_async``.
+        """
         if max_retained_jobs < 1:
             msg = "max_retained_jobs must be at least 1."
             raise ValueError(msg)

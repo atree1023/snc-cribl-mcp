@@ -55,10 +55,11 @@ class TokenManager:
     def _get_jwt_exp(token: str) -> datetime:
         """Decode the exp claim from trusted Cribl-issued JWTs.
 
-        Tokens are retrieved directly from the Cribl Control Plane via mutual
-        authentication, so we only read the expiration claim here. Do not reuse
-        this helper for untrusted tokens because it does not validate JWT
-        signatures.
+        Tokens are retrieved directly from Cribl over standard TLS via
+        ``_request_token`` (username/password) or ``_request_oauth_token``
+        (OAuth2 ``client_credentials``), so we only read the expiration claim
+        here. Do not reuse this helper for untrusted tokens because it does not
+        validate JWT signatures.
         """
         parts = token.split(".")
         if len(parts) != 3:  # ruff: ignore[magic-value-comparison]
