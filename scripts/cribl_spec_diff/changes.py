@@ -135,7 +135,7 @@ def _restricts_composition(keyword: str, branches: list[object]) -> bool:
 
 
 def _request_constraint(key: str, old: object, new: object) -> str | None:
-    unrestricted = old is True or (old is _MISSING and key in {"items", "schema", "propertyNames"})
+    unrestricted = old is True or (old is _MISSING and key in {"items", "schema", "propertyNames", "unevaluatedItems"})
     if key in _SCHEMA_FIELDS and (new is False or (unrestricted and _constrains(new))):
         return "request schema rejects every value" if new is False else "request schema restricted"
     if key == "pattern" and isinstance(new, str) and new not in {"", ".*"}:
@@ -202,7 +202,8 @@ def _risk(key: str, container: str, old: object, new: object, roles: set[str]) -
     if container == "parameters" or (not container and key == "requestBody"):
         return _input_risk(old, new)
     # Each dependency set has required-field semantics regardless of its trigger name.
-    return _field_risk("required" if container == "dependentRequired" else key, old, new, roles)
+    keyword = {"dependentRequired": "required", "prefixItems": "items"}.get(container, key)
+    return _field_risk(keyword, old, new, roles)
 
 
 def _response_risk(code: str, new: object) -> tuple[str, str]:
@@ -221,7 +222,7 @@ def _branch_shape(value: object, *, names: bool = False) -> object:
         return {name: _branch_shape(child) for name, child in value.items()}
     shape: Object = {}
     for key, child in normalize_types(value).items():
-        if key in _DOCS:
+        if key in _DOCS or key == "$defs":
             continue
         if key in {"const", "default"}:
             shape[key] = child
@@ -326,7 +327,7 @@ class Diff:
             definition = [self.after.definition(branch) for branch in new]
         else:
             definition = new if literal else self.after.definition(new)
-        previous = self.before.definition(old) if container in _COMPOSITION else old
+        previous = self.before.definition(old) if container in _COMPOSITION or container == "prefixItems" else old
         risk, reason = signal or _risk(path[-1], container, previous, definition, self._roles_at(path))
         return Change(
             "/" + "/".join(map(escape, path)),
@@ -383,32 +384,59 @@ class Diff:
             signal = ("breaking", f"request {key} tightened")
         yield self._change(path, left, right, signal)
 
-    def _mapping(self, path: Path, old: Object, new: Object, *, names: bool) -> Iterator[Change]:
-        if not names:
-            if old.get("$ref") != new.get("$ref"):
-                yield from self._reference(path, old, new)
+    def _array_rule(self, path: Path, old: Object, new: Object) -> Iterator[Change]:
+        """Compare tuple positions against the appropriate tail and account for implicit match counts."""
+        key = path[-1]
+        if key == "prefixItems":
+            a, b = old.get(key, []), new.get(key, [])
+            for i in range(max(len(a), len(b))):
+                first = a[i] if i < len(a) else old.get("items", True)
+                second = b[i] if i < len(b) else new.get("items", True)
+                yield from self.walk(first, second, (*path, str(i)), container=key)
+            return
+        left, right = old.get(key, _MISSING), new.get(key, _MISSING)
+        if "request" in self._roles_at(path) and "contains" in new:
+            if key == "contains" and left is _MISSING:
+                limited = new.get("minContains", 1) > 0 or ("maxContains" in new and self.after.definition(right) is not False)
+                signal = ("breaking", "request array match count restricted") if limited else ("review", "contains changed")
+                yield self._change(path, left, right, signal)
                 return
-            old, new = normalize_types(old), normalize_types(new)
+            if key == "minContains" and left == 0 and right is _MISSING:
+                yield self._change(path, left, right, ("breaking", "request minContains defaults to one"))
+                return
+        yield from self.walk(left, right, path)
+
+    def _named(self, path: Path, old: Object, new: Object) -> Iterator[Change]:
+        """Map keys are user-defined names, even when they match schema keywords."""
         for key in sorted(old.keys() | new.keys()):
             left, right = old.get(key, _MISSING), new.get(key, _MISSING)
-            if not names and key == "$ref":
-                continue
-            if not names and key in _DOCS:
-                self.documentation_changed |= left != right
-                continue
             child = (*path, key)
-            if names and path[-1] == "dependentRequired":
+            if path[-1] == "dependentRequired":
                 yield from self._members(child, left, right, container="dependentRequired")
-            elif not names and key in _VALUE_FIELDS:
+            else:
+                yield from self.walk(left, right, child, container=path[-1])
+
+    def _mapping(self, path: Path, old: Object, new: Object) -> Iterator[Change]:
+        if old.get("$ref") != new.get("$ref"):
+            yield from self._reference(path, old, new)
+            return
+        old, new = normalize_types(old), normalize_types(new)
+        # Referenced $defs entries are compared by their exact pointer in the dependency index.
+        for key in sorted((old.keys() | new.keys()) - {"$ref", "$defs"}):
+            left, right = old.get(key, _MISSING), new.get(key, _MISSING)
+            child = (*path, key)
+            if key in _DOCS:
+                self.documentation_changed |= left != right
+            elif key in {"prefixItems", "contains", "minContains"}:
+                yield from self._array_rule(child, old, new)
+            elif key in _VALUE_FIELDS:
                 yield from self._value(child, old, new)
-            elif not names and key in NAME_MAPS and (isinstance(left, dict) or isinstance(right, dict)):
-                yield from self._mapping(
-                    child, left if left is not _MISSING else {}, right if right is not _MISSING else {}, names=True
-                )
-            elif not names and key in _SET_FIELDS and (isinstance(left, list) or isinstance(right, list)):
+            elif key in NAME_MAPS and (isinstance(left, dict) or isinstance(right, dict)):
+                yield from self._named(child, left if left is not _MISSING else {}, right if right is not _MISSING else {})
+            elif key in _SET_FIELDS and (isinstance(left, list) or isinstance(right, list)):
                 yield from self._members(child, left, right)
             else:
-                yield from self.walk(left, right, child, container=path[-1] if names else "")
+                yield from self.walk(left, right, child)
 
     def _members(self, path: Path, old: object, new: object, *, container: str = "") -> Iterator[Change]:
         # Adding the first enum constrains an unrestricted field. Removing the
@@ -454,7 +482,7 @@ class Diff:
         if old is new:
             return
         if isinstance(old, dict) and isinstance(new, dict):
-            yield from self._mapping(path, old, new, names=False)
+            yield from self._mapping(path, old, new)
         elif isinstance(old, list) and isinstance(new, list):
             if path and not container and path[-1] in _COMPOSITION:
                 yield from self._branches(path, old, new)

@@ -129,7 +129,8 @@ def _reference_objects(node: object, *, names: bool = False) -> Iterator[Object]
         if not names and ("$ref" in node or "discriminator" in node):
             yield node
         for key, value in node.items():
-            if names or key not in {"examples", "example", "default", "const", "enum"}:
+            # A $defs entry is only active via its own pointer, never via its parent.
+            if names or key not in {"examples", "example", "default", "const", "enum", "$defs"}:
                 yield from _reference_objects(value, names=not names and key in NAME_MAPS)
 
 

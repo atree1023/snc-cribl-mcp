@@ -622,6 +622,65 @@ def test_equivalent_reference_type_sibling_does_not_restrict_input(tmp_path: Pat
     assert _gate(tmp_path, old, new) == 0
 
 
+@pytest.mark.parametrize("addressed", [False, True])
+@pytest.mark.parametrize("transitive", [False, True])
+def test_schema_definitions_only_affect_operations_using_them(tmp_path: Path, *, addressed: bool, transitive: bool) -> None:
+    """A $defs entry has no effect until reached through a reference to its own pointer."""
+    old = _doc()
+    schemas = old["components"]["schemas"]
+    schemas["Option"] = {"enum": ["a", "b"]}
+    schemas["Item"]["$defs"] = {"Local": _ref("Option") if transitive else {"enum": ["a", "b"]}}
+    if addressed:
+        schemas["Item"]["properties"]["value"] = _ref("Item/$defs/Local")
+    new = deepcopy(old)
+    changed = new["components"]["schemas"]
+    target = changed["Option"] if transitive else changed["Item"]["$defs"]["Local"]
+    target["enum"].pop()
+    report = _diff(old, new)
+    assert not report.warnings
+    assert report.summary["priority_operations"] == ([_WRITE] if addressed else [])
+    assert bool(report.operations) is addressed
+    assert _gate(tmp_path, old, new) == int(addressed)
+
+
+def test_property_named_defs_is_still_data(tmp_path: Path) -> None:
+    """An actual property with the same spelling as a schema keyword remains reachable."""
+    old = _doc()
+    old["components"]["schemas"]["Item"]["properties"]["$defs"] = _ref("Extra")
+    old["components"]["schemas"]["Extra"] = {"type": "string"}
+    new = deepcopy(old)
+    new["components"]["schemas"]["Extra"]["maxLength"] = 5
+    assert _gate(tmp_path, old, new) == 1
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "breaking"),
+    [
+        ({}, {"contains": {"type": "string"}}, True),
+        ({}, {"contains": True}, True),
+        ({}, {"contains": False}, True),
+        ({}, {"contains": {"type": "string"}, "minContains": 0}, False),
+        ({"contains": True, "minContains": 0}, {"contains": True}, True),
+        ({}, {"prefixItems": [{"type": "string"}]}, True),
+        ({}, {"prefixItems": [True, {}]}, False),
+        ({"prefixItems": [True]}, {"prefixItems": [True, _ref("Function")]}, True),
+        ({"items": False}, {"items": False, "prefixItems": [{"type": "string"}]}, False),
+        ({"items": False, "prefixItems": [{"type": "string"}]}, {"items": False}, True),
+        ({"prefixItems": [True]}, {"prefixItems": [False]}, True),
+        ({}, {"unevaluatedItems": {"type": "integer"}}, True),
+    ],
+)
+def test_array_restrictions_account_for_position_and_default_counts(
+    before: Object, after: Object, tmp_path: Path, *, breaking: bool
+) -> None:
+    """Each positional schema replaces the tail schema at that index. Contains requires one match by default."""
+    old, new = _doc(), _doc()
+    for doc, rules in ((old, before), (new, after)):
+        doc["components"]["schemas"]["Item"]["properties"]["values"] = {"type": "array", **rules}
+    assert _diff(old, new).summary["priority_operations"] == ([_WRITE] if breaking else [])
+    assert _gate(tmp_path, old, new) == int(breaking)
+
+
 def test_invalid_nested_pointer_warns_even_with_visited_component(tmp_path: Path) -> None:
     """Reaching an owner via one pointer cannot make a different pointer valid."""
     doc = _doc()
