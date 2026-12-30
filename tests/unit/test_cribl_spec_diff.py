@@ -991,6 +991,59 @@ def test_new_only_overlap_cannot_reject_an_existing_input(tmp_path: Path) -> Non
     assert _gate(tmp_path, old, new) == 0
 
 
+@pytest.mark.parametrize(
+    ("wider", "other", "breaking"),
+    [
+        ({"enum": ["none", "enabled"]}, {"enum": ["enabled"]}, True),
+        ({"enum": ["none", "other"]}, {"enum": ["enabled"]}, False),
+        ({"enum": ["none", "other"]}, {"enum": ["none", "other"]}, True),
+        ({"type": "string"}, {"type": "integer"}, False),
+        ({"type": "string"}, {"enum": ["enabled"]}, True),
+        ({"enum": ["none", "enabled"]}, False, False),
+    ],
+)
+@pytest.mark.parametrize("referenced", [False, True])
+def test_widening_optional_property_can_create_exclusive_overlap(
+    wider: Object, other: object, tmp_path: Path, *, breaking: bool, referenced: bool
+) -> None:
+    """The two branches also need to remain exclusive when a caller supplies the optional protocol."""
+    old, new = _doc(), _doc()
+    for doc, rule in ((old, {"type": "string", "enum": ["none"]}), (new, {"type": "string", **wider})):
+        schemas = doc["components"]["schemas"]
+        if referenced:
+            schemas["Protocol"] = rule
+        first = {"type": "object", "properties": {"protocol": _ref("Protocol") if referenced else rule}}
+        second = {"type": "object", "properties": {"protocol": other}}
+        schemas["Item"]["properties"]["value"] = {"oneOf": [first, second]}
+    assert _diff(old, new).summary["priority_operations"] == ([_WRITE] if breaking else [])
+    assert _gate(tmp_path, old, new) == int(breaking)
+    for doc in (old, new):
+        schema = doc["components"]["schemas"]["Item"]["properties"]["value"]
+        schema["anyOf"] = schema.pop("oneOf")
+    assert _gate(tmp_path, old, new) == 0
+
+
+def test_optional_property_cannot_overlap_if_peer_rejects_unknown_fields(tmp_path: Path) -> None:
+    """When an omitted field is forbidden by the peer, its newly accepted values cannot match twice."""
+    old, new = _doc(), _doc()
+    for doc, protocols in ((old, ["none"]), (new, ["none", "enabled"])):
+        first = {"type": "object", "properties": {"protocol": {"enum": protocols}}}
+        second = {"type": "object", "additionalProperties": False}
+        doc["paths"]["/pipelines"]["post"]["requestBody"] = _json({"oneOf": [first, second]})
+    assert _gate(tmp_path, old, new) == 0
+
+
+@pytest.mark.parametrize(("choice", "breaking"), [("enabled", True), ("other", False)])
+def test_exclusive_overlap_can_involve_unnamed_properties(choice: str, tmp_path: Path, *, breaking: bool) -> None:
+    """A map entry can start matching both alternatives even when its name isn't in properties."""
+    old, new = _doc(), _doc()
+    for doc, protocols in ((old, ["none"]), (new, ["none", choice])):
+        first = {"type": "object", "additionalProperties": {"enum": protocols}}
+        second = {"type": "object", "additionalProperties": {"enum": ["enabled"]}}
+        doc["paths"]["/pipelines"]["post"]["requestBody"] = _json({"oneOf": [first, second]})
+    assert _gate(tmp_path, old, new) == int(breaking)
+
+
 def test_releasing_required_key_can_overlap_when_protocol_is_optional(tmp_path: Path) -> None:
     """Cribl's SNMP branches allow an omitted protocol, so their enum tags alone cannot separate them."""
     old = _doc()

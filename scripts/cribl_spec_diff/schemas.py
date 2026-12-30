@@ -191,6 +191,8 @@ def _disjoint_values(left: Object, right: Object) -> bool:
 
 
 def _values(schema: object) -> Object:
+    if schema is False:
+        return {"enum": []}  # An explicitly forbidden property has no possible value.
     return {key: value for key, value in schema.items() if key in _DOMAIN} if isinstance(schema, dict) else {}
 
 
@@ -201,7 +203,14 @@ def _alternative(branch: object, resolve: Resolve) -> object:
         return schema
     # Cribl connectors often use a referenced enum such as TypeOptions for the required type tag.
     properties = {name: _values(resolve(prop)) for name, prop in schema.get("properties", {}).items()}
-    return {**_values(schema), "required": schema.get("required", []), "properties": properties}
+    # Pattern-based exceptions prevent assuming that all unnamed fields are forbidden.
+    extra = {} if schema.get("patternProperties") else _values(resolve(schema.get("additionalProperties")))
+    return {**_values(schema), "required": schema.get("required", []), "properties": properties, "additionalProperties": extra}
+
+
+def _property(schema: Object, name: str | None) -> Object:
+    """Use the fallback schema for unnamed keys, including the remaining key space (None)."""
+    return schema.get("properties", {}).get(name, schema.get("additionalProperties", {}))
 
 
 def _may_overlap(left: object, right: object) -> bool:
@@ -213,9 +222,7 @@ def _may_overlap(left: object, right: object) -> bool:
         return False
     if _types(left) & _types(right) == {"object"}:
         for name in set(left["required"]) | set(right["required"]):
-            a = left["properties"].get(name)
-            b = right["properties"].get(name)
-            if a and b and _disjoint_values(a, b):
+            if _disjoint_values(_property(left, name), _property(right, name)):
                 return False
     return True
 
@@ -237,6 +244,22 @@ def _gained_values(previous: Object, current: Object, peer: Object) -> bool:
     return False
 
 
+def _gained_property(previous: Object, current: Object, peer: Object) -> bool:
+    """Only omission depends on required. Supplied optional values must also match exactly once."""
+    required = set(current.get("required", [])) | set(peer.get("required", []))
+    if set(previous["required"]) - required:
+        return True
+    names = previous["properties"].keys() | current.get("properties", {}).keys() | peer.get("properties", {}).keys()
+    for name in (*names, None):
+        old, new = _property(previous, name), _property(current, name)
+        if not old or _same_value(old, new):
+            continue
+        other = _property(peer, name)
+        if not _disjoint_values(new, other) and _gained_values(old, new, other):
+            return True
+    return False
+
+
 def _new_match(previous: object, current: object, peer: object) -> bool:
     if not _may_overlap(current, peer):
         return False
@@ -248,17 +271,7 @@ def _new_match(previous: object, current: object, peer: object) -> bool:
     other = peer if isinstance(peer, dict) else {}
     if _gained_values(previous, value, other):
         return True
-    required = set(value.get("required", [])) | set(other.get("required", []))
-    if set(previous["required"]) - required:
-        return True
-    return any(
-        _gained_values(
-            previous["properties"].get(name, {}),
-            value.get("properties", {}).get(name, {}),
-            other.get("properties", {}).get(name, {}),
-        )
-        for name in required
-    )
+    return "object" in _types(value) & _types(other) and _gained_property(previous, value, other)
 
 
 def one_of_conflicts(edits: dict[str, tuple[object, object]], before: Resolve, after: Resolve) -> set[str]:
