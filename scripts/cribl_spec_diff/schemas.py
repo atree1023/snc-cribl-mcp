@@ -16,6 +16,13 @@ _JSON_TYPES: dict[type, str] = {
     type(None): "null",
 }
 _TYPES = frozenset(_JSON_TYPES.values())
+# These keywords use adjacent keywords in their own schema object only.
+_ADJACENT = {
+    "additionalProperties": {"properties", "patternProperties"},
+    "items": {"prefixItems"},
+    "contains": {"minContains", "maxContains"},
+    "if": {"then", "else"},
+}
 _ANNOTATIONS = frozenset(
     {
         "$comment",
@@ -53,8 +60,26 @@ def _same_value(left: object, right: object) -> bool:
     return left == right
 
 
+def _separate_scopes(target: Object, siblings: Object) -> bool:
+    # An unevaluated* rule inside the target cannot see annotations outside it.
+    if {"unevaluatedItems", "unevaluatedProperties"} & target.keys() and siblings.keys() - _ANNOTATIONS:
+        return True
+    return any(
+        key in schema and neighbors.intersection(other.keys() - schema.keys())
+        for schema, other in ((target, siblings), (siblings, target))
+        for key, neighbors in _ADJACENT.items()
+    )
+
+
+def _with_target(target: Object, siblings: Object) -> Object:
+    """Keep the target nested so only the outer schema sees both sets of annotations."""
+    return {**siblings, "allOf": [target, *siblings.get("allOf", [])]}
+
+
 def conjoin(target: Object, siblings: Object) -> object:
     """Keep both schemas. Collapse common intersections to avoid reporting equivalent moves."""
+    if _separate_scopes(target, siblings):
+        return _with_target(target, siblings)
     result = {**target, **siblings}
     for key in sorted((target.keys() & siblings.keys()) - _ANNOTATIONS):
         left, right = target[key], siblings[key]
@@ -70,7 +95,7 @@ def conjoin(target: Object, siblings: Object) -> object:
             result[key] = left or right
         else:
             # Overwriting a repeated keyword can silently discard a constraint.
-            return {"allOf": [target, siblings]}
+            return _with_target(target, siblings)
     return result
 
 

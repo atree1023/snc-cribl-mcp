@@ -968,6 +968,96 @@ def test_schema_reference_siblings_preserve_nested_constraints(tmp_path: Path) -
     assert _gate(tmp_path, old, new) == 1
 
 
+@pytest.mark.parametrize(
+    ("declaration", "limit"),
+    [
+        ({"properties": {"name": {"type": "string"}}}, {"additionalProperties": False}),
+        ({"patternProperties": {"^id": {"type": "integer"}}}, {"additionalProperties": False}),
+        ({"prefixItems": [{"type": "string"}]}, {"items": False}),
+        ({"contains": {"type": "string"}}, {"minContains": 0}),
+    ],
+)
+@pytest.mark.parametrize("reverse", [True, False])
+def test_schema_reference_keeps_local_keyword_scope(
+    declaration: Object, limit: Object, tmp_path: Path, *, reverse: bool
+) -> None:
+    """Moving one of two interacting keywords across a reference can invalidate old inputs."""
+    old = _doc()
+    old["paths"]["/pipelines"]["post"]["requestBody"] = _json({**declaration, **limit})
+    new = deepcopy(old)
+    target, sibling = (limit, declaration) if reverse else (declaration, limit)
+    new["components"]["schemas"]["Options"] = target
+    new["paths"]["/pipelines"]["post"]["requestBody"] = _json({**_ref("Options"), **sibling})
+    assert _gate(tmp_path, old, new) == 1
+
+
+@pytest.mark.parametrize(
+    ("declaration", "limit"),
+    [
+        ({"properties": {"name": {"type": "string"}}}, {"unevaluatedProperties": False}),
+        ({"prefixItems": [{"type": "string"}]}, {"unevaluatedItems": False}),
+    ],
+)
+def test_unevaluated_rules_can_see_annotations_inside_references_only(
+    declaration: Object, limit: Object, tmp_path: Path
+) -> None:
+    """Outer limits see the referenced fields, but referenced limits cannot see outer fields."""
+    old = _doc()
+    old["paths"]["/pipelines"]["post"]["requestBody"] = _json({**declaration, **limit})
+    for target, sibling, expected in ((declaration, limit, 0), (limit, declaration, 1)):
+        new = deepcopy(old)
+        new["components"]["schemas"]["Options"] = target
+        new["paths"]["/pipelines"]["post"]["requestBody"] = _json({**_ref("Options"), **sibling})
+        assert _gate(tmp_path, old, new) == expected
+
+
+@pytest.mark.parametrize(("target", "sibling", "expected"), [(["a"], ["a", "b"], 1), (["a", "b"], ["a"], 0)])
+def test_openapi_30_schema_reference_ignores_sibling_enum(
+    target: list[str], sibling: list[str], expected: int, tmp_path: Path
+) -> None:
+    """Only the referenced schema determines which enum values a 3.0 request accepts."""
+    old = _doc()
+    old["openapi"] = "3.0.3"
+    old["paths"]["/pipelines"]["post"]["requestBody"] = _json({"enum": ["a", "b"]})
+    new = deepcopy(old)
+    new["components"]["schemas"].update({"Mode": {"enum": target}, "default": {**_ref("Mode"), "enum": sibling}})
+    new["paths"]["/pipelines"]["post"]["requestBody"] = _json(_ref("default"))
+    assert _gate(tmp_path, old, new) == expected
+
+
+def test_ignored_30_siblings_do_not_create_dependencies_or_hide_31_tightening(tmp_path: Path) -> None:
+    """Normalize each snapshot before indexing, including references with unchanged names."""
+    old = _doc()
+    old["openapi"] = "3.0.3"
+    old["components"]["schemas"]["Mode"] = {"enum": ["a", "b"]}
+    old["paths"]["/pipelines"]["post"]["requestBody"] = _json(_ref("Mode"))
+    new = deepcopy(old)
+    new["paths"]["/pipelines"]["post"]["requestBody"] = _json(
+        {**_ref("Mode"), "enum": ["a"], "properties": {"ignored": _ref("Missing")}}
+    )
+    assert not _diff(old, new).operations
+    assert _gate(tmp_path, old, new, "review") == 0
+    del new["paths"]["/pipelines"]["post"]["requestBody"]["content"]["application/json"]["schema"]["properties"]
+    upgraded = deepcopy(new)
+    upgraded["openapi"] = "3.1.0"
+    report = _diff(new, upgraded)
+    assert len(report.warnings) == 1
+    assert "dialect changed" in report.warnings[0]
+    assert report.summary["priority_operations"] == [_WRITE]
+    assert _gate(tmp_path, new, upgraded) == 1
+
+
+def test_openapi_30_reference_normalization_preserves_enum_data(tmp_path: Path) -> None:
+    """A literal enum object with a $ref key is payload data, including its other fields."""
+    old = _doc()
+    old["openapi"] = "3.0.3"
+    old["paths"]["/pipelines"]["post"]["requestBody"] = _json({"enum": [{**_ref("Mode"), "data": 1}]})
+    new = deepcopy(old)
+    new["paths"]["/pipelines"]["post"]["requestBody"] = _json({"enum": [{**_ref("Mode"), "data": 2}]})
+    assert not _diff(old, new).warnings
+    assert _gate(tmp_path, old, new) == 1
+
+
 def test_non_schema_reference_siblings_retain_reference_behavior(tmp_path: Path) -> None:
     """A shared response with its own description should remain equivalent to the inline response."""
     old = _doc()

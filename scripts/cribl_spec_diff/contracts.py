@@ -120,21 +120,39 @@ def _operations(doc: Object) -> Iterator[tuple[str, Object]]:
             yield name, {**inherited, **operation, "parameters": parameters}
 
 
-def _references(node: object, *, names: bool = False) -> Iterator[str]:
+def _reference_objects(node: object, *, names: bool = False) -> Iterator[Object]:
+    """Visit potential references while skipping literal payloads and named maps."""
     if isinstance(node, list):
         for value in node:
-            yield from _references(value)
+            yield from _reference_objects(value)
     elif isinstance(node, dict):
-        if not names:
-            if isinstance(node.get("$ref"), str):
-                yield node["$ref"]
-            discriminator = node.get("discriminator")
-            if isinstance(discriminator, dict):
-                for target in discriminator.get("mapping", {}).values():
-                    yield target if "/" in target else f"#/components/schemas/{escape(target)}"
+        if not names and ("$ref" in node or "discriminator" in node):
+            yield node
         for key, value in node.items():
             if names or key not in {"examples", "example", "default", "const", "enum"}:
-                yield from _references(value, names=not names and key in NAME_MAPS)
+                yield from _reference_objects(value, names=not names and key in NAME_MAPS)
+
+
+def _references(node: object, *, names: bool = False) -> Iterator[str]:
+    for obj in _reference_objects(node, names=names):
+        if isinstance(obj.get("$ref"), str):
+            yield obj["$ref"]
+        discriminator = obj.get("discriminator")
+        if isinstance(discriminator, dict):
+            for target in discriminator.get("mapping", {}).values():
+                yield target if "/" in target else f"#/components/schemas/{escape(target)}"
+
+
+def _schema_pointer(pointer: str) -> bool:
+    return pointer.startswith("#/components/schemas/") or "schema" in pointer.split("/")[4:]
+
+
+def _normalize_30_references(subject: object) -> None:
+    """In 3.0 a schema reference replaces its wrapper, even when both versions use the same ref."""
+    for obj in _reference_objects(subject):
+        if len(obj) > 1 and isinstance(ref := obj.get("$ref"), str) and _schema_pointer(unquote(ref)):
+            obj.clear()
+            obj["$ref"] = ref
 
 
 def _roots(op: Object) -> Iterator[tuple[str, set[str]]]:
@@ -174,6 +192,12 @@ class Contract:
             for name, obj in _object(group, kind).items()
         }
         result = cls(snapshot.metadata(doc), dict(_operations(doc)), components)
+        if str(doc["openapi"]).startswith("3.0."):
+            for pointer, component in components.items():
+                if not pointer.startswith("#/components/examples/"):
+                    _normalize_30_references(component)
+            for operation in result.operations.values():
+                _normalize_30_references(operation)
         if b"Max expansion depth reached at" in snapshot.data or b"Error resolving " in snapshot.data:
             result.warnings.add(
                 "Expanded spec contains resolver placeholders. Compare the original source specs for full detail."
@@ -199,17 +223,13 @@ class Contract:
                 return None
             seen.add(pointer)
             if len(obj) > 1:
-                schema = pointer.startswith("#/components/schemas/") or "schema" in pointer.split("/")[4:]
-                layers.append((schema, {key: value for key, value in obj.items() if key != "$ref"}))
+                layers.append((_schema_pointer(pointer), {key: value for key, value in obj.items() if key != "$ref"}))
             obj = self.target(pointer)
         for schema, siblings in reversed(layers):
             if obj is True:
                 obj = {}
             if isinstance(obj, dict):
-                if schema and not str(self.metadata["openapi"]).startswith("3.0."):
-                    obj = conjoin(obj, siblings)
-                else:
-                    obj = {**obj, **siblings}
+                obj = conjoin(obj, siblings) if schema else {**obj, **siblings}
         return obj
 
     def _targets(self, references: Iterable[str]) -> set[str]:
