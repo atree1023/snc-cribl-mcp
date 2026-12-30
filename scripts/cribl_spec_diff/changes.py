@@ -8,7 +8,7 @@ from itertools import zip_longest
 
 from .contracts import NAME_MAPS, Contract, escape
 from .inputs import Object
-from .schemas import may_overlap
+from .schemas import NUMERIC_BOUNDS, one_of_conflicts, tighter_number
 
 RANK = {"breaking": 0, "review": 1, "additive": 2}
 _DOCS = frozenset(
@@ -16,9 +16,10 @@ _DOCS = frozenset(
 )
 _ANNOTATIONS = _DOCS | {"$comment", "$defs", "$id", "$schema", "default", "deprecated", "readOnly", "writeOnly", "xml"}
 _SET_FIELDS = frozenset({"enum", "required", "type", "security", "x-cribl-api-context"})
+_VALUE_FIELDS = NUMERIC_BOUNDS | {"default", "const"}
 _COMPOSITION = frozenset({"anyOf", "oneOf", "allOf"})
-_LOWER_BOUNDS = frozenset({"minimum", "exclusiveMinimum", "minLength", "minItems", "minProperties", "minContains"})
-_UPPER_BOUNDS = frozenset({"maximum", "exclusiveMaximum", "maxLength", "maxItems", "maxProperties", "maxContains"})
+_LOWER_BOUNDS = frozenset({"minLength", "minItems", "minProperties", "minContains"})
+_UPPER_BOUNDS = frozenset({"maxLength", "maxItems", "maxProperties", "maxContains"})
 _BOUNDS = _LOWER_BOUNDS | _UPPER_BOUNDS
 _IMPLICIT_MINIMUM = {"minLength": 0, "minItems": 0, "minProperties": 0, "minContains": 1}
 _SCHEMA_FIELDS = frozenset({"schema", "items", "contains", "propertyNames", "unevaluatedItems", "unevaluatedProperties"})
@@ -91,9 +92,7 @@ def _constraint(key: str, old: object, new: object, roles: set[str]) -> tuple[st
 
 
 def _tighter_bound(key: str, old: object, new: object) -> bool:
-    """OpenAPI 3.0 uses Boolean exclusivity flags, while 3.1 uses numeric limits."""
-    if isinstance(new, bool):
-        return new and old is not True
+    """Compare length, count and size limits with their implicit defaults."""
     if not isinstance(new, int | float):
         return False
     if old is _MISSING and key in _IMPLICIT_MINIMUM:
@@ -351,6 +350,22 @@ class Diff:
         finally:
             self._active_refs.remove(pair)
 
+    def _value(self, path: Path, old: Object, new: Object) -> Iterator[Change]:
+        """Keep literal payloads intact and compare numeric limits with their paired keywords."""
+        key = path[-1]
+        left, right = old.get(key, _MISSING), new.get(key, _MISSING)
+        if left is not _MISSING and right is not _MISSING and _canonical(left) == _canonical(right):
+            return
+        signal = None
+        if (
+            key in NUMERIC_BOUNDS
+            and right is not _MISSING
+            and "request" in self._roles_at(path)
+            and tighter_number(key, old, new)
+        ):
+            signal = ("breaking", f"request {key} tightened")
+        yield self._change(path, left, right, signal)
+
     def _mapping(self, path: Path, old: Object, new: Object, *, names: bool) -> Iterator[Change]:
         if not names and old.get("$ref") != new.get("$ref"):
             yield from self._reference(path, old, new)
@@ -365,10 +380,8 @@ class Diff:
             child = (*path, key)
             if names and path[-1] == "dependentRequired":
                 yield from self._members(child, left, right, container="dependentRequired")
-            elif not names and key in {"default", "const"}:
-                # These values are payloads. Keys like "description" are data here.
-                if left is _MISSING or right is _MISSING or _canonical(left) != _canonical(right):
-                    yield self._change(child, left, right)
+            elif not names and key in _VALUE_FIELDS:
+                yield from self._value(child, old, new)
             elif not names and key in NAME_MAPS and (isinstance(left, dict) or isinstance(right, dict)):
                 yield from self._mapping(
                     child, left if left is not _MISSING else {}, right if right is not _MISSING else {}, names=True
@@ -402,18 +415,18 @@ class Diff:
     def _branches(self, path: Path, old: list[object], new: list[object]) -> Iterator[Change]:
         """Match stable alternatives first, then diff edits and unmatched additions or removals."""
         edits = list(_branch_edits(old, new))
-        # A removed alternative cannot match twice alongside its replacement.
-        before, after = self.before.definition, self.after.definition
-        retained = []
+        conflicts: set[str] = set()
         if path[-1] == "oneOf" and "request" in self._roles_at(path):
-            retained = [before(a) for _, a, b in edits if a is not _MISSING and b is not _MISSING]
+            # A new alternative used to accept nothing. A removed one can no longer match.
+            choices = {key: (False if a is _MISSING else a, b) for key, a, b in edits if b is not _MISSING}
+            conflicts = one_of_conflicts(choices, self.before.definition, self.after.definition)
         for name, left, right in edits:
             child = (*path, name)
-            if retained and right is not _MISSING and (left is _MISSING or before(left) is False):
-                addition = after(right)
-                if any(may_overlap(branch, addition, before, after) for branch in retained):
-                    signal = ("breaking", "new oneOf branch may overlap existing inputs")
-                    yield self._change(child, left, right, signal, container=path[-1])
+            if name in conflicts:
+                action = "new" if left is _MISSING else "widened"
+                signal = ("breaking", f"{action} oneOf branch may overlap existing inputs")
+                yield self._change(child, left, right, signal, container=path[-1])
+                if not isinstance(left, dict) or not isinstance(right, dict):
                     continue
             yield from self.walk(left, right, child, container=path[-1])
 

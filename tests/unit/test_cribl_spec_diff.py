@@ -618,6 +618,27 @@ def test_implicit_bounds_and_unconstrained_branches_do_not_break_requests(tmp_pa
     assert _gate(tmp_path, old, new) == 0
 
 
+@pytest.mark.parametrize(
+    ("kind", "initial", "updated", "reverse_breaks"),
+    [
+        ("integer", {"exclusiveMaximum": 5}, {"maximum": 4}, False),
+        ("integer", {"exclusiveMinimum": -2}, {"minimum": -1}, False),
+        ("integer", {"minimum": -1.5}, {"minimum": -1.9}, False),
+        ("number", {"exclusiveMaximum": 5}, {"maximum": 5}, True),
+        ("number", {"exclusiveMinimum": 2}, {"minimum": 2}, True),
+        ("number", {"maximum": 5, "exclusiveMaximum": 4}, {"maximum": 6, "exclusiveMaximum": 4}, False),
+    ],
+)
+def test_effective_numeric_bounds(kind: str, initial: Object, updated: Object, tmp_path: Path, *, reverse_breaks: bool) -> None:
+    """Overlapping keywords and discrete integer intervals can express the same limit."""
+    old = _doc()
+    old["paths"]["/pipelines"]["post"]["requestBody"] = _json({"type": kind, **initial})
+    new = deepcopy(old)
+    new["paths"]["/pipelines"]["post"]["requestBody"] = _json({"type": kind, **updated})
+    assert _gate(tmp_path, old, new) == 0
+    assert _gate(tmp_path, new, old) == int(reverse_breaks)
+
+
 @pytest.mark.parametrize("existing", [False, True])
 @pytest.mark.parametrize("constraint", [{"required": ["id"]}, _ref("Function"), False])
 def test_new_request_all_of_conjunct(tmp_path: Path, constraint: object, *, existing: bool) -> None:
@@ -899,6 +920,90 @@ def test_one_of_disabled_branch_only_matters_when_enabled(disabled: object, tmp_
     assert _gate(tmp_path, old, new) == 0
     new["paths"]["/pipelines"]["post"]["requestBody"] = _json({"oneOf": [_ref("Text"), {"const": "a"}]})
     assert _gate(tmp_path, old, new) == 1
+
+
+@pytest.mark.parametrize(
+    ("original", "wider", "other", "overlap"),
+    [
+        ({"enum": ["a"]}, {"enum": ["a", "b"]}, {"enum": ["b"]}, True),
+        ({"enum": ["a", "b"]}, {"enum": ["a", "b", "c"]}, {"enum": ["b", "c"]}, True),
+        ({"enum": ["a"]}, {"enum": ["a", "c"]}, {"enum": ["b"]}, False),
+        ({"type": "string", "enum": ["a"]}, {"type": "string"}, {"const": "b"}, True),
+        ({"type": "string", "enum": ["a"]}, {"type": "string"}, {"type": "string"}, True),
+        ({"type": "string", "enum": ["a"]}, {"type": "string"}, {"const": "a"}, False),
+        ({"type": "number", "maximum": 5}, {"type": "number", "maximum": 6}, {"type": "integer", "minimum": 6}, True),
+        (
+            {"type": "integer", "minimum": 0},
+            {"type": "integer", "minimum": -1},
+            {"type": "integer", "exclusiveMinimum": -1},
+            False,
+        ),
+        ({"type": "number", "maximum": 5}, {"type": "number", "maximum": 6}, {"type": "number", "minimum": 4}, True),
+        ({"type": "number", "maximum": 5}, {"type": "number", "maximum": 6}, {"type": "number", "maximum": 4}, False),
+        ({"type": "number", "exclusiveMaximum": 5}, {"type": "number", "maximum": 5}, {"type": "number", "minimum": 5}, True),
+        ({"type": "string", "maxLength": 5}, {"type": "string", "maxLength": 6}, {"type": "string", "minLength": 9}, False),
+        ({"type": "array", "maxItems": 1}, {"type": "array", "maxItems": 2}, {"type": "array", "minItems": 2}, True),
+        ({"type": "string"}, True, {"type": "integer"}, True),
+    ],
+)
+@pytest.mark.parametrize("referenced", [False, True])
+def test_widening_exclusive_alternative_can_break_requests(
+    original: object, wider: object, other: Object, tmp_path: Path, *, referenced: bool, overlap: bool
+) -> None:
+    """Expanding a retained branch can cause values from a different branch to match twice."""
+    old, new = _doc(), _doc()
+    for doc, branch in ((old, original), (new, wider)):
+        if referenced:
+            doc["components"]["schemas"].update({"Choice": branch, "Other": other})
+        options = [_ref("Choice"), _ref("Other")] if referenced else [branch, other]
+        doc["components"]["schemas"]["Item"]["properties"]["value"] = {"oneOf": options}
+    report = _diff(old, new)
+    assert report.summary["priority_operations"] == ([_WRITE] if overlap else [])
+    assert _gate(tmp_path, old, new) == int(overlap)
+    for doc in (old, new):
+        value = doc["components"]["schemas"]["Item"]["properties"]["value"]
+        value["anyOf"] = value.pop("oneOf")
+    assert _gate(tmp_path, old, new) == 0
+
+
+def test_one_of_overlap_through_referenced_connector_tag(tmp_path: Path) -> None:
+    """The branch list and each reference can remain unchanged when a connector tag expands."""
+    old = _doc()
+    schemas = old["components"]["schemas"]
+    schemas["FirstKind"] = {"enum": ["kafka"]}
+    schemas["First"] = _tagged("kafka")
+    schemas["First"]["properties"]["kind"] = _ref("FirstKind")
+    schemas["Second"] = _tagged("msk")
+    old["paths"]["/pipelines"]["post"]["requestBody"] = _json({"oneOf": [_ref("First"), _ref("Second")]})
+    new = deepcopy(old)
+    new["components"]["schemas"]["FirstKind"]["enum"].append("msk")
+    assert _gate(tmp_path, old, new) == 1
+    new["components"]["schemas"]["FirstKind"]["enum"] = ["kafka", "other"]
+    assert _gate(tmp_path, old, new) == 0
+
+
+def test_new_only_overlap_cannot_reject_an_existing_input(tmp_path: Path) -> None:
+    """Two enum branches that both expand to a new value retain every old value."""
+    old = _doc()
+    old["paths"]["/pipelines"]["post"]["requestBody"] = _json({"oneOf": [{"enum": ["a"]}, {"enum": ["b"]}]})
+    new = deepcopy(old)
+    new["paths"]["/pipelines"]["post"]["requestBody"] = _json({"oneOf": [{"enum": ["a", "c"]}, {"enum": ["b", "c"]}]})
+    assert _gate(tmp_path, old, new) == 0
+
+
+def test_releasing_required_key_can_overlap_when_protocol_is_optional(tmp_path: Path) -> None:
+    """Cribl's SNMP branches allow an omitted protocol, so their enum tags alone cannot separate them."""
+    old = _doc()
+    plain = {"type": "object", "properties": {"protocol": {"enum": ["none"]}}}
+    secured = {"type": "object", "properties": {"protocol": {"enum": ["enabled"]}}, "required": ["key"]}
+    old["paths"]["/pipelines"]["post"]["requestBody"] = _json({"oneOf": [plain, secured]})
+    new = deepcopy(old)
+    new["paths"]["/pipelines"]["post"]["requestBody"] = _json({"oneOf": [plain, {**secured, "required": []}]})
+    assert _gate(tmp_path, old, new) == 1
+    for doc in (old, new):
+        choices = doc["paths"]["/pipelines"]["post"]["requestBody"]["content"]["application/json"]["schema"]["oneOf"]
+        choices[0]["required"] = ["protocol"]
+    assert _gate(tmp_path, old, new) == 0
 
 
 def test_one_of_replacement_cannot_overlap_removed_alternative() -> None:

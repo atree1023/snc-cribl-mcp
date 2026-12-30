@@ -1,6 +1,7 @@
 """Conservative JSON Schema checks for reference siblings and exclusive alternatives."""
 
 from collections.abc import Callable
+from math import ceil, floor, inf
 
 from .inputs import Object
 
@@ -119,15 +120,91 @@ def _types(schema: Object) -> set[str]:
     return allowed
 
 
+NUMERIC_BOUNDS = frozenset({"minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"})
+_SIZE = {"string": ("minLength", "maxLength"), "array": ("minItems", "maxItems"), "object": ("minProperties", "maxProperties")}
+_DOMAIN = frozenset(
+    {
+        "type",
+        "nullable",
+        "const",
+        "enum",
+        *NUMERIC_BOUNDS,
+        *(key for bounds in _SIZE.values() for key in bounds),
+    }
+)
+
+
+type Endpoint = tuple[float, int]
+
+
+def _numeric_bound(schema: Object, *, lower: bool, integer: bool) -> Endpoint:
+    """At the same value, an open upper end precedes an inclusive end, then an open lower end."""
+    key, default, sign = ("minimum", -inf, 1) if lower else ("maximum", inf, -1)
+    bound: float = schema.get(key, default)
+    exclusive: bool | float = schema.get("exclusive" + key.title(), False)
+    if isinstance(exclusive, bool):
+        value, edge = bound, sign if exclusive else 0
+    else:
+        value, edge = (max if lower else min)((bound, 0), (exclusive, sign))
+    if not integer or value == default:
+        return value, edge
+    # Integer ranges start and end on whole numbers, e.g. x < 5 means x <= 4.
+    if lower:
+        return (floor(value) + 1 if edge else ceil(value)), 0
+    return (ceil(value) - 1 if edge else floor(value)), 0
+
+
+def tighter_number(key: str, old: Object, new: Object) -> bool:
+    """Compare effective ends even if the keyword changed from inclusive to exclusive."""
+    lower = key in {"minimum", "exclusiveMinimum"}
+    integer = old.get("type") == new.get("type") == "integer"
+    first = _numeric_bound(old, lower=lower, integer=integer)
+    second = _numeric_bound(new, lower=lower, integer=integer)
+    return second > first if lower else second < first
+
+
+def _interval(schema: Object, kind: str) -> tuple[Endpoint, Endpoint]:
+    if kind in {"integer", "number"}:
+        return _numeric_bound(schema, lower=True, integer=kind == "integer"), _numeric_bound(
+            schema, lower=False, integer=kind == "integer"
+        )
+    if kind in _SIZE:
+        low, high = _SIZE[kind]
+        minimum: float = schema.get(low, 0)
+        maximum: float = schema.get(high, inf)
+        return (minimum, 0), (maximum, 0)
+    return (-inf, 0), (inf, 0)
+
+
+def _shared(left: Object, right: Object, kind: str) -> tuple[Endpoint, Endpoint]:
+    low, high = _interval(left, kind)
+    start, end = _interval(right, kind)
+    return max(low, start), min(high, end)
+
+
 def _disjoint_values(left: Object, right: Object) -> bool:
-    if _types(left).isdisjoint(_types(right)):
+    spans = (_shared(left, right, kind) for kind in _types(left) & _types(right))
+    if all(low > high for low, high in spans):
         return True
     first, second = _literals(left), _literals(right)
     return first is not None and second is not None and not any(_same_value(a, b) for a in first for b in second)
 
 
-def may_overlap(left: object, right: object, resolve_left: Resolve, resolve_right: Resolve) -> bool:
-    """Only exempt oneOf additions when the value types, literals or required tags prove disjointness."""
+def _values(schema: object) -> Object:
+    return {key: value for key, value in schema.items() if key in _DOMAIN} if isinstance(schema, dict) else {}
+
+
+def _alternative(branch: object, resolve: Resolve) -> object:
+    """Resolve each branch and its possible discriminator fields once, without following recursive content."""
+    schema = resolve(branch)
+    if not isinstance(schema, dict):
+        return schema
+    # Cribl connectors often use a referenced enum such as TypeOptions for the required type tag.
+    properties = {name: _values(resolve(prop)) for name, prop in schema.get("properties", {}).items()}
+    return {**_values(schema), "required": schema.get("required", []), "properties": properties}
+
+
+def _may_overlap(left: object, right: object) -> bool:
     if left is False or right is False:
         return False
     if not isinstance(left, dict) or not isinstance(right, dict):
@@ -135,11 +212,64 @@ def may_overlap(left: object, right: object, resolve_left: Resolve, resolve_righ
     if _disjoint_values(left, right):
         return False
     if _types(left) & _types(right) == {"object"}:
-        required = set(left.get("required", [])) | set(right.get("required", []))
-        for name in required:
-            # Connector tags can themselves be references, such as Cribl's TypeOptions.
-            a = resolve_left(left.get("properties", {}).get(name))
-            b = resolve_right(right.get("properties", {}).get(name))
-            if isinstance(a, dict) and isinstance(b, dict) and _disjoint_values(a, b):
+        for name in set(left["required"]) | set(right["required"]):
+            a = left["properties"].get(name)
+            b = right["properties"].get(name)
+            if a and b and _disjoint_values(a, b):
                 return False
     return True
+
+
+def _gained_values(previous: Object, current: Object, peer: Object) -> bool:
+    """Check if the shared set grew, including where a partial overlap already existed."""
+    if (original := _literals(previous)) is not None:
+        candidates = _literals(current) or _literals(peer)
+        if candidates is None:
+            return True
+        added = [v for v in candidates if not any(_same_value(v, old) for old in original)]
+        return bool(added) and not _disjoint_values({**current, "enum": added}, peer)
+    original_types = _types(previous)
+    for kind in _types(current) & _types(peer):
+        start, end = _shared(current, peer, kind)
+        low, high = _interval(previous, kind)
+        if start <= end and (kind not in original_types or start < low or end > high):
+            return True
+    return False
+
+
+def _new_match(previous: object, current: object, peer: object) -> bool:
+    if not _may_overlap(current, peer):
+        return False
+    if not _may_overlap(previous, peer):
+        return True
+    if not isinstance(previous, dict):
+        return False
+    value = current if isinstance(current, dict) else {}
+    other = peer if isinstance(peer, dict) else {}
+    if _gained_values(previous, value, other):
+        return True
+    required = set(value.get("required", [])) | set(other.get("required", []))
+    if set(previous["required"]) - required:
+        return True
+    return any(
+        _gained_values(
+            previous["properties"].get(name, {}),
+            value.get("properties", {}).get(name, {}),
+            other.get("properties", {}).get(name, {}),
+        )
+        for name in required
+    )
+
+
+def one_of_conflicts(edits: dict[str, tuple[object, object]], before: Resolve, after: Resolve) -> set[str]:
+    """Find choices that can newly match inputs of another, retained choice."""
+    choices = {name: (_alternative(old, before), _alternative(new, after)) for name, (old, new) in edits.items()}
+    return {
+        name
+        for name, (previous, current) in choices.items()
+        if not _same_value(previous, current)
+        and any(
+            peer != name and _new_match(previous, current, old) and _may_overlap(current, new)
+            for peer, (old, new) in choices.items()
+        )
+    }
