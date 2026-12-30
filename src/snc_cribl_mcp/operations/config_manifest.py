@@ -518,6 +518,7 @@ async def _target_replication_plan(
     loaded: LoadedConfigManifest,
     source_snapshot: dict[str, Any],
     receipt_target: dict[str, Any] | None = None,
+    reviewed_target: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build one target's complete drift-guarded replication plan."""
     manifest = loaded.manifest
@@ -525,6 +526,13 @@ async def _target_replication_plan(
     plan_items: list[dict[str, Any]] = []
     blocked: list[str] = []
     async with connect_to_server(target_server) as target:
+        # Resume can accept receipt-owned changes to the target digest. It must
+        # still use the mapping API selected when the operator reviewed the plan.
+        if manifest.fleet_mappings and reviewed_target is not None:
+            reviewed_path = reviewed_target.get("git", {}).get("provisioning", {}).get("fleet_mapping_path")
+            if reviewed_path != target.config.fleet_mapping_path:
+                msg = "The target Edge mapping route changed or was absent from the reviewed plan. Create a new dry-run plan."
+                raise ValueError(msg)
         receipt_reasons = (
             await _receipt_drift(
                 target_server,
@@ -1138,7 +1146,11 @@ async def execute_config_manifest_replication(  # ruff: ignore[complex-structure
 
     async def _plan(target: str) -> dict[str, Any]:
         return await _target_replication_plan(
-            target, loaded=loaded, source_snapshot=source_snapshot, receipt_target=receipts.get(target)
+            target,
+            loaded=loaded,
+            source_snapshot=source_snapshot,
+            receipt_target=receipts.get(target),
+            reviewed_target=expected_targets.get(target, {}),
         )
 
     async def _revalidation_progress(event: str, _target: str, result: dict[str, Any] | None) -> None:

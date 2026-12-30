@@ -65,6 +65,9 @@ class _EdgeHarness(_Harness):
             )
         )
         self.mappings: dict[str, dict[str, Any]] = {}
+        self.config = CriblConfig(url="https://cribl.test/api/v1", username="user", password="pass")
+        self.mapping_requests: list[tuple[str, str]] = []
+        self.single_mapping_response = False
         self.destinations: dict[str, dict[str, Any]] = {}
         self.mapping_dirty = False
         self.events: list[str] = []
@@ -111,17 +114,32 @@ class _EdgeHarness(_Harness):
                     return httpx.Response(404, json={"message": "missing"})
                 payload = self.destinations[key]
             return httpx.Response(200, json={"count": 1, "items": [payload]})
-        assert request.url.path.startswith("/api/v1/fleet-mappings")
+        return self._mapping_http(request)
+
+    def _mapping_http(self, request: httpx.Request) -> httpx.Response:
+        collection = "/api/v1" + self.config.fleet_mapping_path
+        self.mapping_requests.append((request.method, request.url.path))
+        assert request.method in {"GET", "POST", "PATCH"}
+        assert request.headers["authorization"] == "Bearer test"
+        assert not request.url.query
         ruleset_id = request.url.path.rsplit("/", maxsplit=1)[-1]
+        if request.method == "POST":
+            assert request.url.path == collection
+            ruleset_id = json.loads(request.content)["id"]
+            assert ruleset_id not in self.mappings
+        else:
+            assert request.url.path == f"{collection}/{ruleset_id}"
+            if request.method == "PATCH":
+                assert ruleset_id in self.mappings
+                assert json.loads(request.content)["id"] == ruleset_id
         if request.method in {"POST", "PATCH"}:
-            if request.method == "POST":
-                assert request.url.path == "/api/v1/fleet-mappings"
-                ruleset_id = json.loads(request.content)["id"]
             self.events.append(f"mapping:{ruleset_id}")
             self.mappings[ruleset_id] = json.loads(request.content)
             self.mapping_dirty = True
         if ruleset_id not in self.mappings:
             return httpx.Response(404, json={"message": "missing"})
+        if self.single_mapping_response:
+            return httpx.Response(200, json=self.mappings[ruleset_id])
         return httpx.Response(200, json={"count": 1, "items": [self.mappings[ruleset_id]]})
 
     def _global_changed_paths(self) -> list[str]:
@@ -194,7 +212,7 @@ async def leaders(monkeypatch: pytest.MonkeyPatch) -> AsyncGenerator[dict[str, _
         name = server or "target"
         yield ResolvedControlPlane(
             name,
-            CriblConfig(url="https://cribl.test/api/v1", username="user", password="pass"),
+            harnesses[name].config,
             harnesses[name].client,
             Security(bearer_auth="test"),
         )
@@ -403,16 +421,27 @@ async def test_parent_guard_bounds_preview_but_hashes_all_parents(leaders: dict[
     assert "parent-29" in changed_blocked[0]
 
 
-async def test_mapping_replication_preserves_order_activation_and_guards(leaders: dict[str, _EdgeHarness]) -> None:
+@pytest.mark.parametrize("product_route", [False, True])
+async def test_mapping_replication_preserves_order_activation_and_guards(
+    leaders: dict[str, _EdgeHarness], *, product_route: bool
+) -> None:
     """Both rule order and target destination changes are functional drift."""
     source, target = leaders["source"], leaders["target"]
+    if product_route:
+        target.config.fleet_mapping_path = "/admin/products/edge/mappings"
+        target.single_mapping_response = True
+    collection = "/api/v1" + target.config.fleet_mapping_path
     target.states = deepcopy(source.states)
     source.mappings["rollout"] = _mapping("parent", "child")
     plan = await edge.replicate_fleet_mapping_ruleset("target", source_server="source", ruleset_id="rollout")
+    assert plan["plan"]["guard"]["fleet_mapping_path"] == target.config.fleet_mapping_path
+    assert source.mapping_requests == [("GET", "/api/v1/fleet-mappings/rollout")]
+    assert target.mapping_requests == [("GET", f"{collection}/rollout")]
     result = await edge.replicate_fleet_mapping_ruleset(
         "target", source_server="source", ruleset_id="rollout", dry_run=False, expected_plan_sha256=plan["plan"]["plan_sha256"]
     )
     assert result["status"] == "created"
+    assert target.mapping_requests[-2:] == [("POST", collection), ("GET", f"{collection}/rollout")]
     assert target.mappings["rollout"]["active"] is False
     assert target.mappings["rollout"]["conf"] == source.mappings["rollout"]["conf"]
     target.mappings["rollout"]["active"] = True
@@ -433,11 +462,55 @@ async def test_mapping_replication_preserves_order_activation_and_guards(leaders
         "target", source_server="source", ruleset_id="rollout", dry_run=False, expected_plan_sha256=plan["plan"]["plan_sha256"]
     )
     assert target.mappings["rollout"]["active"] is True
+    assert target.mapping_requests[-2:] == [("PATCH", f"{collection}/rollout"), ("GET", f"{collection}/rollout")]
     source.mappings["rollout"] = _mapping("missing")
     plan = await edge.replicate_fleet_mapping_ruleset("target", source_server="source", ruleset_id="rollout")
     assert "missing fleets" in plan["plan"]["blocked_reasons"][0]
     with pytest.raises(ValueError, match="does not exist"):
         await edge.replicate_fleet_mapping_ruleset("target", source_server="source", ruleset_id="missing")
+
+
+async def test_mapping_route_change_requires_new_review(leaders: dict[str, _EdgeHarness]) -> None:
+    """Switching the target collection invalidates the reviewed write even for identical data."""
+    source, target = leaders["source"], leaders["target"]
+    target.states = deepcopy(source.states)
+    plan = await edge.replicate_fleet_mapping_ruleset("target", source_server="source", ruleset_id="rollout")
+    target.config.fleet_mapping_path = "/admin/products/edge/mappings"
+    with pytest.raises(ValueError, match="stale"):
+        await edge.replicate_fleet_mapping_ruleset(
+            "target",
+            source_server="source",
+            ruleset_id="rollout",
+            dry_run=False,
+            expected_plan_sha256=plan["plan"]["plan_sha256"],
+        )
+    assert target.events == []
+
+
+@pytest.mark.parametrize("denied", ["GET", "POST", "PATCH"])
+async def test_mapping_permission_failure_never_retries_another_path(
+    leaders: dict[str, _EdgeHarness], monkeypatch: pytest.MonkeyPatch, denied: str
+) -> None:
+    """A forbidden read cannot authorize a create, and a failed write cannot be replayed."""
+    leaders["target"].config.fleet_mapping_path = "/admin/products/edge/mappings"
+    calls: list[tuple[str, str]] = []
+    base = "https://cribl.test/api/v1/admin/products/edge/mappings"
+
+    async def _request(_resolved: ResolvedControlPlane, *, method: str, url: str, **_kwargs: object) -> dict[str, Any]:
+        calls.append((method, url))
+        if method == denied:
+            httpx.Response(403, request=httpx.Request(method, url)).raise_for_status()
+        return _mapping("old") if denied == "PATCH" else {"count": 0, "items": []}
+
+    monkeypatch.setattr(edge, "request_resolved_json", _request)
+    async with edge.connect_to_server("target") as target:
+        with pytest.raises(httpx.HTTPStatusError) as error:
+            await edge.write_leader_item(target, "fleet_mappings", _mapping("child"))
+    assert error.value.response.status_code == 403
+    expected = [("GET", f"{base}/rollout")]
+    if denied != "GET":
+        expected.append((denied, base if denied == "POST" else f"{base}/rollout"))
+    assert calls == expected
 
 
 def _loaded(*, mappings_only: bool = False) -> LoadedConfigManifest:
@@ -498,6 +571,7 @@ async def test_manifest_provisions_then_commits_leader_files_last(
     loaded = _loaded(mappings_only=mappings_only)
     if mappings_only:
         leaders["target"].states = deepcopy(leaders["source"].states)
+        leaders["target"].config.fleet_mapping_path = "/admin/products/edge/mappings"
 
     def _load(_path: str) -> LoadedConfigManifest:
         return loaded
@@ -506,6 +580,7 @@ async def test_manifest_provisions_then_commits_leader_files_last(
     state = ManifestStateStore()
     plan = await manifests.plan_config_manifest_replication("edge.yaml", state_store=state)
     assert plan["targets"][0]["blocked_reasons"] == []
+    assert plan["targets"][0]["provisioning_guard"]["fleet_mapping_path"] == leaders["target"].config.fleet_mapping_path
     context = _JobContext()
     result = await manifests.execute_config_manifest_replication(
         "edge.yaml", expected_plan_sha256=plan["plan_sha256"], state_store=state, job_context=cast("JobContext", context)
@@ -586,7 +661,18 @@ async def test_manifest_blocks_unowned_and_changed_leader_files(
     assert validity["status"] == "stale"
 
 
-@pytest.mark.parametrize("payload", [{}, {"items": "wrong"}, {"items": ["wrong"]}, {"items": [{"id": "other"}]}])
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {},
+        {"items": "wrong"},
+        {"items": ["wrong"]},
+        {"items": [{"id": "other"}]},
+        {"id": "other", "conf": {"functions": []}},
+        {"id": "rollout", "items": []},
+        {"count": 1, "items": []},
+    ],
+)
 async def test_mapping_rejects_unknown_responses(payload: dict[str, Any]) -> None:
     """Malformed responses must not be interpreted as missing and overwritten."""
     async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _request: httpx.Response(200, json=payload))) as http:
@@ -968,6 +1054,28 @@ async def test_manifest_partial_apply_retry_owns_only_recorded_changes(
     repeat = await manifests.plan_config_manifest_replication("edge.yaml", state_store=store)
     assert repeat["blocked_target_count"] == 0, repeat
     assert all(target["summary"]["create"] == 0 for target in repeat["targets"])
+
+
+async def test_manifest_resume_keeps_the_reviewed_mapping_route(
+    leaders: dict[str, _EdgeHarness], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A partial apply receipt cannot authorize a route change after a restart."""
+    store = ManifestStateStore()
+    _, plan, first = await _partial_manifest_apply(leaders, monkeypatch, store)
+    target = leaders["target"]
+    target.config.fleet_mapping_path = "/admin/products/edge/mappings"
+    events = target.events.copy()
+    context = _JobContext("route-drift")
+    result = await manifests.execute_config_manifest_replication(
+        "edge.yaml",
+        expected_plan_sha256=plan["plan_sha256"],
+        state_store=store,
+        job_context=cast("JobContext", context),
+        resume_details=first.details,
+    )
+    assert result["skipped_targets"] == ["target"]
+    assert "mapping" in context.details["target"]["blocked_reasons"][0].lower()
+    assert target.events == events
 
 
 @pytest.mark.parametrize("drift", ["leader_file", "group_diff", "commit", "deploy", "missing_created", "conflict", "behind"])

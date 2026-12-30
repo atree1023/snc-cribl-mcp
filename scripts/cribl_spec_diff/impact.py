@@ -124,7 +124,6 @@ def _packs() -> dict[str, Review]:
             result[f"GET /p/{{pack}}/{section}{suffix}"] = review({"get_pack"})
     for section in (
         "pipelines",
-        "lib/appscope-configs",
         "lib/breakers",
         "lib/database-connections",
         "functions",
@@ -136,11 +135,6 @@ def _packs() -> dict[str, Review]:
         "system/samples",
         "lib/schemas",
         "lib/vars",
-        "system/settings/auth",
-        "system/settings/conf",
-        "system/settings/cribl",
-        "system/settings/git-settings",
-        "system/settings",
     ):
         for suffix in ("", "/{id}"):
             result[f"GET /p/{{pack}}/{section}{suffix}"] = review(
@@ -252,17 +246,20 @@ def _catalog() -> dict[str, Review]:
             "system_settings",
             "Check full-object updates and disabled TLS settings.",
         )
-    for path in ("GET /fleet-mappings/{id}", "POST /fleet-mappings", "PATCH /fleet-mappings/{id}"):
-        routes[path] = _review(
+    for method in ("GET", "POST", "PATCH"):
+        review = _review(
             "Fleet mappings",
             "direct HTTP",
             {"replicate_config_manifest", "validate_config_manifest", "replicate_fleet_mapping_ruleset"}
-            if path.startswith("GET ")
+            if method == "GET"
             else {"replicate_config_manifest", "replicate_fleet_mapping_ruleset"},
             "edge_provisioning config_manifest",
-            "edge_provisioning config_manifest_operations",
-            "Check rule ordering, activation and receipt guards.",
+            "edge_provisioning config_manifest_operations config",
+            "Check the configured Edge mapping path, response shape, rule ordering, activation and receipt guards.",
         )
+        suffix = "" if method == "POST" else "/{id}"
+        for collection in ("/fleet-mappings", "/admin/products/{product}/mappings"):
+            routes[f"{method} {collection}{suffix}"] = review
     consumers = {tool for area in routes.values() for tool in area.tools}
     routes["POST /auth/login"] = _review(
         "On-prem authentication",

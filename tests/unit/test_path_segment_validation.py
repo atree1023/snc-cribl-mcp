@@ -198,7 +198,7 @@ class TestDirectHttpUrlBuilders:
         """_pack_direct_url rejects invalid pack_id and object_id."""
         client = self._mock_client()
         with pytest.raises(ValueError, match="pack_id"):
-            _pack_direct_url(client, pack_id=bad_id, endpoint_path="system/settings/auth", server_url=None)
+            _pack_direct_url(client, pack_id=bad_id, endpoint_path="lib/database-connections", server_url=None)
         with pytest.raises(ValueError, match="object_id"):
             _pack_direct_url(client, pack_id="my-pack", endpoint_path="lib/breakers", server_url=None, object_id=bad_id)
 
@@ -255,7 +255,9 @@ class TestSdkAndWorkflowCallers:
         security = Security(bearer_auth="token")
 
         with pytest.raises(ValueError, match="pack_id"):
-            await get_pack(client, timeout_ms=1000, pack_id=bad_id, security=security, kind="settings.auth", detail="full")
+            await get_pack(
+                client, timeout_ms=1000, pack_id=bad_id, security=security, kind="knowledge.database_connections", detail="full"
+            )
         with pytest.raises(ValueError, match="object_id"):
             await get_pack(client, timeout_ms=1000, pack_id="valid-pack", security=security, kind="sources", object_id=bad_id)
         with pytest.raises(ValueError, match="pack_id"):
@@ -362,7 +364,7 @@ async def test_mcp_get_pack_and_sync_user_reject_dot_segments_without_traversed_
     config_mod._load_config_sections.cache_clear()
 
     # Allow auth token acquisition if get_pack acquires security before entering get_pack operation,
-    # but assert ZERO requests ever touch /api/v1/system/settings/auth or /api/v1/system.
+    # but assert ZERO requests ever touch /api/v1/lib/database-connections or /api/v1/system.
     httpx_mock.add_response(
         url="https://mock-leader.test/api/v1/auth/login",
         method="POST",
@@ -374,7 +376,7 @@ async def test_mcp_get_pack_and_sync_user_reject_dot_segments_without_traversed_
         async with Client(server_mod.app) as mcp_client:
             pack_result = await mcp_client.call_tool(
                 "get_pack",
-                {"pack_id": "..", "server": "mock_leader", "kind": "settings.auth", "detail": "full"},
+                {"pack_id": "..", "server": "mock_leader", "kind": "knowledge.database_connections", "detail": "full"},
                 raise_on_error=False,
             )
             user_result = await mcp_client.call_tool(

@@ -4,6 +4,12 @@ All notable changes to snc-cribl-mcp will be documented in this file.
 
 ## In Progress
 
+### Cribl API review, Packs, and Edge mappings — 2026-12-30
+
+- Added an offline OpenAPI comparison with Markdown and JSON reports, affected MCP tools and tests, and optional exit checks. The comparison follows exact reference fragments and flags tighter request constraints.
+- Removed `settings`, all `settings.*` kinds, and `knowledge.appscope_configs` from `get_pack`. Pack summaries no longer include `sections.settings`. Pack metadata and the global system settings tools remain available.
+- Added per-Leader `fleet_mapping_path` support for `/admin/products/edge/mappings` across standalone replication and manifests. The default remains `/fleet-mappings`. Review a fresh plan before applying mapping changes after this update.
+
 ### Cross-Leader validation, copies and deployment jobs — 2026-12-21
 
 - Preserved target deployment and provisioning state on group and fleet updates. Regular source and destination reads and writes now preserve settings omitted by the generated SDK, including OpenTelemetry and Cribl Lake options.

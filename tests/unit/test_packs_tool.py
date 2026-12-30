@@ -354,6 +354,23 @@ async def test_pack_mutation_tools_support_distributed_group_scope(
     assert delete_result["scope"]["group_id"] == "worker-main"
 
 
+async def test_get_pack_schema_advertises_only_pack_content(deps: SimpleNamespace) -> None:
+    """The registered FastMCP schema must agree with the actual Pack category registry."""
+    app = FastMCP("test-pack-kinds")
+    register_pack_tools(app, deps=deps)
+    async with Client(app) as client:
+        tool = next(tool for tool in await client.list_tools() if tool.name == "get_pack")
+        properties = tool.input_schema["properties"]
+        kinds = next(choice["enum"] for choice in properties["kind"]["anyOf"] if "enum" in choice)
+        assert set(kinds) == {"sources", "destinations", "pipelines", "routes", "knowledge", *packs_ops._KNOWLEDGE_ENDPOINTS}
+        assert "settings" not in (tool.description or "").lower()
+        assert all("settings" not in prop["description"].lower() for prop in properties.values())
+        for kind in ("settings", "settings.conf", "knowledge.appscope_configs"):
+            rejected = await client.call_tool("get_pack", {"pack_id": "demo", "kind": kind}, raise_on_error=False)
+            assert rejected.is_error
+    deps.resolve_config.assert_not_called()
+
+
 async def test_get_pack_tool_returns_singular_section(deps: SimpleNamespace, mock_ctx: Context) -> None:
     """get_pack should wrap the new Pack content summary under a singular section."""
     app = _FakeApp()

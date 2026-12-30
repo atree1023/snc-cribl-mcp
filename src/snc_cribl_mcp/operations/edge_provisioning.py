@@ -27,7 +27,6 @@ from .version_control import (
 LEADER_KINDS = frozenset({"fleets", "fleet_mappings"})
 FLEET_FILE = "local/cribl/groups.yml"
 MAPPING_FILE = "local/cribl/fleet-mappings.yml"
-_MAPPING_PATH = "/fleet-mappings"
 _PREVIEW_LIMIT = 25
 
 
@@ -79,29 +78,33 @@ async def fleet_inventory(resolved: ResolvedControlPlane) -> list[dict[str, Any]
     return cast("list[dict[str, Any]]", payload["items"])
 
 
-async def read_mapping(resolved: ResolvedControlPlane, ruleset_id: str) -> dict[str, Any] | None:
-    """Read a ruleset, accepting both legacy empty and current 404 absence."""
+def _mapping_url(resolved: ResolvedControlPlane, ruleset_id: str | None = None) -> str:
+    """Use the same configured Leader route for inspection, writes and readback."""
+    base = f"{resolved.config.base_url_str.rstrip('/')}{resolved.config.fleet_mapping_path}"
+    if ruleset_id is None:
+        return base
     if not re.fullmatch(r"[a-zA-Z0-9_-]{1,256}", ruleset_id):
         msg = "ruleset_id must contain only letters, digits, underscores, or hyphens (1-256 characters)."
         raise ValueError(msg)
+    return f"{base}/{encode_path_segment(ruleset_id, field_name='ruleset_id')}"
+
+
+async def read_mapping(resolved: ResolvedControlPlane, ruleset_id: str) -> dict[str, Any] | None:
+    """Read a counted or single ruleset, accepting both empty and 404 absence."""
     try:
-        payload = await request_resolved_json(
-            resolved,
-            method="GET",
-            url=(
-                f"{resolved.config.base_url_str.rstrip('/')}{_MAPPING_PATH}"
-                f"/{encode_path_segment(ruleset_id, field_name='ruleset_id')}"
-            ),
-        )
+        payload = await request_resolved_json(resolved, method="GET", url=_mapping_url(resolved, ruleset_id))
     except httpx.HTTPStatusError as exc:
         if exc.response.status_code == HTTP_NOT_FOUND:
             return None
         raise
-    items = payload.get("items")
+    items = [payload] if "id" in payload and "items" not in payload and "count" not in payload else payload.get("items")
     if not isinstance(items, list) or any(not isinstance(item, dict) for item in cast("list[object]", items)):
         msg = "Mapping API returned an unknown counted response shape."
         raise ValueError(msg)
     typed_items = cast("list[dict[str, Any]]", items)
+    if "items" in payload and ("id" in payload or payload.get("count", len(typed_items)) != len(typed_items)):
+        msg = "Mapping API returned an inconsistent counted response."
+        raise ValueError(msg)
     if not typed_items:
         return None
     if len(typed_items) != 1 or typed_items[0].get("id") != ruleset_id:
@@ -275,6 +278,8 @@ async def provision_preflight(
         "leader_git": _compact_git_status(status),
         "dynamic_mapping_expressions": dynamic,
     }
+    if mappings:
+        guard["fleet_mapping_path"] = resolved.config.fleet_mapping_path
     return inventory, blocked, guard
 
 
@@ -320,10 +325,7 @@ async def write_leader_item(
         await request_resolved_json(
             resolved,
             method="POST" if target is None else "PATCH",
-            url=(
-                f"{resolved.config.base_url_str.rstrip('/')}{_MAPPING_PATH}"
-                + (f"/{encode_path_segment(str(item['id']), field_name='ruleset_id')}" if target is not None else "")
-            ),
+            url=_mapping_url(resolved, str(item["id"]) if target is not None else None),
             json_body=desired,
         )
         persisted = await read_mapping(resolved, str(item["id"]))

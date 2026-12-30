@@ -3,6 +3,7 @@
 import json
 from copy import deepcopy
 from pathlib import Path
+from typing import get_args
 
 import pytest
 from scripts.cribl_spec_diff.__main__ import main
@@ -11,6 +12,7 @@ from scripts.cribl_spec_diff.impact import BY_ROUTE, CATALOG, mapping_warnings, 
 from scripts.cribl_spec_diff.inputs import Object, Snapshot, git, revision
 from scripts.cribl_spec_diff.markdown import markdown
 
+from snc_cribl_mcp.config import CriblConfig
 from snc_cribl_mcp.operations import packs, resource_actions
 
 _SCHEMA = "#/components/schemas/"
@@ -104,7 +106,8 @@ def test_review_map_matches_config_and_pack_routes() -> None:
             for action in resource.supported_actions:
                 route = templates[action].format(path=resource.endpoint_path)
                 assert CATALOG[route].transport == "direct HTTP"
-    for endpoint in (packs._KNOWLEDGE_ENDPOINTS | packs._SETTINGS_ENDPOINTS).values():
+    assert not any("/p/{pack}/system/settings" in op or "appscope-configs" in op for op in CATALOG)
+    for endpoint in packs._KNOWLEDGE_ENDPOINTS.values():
         for suffix in ("", "/{id}"):
             review = CATALOG[f"GET /p/{{pack}}/{endpoint}{suffix}"]
             assert review.tools == ["get_pack"]
@@ -131,6 +134,21 @@ def test_endpoint_ownership(operation: str, tool: str, transport: str) -> None:
     review = BY_ROUTE[route_key(operation)]
     assert tool in review.tools
     assert review.transport == transport
+
+
+def test_every_configurable_mapping_path_has_method_specific_coverage() -> None:
+    """Track both Leader APIs independently, including the currently working v1 route."""
+    paths = get_args(CriblConfig.model_fields["fleet_mapping_path"].annotation)
+    assert set(paths) == {"/fleet-mappings", "/admin/products/edge/mappings"}
+    for path in paths:
+        template = path.replace("/edge/", "/{product}/")
+        assert f"GET {template}" not in CATALOG
+        for method in ("GET", "PATCH", "POST"):
+            suffix = "" if method == "POST" else "/{id}"
+            review = CATALOG[f"{method} {template}{suffix}"]
+            assert review.transport == "direct HTTP"
+            assert {"replicate_fleet_mapping_ruleset", "replicate_config_manifest"} <= set(review.tools)
+            assert ("validate_config_manifest" in review.tools) == (method == "GET")
 
 
 def test_transitive_dependencies_cycles_and_field_named_description() -> None:

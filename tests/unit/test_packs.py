@@ -272,7 +272,7 @@ def mock_client(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
 
 
 def _install_pack_http_responder(mock_client: MagicMock) -> dict[str, dict[str, Any]]:
-    """Install a fake direct-HTTP responder for Pack knowledge/settings sections."""
+    """Install a fake direct-HTTP responder for Pack knowledge categories."""
     base = "https://cribl.example.com/api/v1/m/worker-main/p/cribl-okta"
     payloads: dict[str, dict[str, Any]] = {
         f"{base}/system/lookups": {"count": 1, "items": [{"id": "http_status.csv", "size": 817}]},
@@ -285,13 +285,7 @@ def _install_pack_http_responder(mock_client: MagicMock) -> dict[str, dict[str, 
         f"{base}/lib/schemas": {"count": 0, "items": []},
         f"{base}/functions": {"count": 1, "items": [{"id": "eval"}]},
         f"{base}/lib/hmac-functions": {"count": 0, "items": []},
-        f"{base}/lib/appscope-configs": {"count": 0, "items": []},
         f"{base}/lib/database-connections": {"count": 0, "items": []},
-        f"{base}/system/settings": {"count": 1, "items": [{"id": "settings", "api": {"protocol": "http1.1"}}]},
-        f"{base}/system/settings/cribl": {"count": 1, "items": [{"id": "cribl", "intercom": True}]},
-        f"{base}/system/settings/conf": {"count": 1, "items": [{"id": "conf", "api": {"retryCount": 120}}]},
-        f"{base}/system/settings/auth": {"count": 1, "items": [{"id": "auth", "type": "local"}]},
-        f"{base}/system/settings/git-settings": {"count": 0, "items": []},
     }
 
     async def get(url: str, **_: object) -> httpx.Response:
@@ -441,7 +435,8 @@ async def test_get_pack_returns_pack_contents_summary(mock_client: MagicMock) ->
     assert result["sections"]["routes"]["items"][0]["refs"] == {"destinations": ["devnull"], "pipelines": ["main"]}
     assert result["sections"]["knowledge"]["categories"]["lookups"]["items"][0]["id"] == "http_status.csv"
     assert result["sections"]["knowledge"]["total_count"] == 5
-    assert result["sections"]["settings"]["categories"]["conf"]["items"][0]["keys"] == ["api", "id"]
+    assert set(result["sections"]) == {"sources", "destinations", "pipelines", "routes", "knowledge"}
+    assert {call.args[0] for call in mock_client.sdk_configuration.async_client.get.await_args_list} == set(payloads)
     assert mock_client.sdk_configuration.async_client.get.await_count == len(payloads)
 
 
@@ -680,41 +675,21 @@ async def test_get_pack_paginates_concrete_sdk_section(mock_client: MagicMock) -
     assert result["objects"]["next_cursor"] == "2"
 
 
-async def test_get_pack_reads_concrete_settings_category(mock_client: MagicMock) -> None:
-    """Settings categories should use direct Pack HTTP endpoints."""
-    url = "https://cribl.example.com/api/v1/m/worker-main/p/cribl-okta/system/settings/conf"
-    mock_client.sdk_configuration.async_client.get = AsyncMock(
-        return_value=_json_response(url, {"count": 1, "items": [{"id": "conf", "api": {"retryCount": 120}}]})
-    )
-
+async def test_get_pack_reads_knowledge_aggregate(mock_client: MagicMock) -> None:
+    """The aggregate uses the same bounded categories as the summary."""
+    payloads = _install_pack_http_responder(mock_client)
     result = await packs.get_pack(
         mock_client,
         timeout_ms=1234,
         pack_id="cribl-okta",
         server_url="https://cribl.example.com/api/v1/m/worker-main",
         security=Security(bearer_auth="test-token"),
-        kind="settings.conf",
+        kind="knowledge",
     )
-
     assert result["status"] == "ok"
-    assert result["objects"]["items"] == [{"id": "conf", "refs": {}, "keys": ["api", "id"]}]
-
-
-async def test_get_pack_reads_settings_aggregate(mock_client: MagicMock) -> None:
-    """The settings aggregate should group all direct settings categories."""
-    _install_pack_http_responder(mock_client)
-
-    result = await packs.get_pack(
-        mock_client,
-        timeout_ms=1234,
-        pack_id="cribl-okta",
-        server_url="https://cribl.example.com/api/v1/m/worker-main",
-        security=Security(bearer_auth="test-token"),
-        kind="settings",
-    )
-
-    assert result["status"] == "ok"
-    assert result["objects"]["categories"]["conf"]["items"][0]["id"] == "conf"
+    assert result["objects"]["categories"]["lookups"]["items"][0]["id"] == "http_status.csv"
+    assert len(result["objects"]["categories"]) == len(payloads) == 11
+    assert {call.args[0] for call in mock_client.sdk_configuration.async_client.get.await_args_list} == set(payloads)
 
 
 async def test_get_pack_requires_concrete_knowledge_kind_for_object_id(mock_client: MagicMock) -> None:
@@ -731,31 +706,32 @@ async def test_get_pack_requires_concrete_knowledge_kind_for_object_id(mock_clie
     mock_client.packs.get_async.assert_not_awaited()
 
 
-async def test_get_pack_requires_concrete_settings_kind_for_object_id(mock_client: MagicMock) -> None:
-    """Object drill-down under settings should require an explicit settings category."""
-    with pytest.raises(ValueError, match="Use a concrete settings kind"):
-        await packs.get_pack(
-            mock_client,
-            timeout_ms=1234,
-            pack_id="cribl-okta",
-            kind="settings",
-            object_id="conf",
-        )
-
-    mock_client.packs.get_async.assert_not_awaited()
-
-
-async def test_get_pack_rejects_unsupported_kind(mock_client: MagicMock) -> None:
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "widgets",
+        "settings",
+        "settings.auth",
+        "settings.conf",
+        "settings.cribl",
+        "settings.git",
+        "settings.system",
+        "knowledge.appscope_configs",
+    ],
+)
+async def test_get_pack_rejects_unsupported_kind(mock_client: MagicMock, kind: str) -> None:
     """Unsupported Pack object kinds should fail before any API calls."""
     with pytest.raises(ValueError, match="Unsupported Pack object kind"):
         await packs.get_pack(
             mock_client,
             timeout_ms=1234,
             pack_id="cribl-okta",
-            kind=cast("Any", "widgets"),
+            kind=cast("Any", kind),
+            security=Security(bearer_auth="test-token"),
         )
 
     mock_client.packs.get_async.assert_not_awaited()
+    mock_client.sdk_configuration.async_client.get.assert_not_awaited()
 
 
 async def test_install_pack_forwards_allowlisted_git_request_body(mock_client: MagicMock) -> None:
@@ -1675,13 +1651,13 @@ async def test_get_pack_full_bounds_concurrent_sdk_and_http_requests(
 
     default_result, default_peak, default_total = await _run_with_limit(DEFAULT_MAX_CONCURRENCY)
     assert default_result["status"] == "ok"
-    assert set(default_result["sections"]) == {"sources", "destinations", "pipelines", "routes", "knowledge", "settings"}
-    assert default_total == 21
+    assert set(default_result["sections"]) == {"sources", "destinations", "pipelines", "routes", "knowledge"}
+    assert default_total == 15
     assert 1 < default_peak <= DEFAULT_MAX_CONCURRENCY
 
     serial_result, serial_peak, serial_total = await _run_with_limit(1)
     assert serial_result["status"] == "ok"
-    assert serial_total == 21
+    assert serial_total == 15
     assert serial_peak == 1
 
 

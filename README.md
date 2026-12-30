@@ -317,11 +317,16 @@ Lists installed Packs. Optionally pass `with_="inputs"`, `with_="outputs"`, `wit
 
 #### `get_pack`
 
-Gets one installed Pack by Pack ID. By default, this returns the Pack metadata plus a bounded summary of the Pack's sources, destinations, pipelines, routes, knowledge categories, and settings categories. Pass `kind` to drill into one concrete section or category, `object_id` to fetch one object, `detail="full"` to include full payloads (with sensitive fields redacted to `[REDACTED]`) from that selected section/category, and `cursor`/`limit` to page that selected section/category.
+Gets an installed Pack by ID. Omit `kind` for Pack metadata and bounded summaries of its sources,
+destinations, pipelines, routes, and knowledge. Use the same optional `product` and `group` arguments
+as `list_packs` for distributed deployments. Use `validate_system_settings` to compare global settings.
 
-- **Supported `kind` values:** `sources`, `destinations`, `pipelines`, `routes`, `knowledge`, `knowledge.lookups`, `knowledge.breakers`, `knowledge.parsers`, `knowledge.variables`, `knowledge.samples`, `knowledge.regexes`, `knowledge.grok`, `knowledge.schemas`, `knowledge.functions`, `knowledge.hmac_functions`, `knowledge.appscope_configs`, `knowledge.database_connections`, `settings`, `settings.system`, `settings.cribl`, `settings.conf`, `settings.auth`, `settings.git`.
-- **Returns:** JSON containing Pack metadata and either section summaries or the requested Pack object details.
-- **Distributed scope:** Supports the same optional `product` and `group` arguments as `list_packs`.
+- Set `kind` to `sources`, `destinations`, `pipelines`, or `routes` for a single section.
+- Use `knowledge` for all categories, or select `knowledge.breakers`, `knowledge.database_connections`,
+  `knowledge.functions`, `knowledge.grok`, `knowledge.hmac_functions`, `knowledge.lookups`,
+  `knowledge.parsers`, `knowledge.regexes`, `knowledge.samples`, `knowledge.schemas`, or `knowledge.variables`.
+- For a concrete section or category, pass `object_id` to fetch one object or `cursor` and `limit` to
+  page the results. Use `detail="full"` for full payloads with sensitive values masked as `[REDACTED]`.
 
 #### `install_pack`
 
@@ -443,10 +448,19 @@ or use a manifest to create a whole hierarchy in one application.
 
 #### `replicate_fleet_mapping_ruleset`
 
-Copies one ruleset with `source_server`, target `server`, and `ruleset_id`. Uses the Leader-level
-`/fleet-mappings` API because the installed Python SDK has no mapping component. Missing rulesets are
-created; existing rulesets are updated, or skipped with `overwrite=false`. Dry-run, plan-hash confirmation,
-and job polling work as for fleet creation.
+Copies one ruleset with `source_server`, target `server`, and `ruleset_id`. The tool creates missing
+rulesets and updates existing ones unless `overwrite=false`. Dry-run, plan-hash confirmation, and job
+polling work as for fleet creation.
+
+The tool and manifests use the Leader-level `/fleet-mappings` API by default. If a Leader grants
+access to the product-specific Edge API, set `fleet_mapping_path = "/admin/products/edge/mappings"`
+in that Leader's `config.toml` section. The two paths are relative to `/api/v1`. Source and target
+Leaders can use different paths. Verify access with a known ruleset before switching. Some Leaders
+return HTTP 403 on the admin route even when the default route works.
+
+The selected route handles reads, creates, updates, and verification. A failed request never retries
+on the other route. Changing the target route requires a fresh plan, including for a resumed job.
+For either route, the manifest checks the Leader Git diff for `local/cribl/fleet-mappings.yml`.
 
 Rule order, filters, and destination fleet IDs are functional configuration and are preserved exactly.
 Literal destinations must exist on the target (or be declared in the same manifest). Dynamic assignment
@@ -795,7 +809,9 @@ Use a new output path for each review. Generated reports under `docs/` stay loca
 The review map in [impact.py](scripts/cribl_spec_diff/impact.py) associates HTTP
 methods and path templates with likely callers. Update it when tools or transports
 change. Tests check registration names, module and test paths, the direct HTTP
-resource registry and Pack categories. Verify the suggested callers in the code.
+resource registry, Pack categories, and both Edge mapping routes. The full v2 spec covers
+`/admin/products/{product}/mappings` and can still omit the three `/fleet-mappings`
+operations used by default. Review them independently when validating a release.
 
 ### Running Tests
 

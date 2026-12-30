@@ -401,7 +401,7 @@ type PackKind = Annotated[
 type PackObjectId = Annotated[
     str | None,
     Field(
-        description=("Id of one object within a concrete kind (not 'knowledge' or 'settings'). Ignored when kind is omitted."),
+        description=("ID of one object within a concrete Pack section or knowledge category. Ignored when kind is omitted."),
     ),
 ]
 type PackDetail = Annotated[
@@ -415,7 +415,7 @@ type PackDetail = Annotated[
 ]
 type PackCursor = Annotated[
     str | None,
-    Field(description="next_cursor from the previous response. Only with a concrete kind, not 'knowledge' or 'settings'."),
+    Field(description="next_cursor from the previous response. Only for a concrete Pack section or knowledge category."),
 ]
 type PackLimit = Annotated[
     int | None,

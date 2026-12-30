@@ -631,6 +631,33 @@ def test_invalid_job_poll_interval_is_rejected(monkeypatch: pytest.MonkeyPatch, 
         config_module.job_poll_interval_seconds()
 
 
+def test_mapping_path_is_an_explicit_per_leader_choice(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only approved Edge collections can be chosen, never another product or an arbitrary URL."""
+    config_path = tmp_path / "config.toml"
+    _write_config(
+        config_path,
+        """
+        [defaults]
+        username = "user"
+        password = "pass"
+        [original]
+        url = "https://alpha.example.com"
+        [product]
+        url = "https://beta.example.com"
+        fleet_mapping_path = "/admin/products/edge/mappings"
+        [invalid]
+        url = "https://gamma.example.com"
+        fleet_mapping_path = "/admin/products/stream/mappings"
+        """,
+    )
+    monkeypatch.setattr(config_module, "CONFIG_PATH", config_path)
+    config_module.clear_config_cache()
+    assert CriblConfig.resolve("original").fleet_mapping_path == "/fleet-mappings"
+    assert CriblConfig.resolve("product").fleet_mapping_path == "/admin/products/edge/mappings"
+    with pytest.raises(RuntimeError, match="Invalid Cribl configuration"):
+        CriblConfig.resolve("invalid")
+
+
 def test_pack_security_policy_config_defaults_and_overrides(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Pack security options should default safely and merge [defaults] with per-server overrides."""
     config_path = tmp_path / "config.toml"

@@ -55,7 +55,6 @@ type PackObjectDetail = Literal["summary", "refs", "full"]
 type PackObjectKind = Literal[
     "destinations",
     "knowledge",
-    "knowledge.appscope_configs",
     "knowledge.breakers",
     "knowledge.database_connections",
     "knowledge.functions",
@@ -69,12 +68,6 @@ type PackObjectKind = Literal[
     "knowledge.variables",
     "pipelines",
     "routes",
-    "settings",
-    "settings.auth",
-    "settings.conf",
-    "settings.cribl",
-    "settings.git",
-    "settings.system",
     "sources",
 ]
 type PackApiCall = Callable[[], Awaitable[object]]
@@ -122,7 +115,6 @@ _SDK_PACK_SECTIONS: tuple[Literal["sources", "destinations", "pipelines", "route
 )
 
 _KNOWLEDGE_ENDPOINTS: dict[str, str] = {
-    "knowledge.appscope_configs": "lib/appscope-configs",
     "knowledge.breakers": "lib/breakers",
     "knowledge.database_connections": "lib/database-connections",
     "knowledge.functions": "functions",
@@ -134,37 +126,6 @@ _KNOWLEDGE_ENDPOINTS: dict[str, str] = {
     "knowledge.samples": "system/samples",
     "knowledge.schemas": "lib/schemas",
     "knowledge.variables": "lib/vars",
-}
-
-_SETTINGS_ENDPOINTS: dict[str, str] = {
-    "settings.auth": "system/settings/auth",
-    "settings.conf": "system/settings/conf",
-    "settings.cribl": "system/settings/cribl",
-    "settings.git": "system/settings/git-settings",
-    "settings.system": "system/settings",
-}
-
-_KNOWLEDGE_CATEGORY_NAMES: dict[str, str] = {
-    "knowledge.appscope_configs": "appscope_configs",
-    "knowledge.breakers": "breakers",
-    "knowledge.database_connections": "database_connections",
-    "knowledge.functions": "functions",
-    "knowledge.grok": "grok",
-    "knowledge.hmac_functions": "hmac_functions",
-    "knowledge.lookups": "lookups",
-    "knowledge.parsers": "parsers",
-    "knowledge.regexes": "regexes",
-    "knowledge.samples": "samples",
-    "knowledge.schemas": "schemas",
-    "knowledge.variables": "variables",
-}
-
-_SETTINGS_CATEGORY_NAMES: dict[str, str] = {
-    "settings.auth": "auth",
-    "settings.conf": "conf",
-    "settings.cribl": "cribl",
-    "settings.git": "git",
-    "settings.system": "system",
 }
 
 
@@ -378,8 +339,6 @@ def _summarize_pack_item(
             functions_value: object = conf_dict.get("functions")
             if isinstance(functions_value, list):
                 summary["function_count"] = len(cast("list[object]", functions_value))
-    if section_kind.startswith("settings"):
-        summary["keys"] = sorted(str(key) for key in item)
     for key in ("size", "status", "rowCount", "referenced", "tags", "version", "author", "source"):
         _include_if_present(summary, key, item, key)
 
@@ -432,7 +391,7 @@ def _shape_pack_objects(
 
 
 def _group_pack_categories(categories: dict[str, dict[str, Any]], *, detail: PackObjectDetail) -> dict[str, Any]:
-    """Return a grouped response for Pack knowledge or settings categories."""
+    """Return a grouped response for Pack knowledge categories."""
     total_count = 0
     has_error = False
     unavailable_count = 0
@@ -709,21 +668,17 @@ async def _collect_shaped_http_section(
     )
 
 
-async def _gather_pack_http_categories(
+async def _gather_pack_knowledge(
     client: CriblControlPlane,
     *,
     security: Security,
-    endpoints: Mapping[str, str],
-    category_names: Mapping[str, str],
     timeout_ms: int,
     pack_id: str,
     server_url: str | None,
     detail: PackObjectDetail,
-    cursor: str | None,
-    limit: int | None,
     semaphore: asyncio.Semaphore | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Collect direct-HTTP Pack categories and return them keyed by friendly category name."""
+    """Collect the knowledge categories for a Pack summary."""
     results = await gather_bounded(
         [
             _collect_shaped_http_section(
@@ -736,19 +691,19 @@ async def _gather_pack_http_categories(
                 server_url=server_url,
                 object_id=None,
                 detail=detail,
-                cursor=cursor,
-                limit=limit,
+                cursor=None,
+                limit=None,
             )
-            for endpoint_kind, endpoint_path in endpoints.items()
+            for endpoint_kind, endpoint_path in _KNOWLEDGE_ENDPOINTS.items()
         ],
         semaphore=semaphore,
     )
-    return {category_names[endpoint_kind]: category for endpoint_kind, category in zip(endpoints, results, strict=True)}
+    return {kind.removeprefix("knowledge."): result for kind, result in zip(_KNOWLEDGE_ENDPOINTS, results, strict=True)}
 
 
 def _aggregate_kind(kind: PackObjectKind | None) -> bool:
     """Return whether a Pack kind targets a multi-section aggregate."""
-    return kind in {None, "knowledge", "settings"}
+    return kind in {None, "knowledge"}
 
 
 def _validate_pack_detail_request(
@@ -1367,7 +1322,7 @@ async def collect_packs(
     )
 
 
-async def get_pack(  # ruff: ignore[too-many-return-statements]
+async def get_pack(
     client: CriblControlPlane,
     *,
     timeout_ms: int,
@@ -1385,15 +1340,7 @@ async def get_pack(  # ruff: ignore[too-many-return-statements]
     if object_id is not None and kind == "knowledge":
         msg = "Use a concrete knowledge kind such as 'knowledge.lookups' when object_id is provided."
         raise ValueError(msg)
-    if object_id is not None and kind == "settings":
-        msg = "Use a concrete settings kind such as 'settings.conf' when object_id is provided."
-        raise ValueError(msg)
-    if (
-        kind not in {None, "knowledge", "settings"}
-        and kind not in _SDK_SECTION_TO_CONFIG_KIND
-        and kind not in _KNOWLEDGE_ENDPOINTS
-        and kind not in _SETTINGS_ENDPOINTS
-    ):
+    if not _aggregate_kind(kind) and kind not in _SDK_SECTION_TO_CONFIG_KIND and kind not in _KNOWLEDGE_ENDPOINTS:
         msg = f"Unsupported Pack object kind: {kind}"
         raise ValueError(msg)
     _validate_pack_detail_request(kind=kind, detail=detail, cursor=cursor, limit=limit)
@@ -1442,28 +1389,6 @@ async def get_pack(  # ruff: ignore[too-many-return-statements]
             "objects": objects,
         }
 
-    if kind in _SETTINGS_ENDPOINTS:
-        objects = await _collect_shaped_http_section(
-            client,
-            security=http_security,
-            section_kind=kind,
-            endpoint_path=_SETTINGS_ENDPOINTS[kind],
-            timeout_ms=timeout_ms,
-            pack_id=pack_id,
-            server_url=server_url,
-            object_id=object_id,
-            detail=detail,
-            cursor=cursor,
-            limit=limit,
-        )
-        return {
-            "status": objects.get("status", "ok"),
-            "pack_id": pack_id,
-            "kind": kind,
-            "object_id": object_id,
-            "objects": objects,
-        }
-
     metadata = await _run_pack_api_call(
         lambda: client.packs.get_async(
             id=pack_id,
@@ -1477,52 +1402,27 @@ async def get_pack(  # ruff: ignore[too-many-return-statements]
     if metadata_failure is not None:
         return metadata_failure
 
-    if kind == "knowledge":
-        knowledge_categories = await _gather_pack_http_categories(
-            client,
-            security=http_security,
-            endpoints=_KNOWLEDGE_ENDPOINTS,
-            category_names=_KNOWLEDGE_CATEGORY_NAMES,
-            timeout_ms=timeout_ms,
-            pack_id=pack_id,
-            server_url=server_url,
-            detail=detail,
-            cursor=cursor,
-            limit=limit,
-        )
-        objects = _group_pack_categories(knowledge_categories, detail=detail)
-        return {
-            "status": objects["status"],
-            "pack_id": pack_id,
-            "kind": kind,
-            "metadata": metadata,
-            "objects": objects,
-        }
-
-    if kind == "settings":
-        settings_categories = await _gather_pack_http_categories(
-            client,
-            security=http_security,
-            endpoints=_SETTINGS_ENDPOINTS,
-            category_names=_SETTINGS_CATEGORY_NAMES,
-            timeout_ms=timeout_ms,
-            pack_id=pack_id,
-            server_url=server_url,
-            detail=detail,
-            cursor=cursor,
-            limit=limit,
-        )
-        objects = _group_pack_categories(settings_categories, detail=detail)
-        return {
-            "status": objects["status"],
-            "pack_id": pack_id,
-            "kind": kind,
-            "metadata": metadata,
-            "objects": objects,
-        }
-
     semaphore = asyncio.Semaphore(DEFAULT_MAX_CONCURRENCY)
-    sdk_sections, knowledge_categories, settings_categories = await asyncio.gather(
+    knowledge = _gather_pack_knowledge(
+        client,
+        security=http_security,
+        timeout_ms=timeout_ms,
+        pack_id=pack_id,
+        server_url=server_url,
+        detail=detail,
+        semaphore=semaphore,
+    )
+    if kind == "knowledge":
+        objects = _group_pack_categories(await knowledge, detail=detail)
+        return {
+            "status": objects["status"],
+            "pack_id": pack_id,
+            "kind": kind,
+            "metadata": metadata,
+            "objects": objects,
+        }
+
+    sdk_sections, knowledge_categories = await asyncio.gather(
         gather_bounded(
             [
                 _collect_shaped_sdk_section(
@@ -1541,37 +1441,11 @@ async def get_pack(  # ruff: ignore[too-many-return-statements]
             ],
             semaphore=semaphore,
         ),
-        _gather_pack_http_categories(
-            client,
-            security=http_security,
-            endpoints=_KNOWLEDGE_ENDPOINTS,
-            category_names=_KNOWLEDGE_CATEGORY_NAMES,
-            timeout_ms=timeout_ms,
-            pack_id=pack_id,
-            server_url=server_url,
-            detail=detail,
-            cursor=None,
-            limit=None,
-            semaphore=semaphore,
-        ),
-        _gather_pack_http_categories(
-            client,
-            security=http_security,
-            endpoints=_SETTINGS_ENDPOINTS,
-            category_names=_SETTINGS_CATEGORY_NAMES,
-            timeout_ms=timeout_ms,
-            pack_id=pack_id,
-            server_url=server_url,
-            detail=detail,
-            cursor=None,
-            limit=None,
-            semaphore=semaphore,
-        ),
+        knowledge,
     )
     sections = {
         **dict(zip(_SDK_PACK_SECTIONS, sdk_sections, strict=True)),
         "knowledge": _group_pack_categories(knowledge_categories, detail=detail),
-        "settings": _group_pack_categories(settings_categories, detail=detail),
     }
     section_statuses = [section.get("status") for section in sections.values()]
     has_error = any(status not in {"ok", "unavailable", "partial_unavailable"} for status in section_statuses)
