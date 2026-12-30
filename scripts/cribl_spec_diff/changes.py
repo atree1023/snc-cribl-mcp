@@ -33,22 +33,37 @@ def highest(risks: list[str]) -> str:
     return min(risks, key=RANK.__getitem__)
 
 
-def _canonical(value: object) -> str:
+def _compact(value: object) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def _normalize_numbers(value: object) -> object:
+    """JSON Schema treats 1 and 1.0 as equal at any depth. Preserve strings and booleans."""
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    if isinstance(value, list):
+        return [_normalize_numbers(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _normalize_numbers(item) for key, item in value.items()}
+    return value
+
+
+def _canonical(value: object) -> str:
+    return _compact(_normalize_numbers(value))
 
 
 def _short(value: object, contract: Contract, *, literal: bool = False) -> str | None:
     if value is _MISSING:
         return None
     if literal or not isinstance(value, dict):
-        text = _canonical(value)
+        text = _compact(value)
     else:
         ref = value.get("$ref")
         definition = contract.definition(value) if ref else value
         text = f"{ref} " if ref else ""
         if isinstance(definition, dict):
             fields = ("operationId", "type", "enum", "default", "required", "nullable", "format")
-            text += " ".join(f"{k}={_canonical(definition[k])}" for k in fields if k in definition)
+            text += " ".join(f"{k}={_compact(definition[k])}" for k in fields if k in definition)
             if props := definition.get("properties"):
                 text += f" properties={','.join(sorted(props))}"
             if not text:
@@ -120,10 +135,11 @@ def _restricts_composition(keyword: str, branches: list[object]) -> bool:
 
 
 def _request_constraint(key: str, old: object, new: object) -> str | None:
-    if key in _SCHEMA_FIELDS and new is False:
-        return "request schema rejects every value"
-    if key in _SCHEMA_FIELDS and old is True and _constrains(new):
-        return "request schema restricted"
+    unrestricted = old is True or (old is _MISSING and key in {"items", "schema", "propertyNames"})
+    if key in _SCHEMA_FIELDS and (new is False or (unrestricted and _constrains(new))):
+        return "request schema rejects every value" if new is False else "request schema restricted"
+    if key == "pattern" and old is _MISSING and isinstance(new, str) and new not in {"", ".*"}:
+        return "new request pattern may restrict strings"
     if key in _BOUNDS and _tighter_bound(key, old, new):
         return f"request {key} tightened"
     if key == "uniqueItems" and new is True and old is not True:

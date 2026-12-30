@@ -202,6 +202,43 @@ def test_numeric_enum_extension_is_not_narrowing() -> None:
     assert report.operations[_PIPELINE].risk == "review"
 
 
+@pytest.mark.parametrize("keyword", ["enum", "const"])
+@pytest.mark.parametrize(
+    ("before", "after", "same"),
+    [
+        (1, 1.0, True),
+        (-0.0, 0, True),
+        ({"nested": [1, -2.0]}, {"nested": [1.0, -2]}, True),
+        (1, True, False),
+        ({"nested": [False]}, {"nested": [0]}, False),
+        (1.25, 1, False),
+        ("1", 1.0, False),
+    ],
+)
+def test_schema_literal_equality_preserves_json_types(
+    keyword: str, before: object, after: object, tmp_path: Path, *, same: bool
+) -> None:
+    """Numerically equal JSON values match, including nested values. Booleans remain distinct."""
+    old, new = _doc(), _doc()
+    for doc, value in ((old, before), (new, after)):
+        doc["components"]["schemas"]["Item"]["properties"]["value"] = {keyword: [value] if keyword == "enum" else value}
+    report = _diff(old, new)
+    assert bool(report.operations) is not same
+    assert _gate(tmp_path, old, new) == int(not same)
+
+
+def test_moving_a_numeric_enum_to_a_reference_uses_json_equality(tmp_path: Path) -> None:
+    """Reference comparisons and direct set differences must agree on numeric equivalence."""
+    old = _doc()
+    old["paths"]["/pipelines"]["post"]["requestBody"] = _json({"enum": [1, 2.0, {"id": 3}]})
+    new = deepcopy(old)
+    new["components"]["schemas"]["Choices"] = {"enum": [{"id": 3.0}, 2, 1.0]}
+    new["paths"]["/pipelines"]["post"]["requestBody"] = _json(_ref("Choices"))
+    assert _gate(tmp_path, old, new) == 0
+    new["components"]["schemas"]["Choices"]["enum"][-1] = True
+    assert _gate(tmp_path, old, new) == 1
+
+
 def test_parameter_merging_order_and_component_references() -> None:
     """Only inherited inputs affect operations without overrides."""
     old = _doc()
@@ -607,6 +644,31 @@ def test_tightened_request_bounds_only_break_writers(field: str, initial: object
         assert _diff(before, tightened).summary["priority_operations"] == [_WRITE]
         assert _gate(tmp_path, before, tightened) == 1
         assert _gate(tmp_path, tightened, before) == 0
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "breaking"),
+    [
+        ({"type": "array"}, {"type": "array", "items": {"type": "string"}}, True),
+        ({"type": "array"}, {"type": "array", "items": _ref("Function")}, True),
+        ({"type": "array"}, {"type": "array", "items": True}, False),
+        ({"type": "array"}, {"type": "array", "items": {"description": "any value"}}, False),
+        ({"type": "string"}, {"type": "string", "pattern": "^[a-z]+$"}, True),
+        ({"type": "string"}, {"type": "string", "pattern": ""}, False),
+        ({"type": "string"}, {"type": "string", "pattern": ".*"}, False),
+    ],
+)
+def test_first_item_schema_or_string_pattern_restricts_inputs(
+    before: Object, after: Object, tmp_path: Path, *, breaking: bool
+) -> None:
+    """An unconstrained array or string can acquire its first restriction."""
+    old = _doc()
+    old["components"]["schemas"]["Item"]["properties"]["value"] = before
+    new = deepcopy(old)
+    new["components"]["schemas"]["Item"]["properties"]["value"] = after
+    assert _diff(old, new).summary["priority_operations"] == ([_WRITE] if breaking else [])
+    assert _gate(tmp_path, old, new) == int(breaking)
+    assert _gate(tmp_path, new, old) == 0
 
 
 def test_implicit_bounds_and_unconstrained_branches_do_not_break_requests(tmp_path: Path) -> None:
