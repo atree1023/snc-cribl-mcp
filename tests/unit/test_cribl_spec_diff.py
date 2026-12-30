@@ -70,6 +70,13 @@ def _diff(before: Object, after: Object) -> Report:
     return compare(_snapshot(before), _snapshot(after))
 
 
+def _gate(tmp_path: Path, before: Object, after: Object, level: str = "breaking") -> int:
+    old, new = tmp_path / "before.json", tmp_path / "after.json"
+    old.write_bytes(_snapshot(before).data)
+    new.write_bytes(_snapshot(after).data)
+    return main(["--files", str(old), str(new), "--markdown", str(tmp_path / "report.md"), "--fail-on", level])
+
+
 def test_review_map_tracks_the_checked_out_server() -> None:
     """Registration changes and missing sources or suggested tests must surface."""
     assert mapping_warnings() == []
@@ -344,6 +351,194 @@ def test_reference_change_can_narrow_an_existing_enum() -> None:
         change.location.endswith("/mode/enum") and change.before == '"b"' and change.after is None
         for change in report.components[_SCHEMA + "Item"].changes
     )
+
+
+@pytest.mark.parametrize("direction", ["inline-to-ref", "ref-to-inline", "ref-to-ref"])
+def test_relocated_schema_still_compares_nested_fields(direction: str, tmp_path: Path) -> None:
+    """A nested contract change must survive moving the definition to a different location."""
+    old = _doc()
+    new = deepcopy(old)
+    for doc, kind, name, inline in (
+        (old, "string", "Original", direction == "inline-to-ref"),
+        (new, "integer", "Replacement", direction == "ref-to-inline"),
+    ):
+        schema = {"type": "object", "properties": {"value": {"type": kind}}}
+        if not inline:
+            doc["components"]["schemas"][name] = schema
+        doc["paths"]["/pipelines"]["post"]["requestBody"] = _json(schema if inline else _ref(name))
+    report = _diff(old, new)
+    assert not report.warnings
+    assert report.summary["priority_operations"] == [_WRITE]
+    assert any(
+        c.location.endswith("/properties/value/type") and c.risk == "breaking" for c in report.operations[_WRITE].changes
+    )
+    assert _gate(tmp_path, old, new) == 1
+
+
+def test_parameter_changed_from_optional_ref_to_required_inline(tmp_path: Path) -> None:
+    """Parameter identity stays the same while its required flag changes."""
+    old = _doc()
+    param = {"name": "limit", "in": "query", "required": False, "schema": {"type": "integer"}}
+    old["components"]["parameters"] = {"Limit": param}
+    old["paths"]["/pipelines"]["parameters"] = [{"$ref": "#/components/parameters/Limit"}]
+    new = deepcopy(old)
+    new["paths"]["/pipelines"]["parameters"] = [{**param, "required": True}]
+    report = _diff(old, new)
+    for name in (_PIPELINE, _WRITE):
+        assert any(
+            c.location == "/parameters/query:limit/required" and c.risk == "breaking" for c in report.operations[name].changes
+        )
+    assert _gate(tmp_path, old, new) == 1
+    assert _gate(tmp_path, new, old) == 0
+
+
+def test_renamed_recursive_schemas_stop_at_back_edges_but_compare_sibling_paths() -> None:
+    """A cycle guard must cover the active comparison only, including repeated uses of the same pair."""
+    old = _doc()
+    new = deepcopy(old)
+    for doc, name, kind in ((old, "Before", "string"), (new, "After", "integer")):
+        doc["components"]["schemas"][name] = {
+            "type": "object",
+            "properties": {"child": _ref(name), "value": {"type": kind}},
+        }
+        doc["paths"]["/pipelines"]["post"]["requestBody"] = _json({"properties": {"first": _ref(name), "second": _ref(name)}})
+    report = _diff(old, new)
+    assert not report.warnings
+    assert [c.location for c in report.operations[_WRITE].changes if c.reason == "type changed"] == [
+        f"/requestBody/content/application~1json/schema/properties/{field}/properties/value/type"
+        for field in ("first", "second")
+    ]
+
+
+def test_inline_to_nested_schema_ref_follows_alias_and_preserves_constraints(tmp_path: Path) -> None:
+    """A path ID moved behind two references can gain a const constraint, as in Cribl 4.21."""
+    old = _doc()
+    param = {"name": "id", "in": "path", "required": True, "schema": {"type": "string"}}
+    old["paths"]["/routes/{id}"] = {"get": {**_get({}), "parameters": [param]}}
+    new = deepcopy(old)
+    schemas = new["components"]["schemas"]
+    schemas["Alias"] = _ref("Options/properties/routing~1table")
+    schemas["Options"] = {"properties": {"routing/table": {"type": "string"}}}
+    new["paths"]["/routes/{id}"]["get"]["parameters"][0]["schema"] = _ref("Alias")
+    assert _gate(tmp_path, old, new) == 0
+    schemas["Options"]["properties"]["routing/table"]["const"] = "default"
+    report = _diff(old, new)
+    assert not report.warnings
+    assert report.summary["priority_operations"] == ["GET /routes/{id}"]
+    assert any(c.location == "/parameters/path:id/schema/const" for c in report.operations["GET /routes/{id}"].changes)
+    assert _gate(tmp_path, old, new) == 1
+
+
+@pytest.mark.parametrize("keyword", ["oneOf", "anyOf"])
+@pytest.mark.parametrize("mixed", [False, True])
+def test_removed_inline_request_alternative_is_breaking(keyword: str, tmp_path: Path, *, mixed: bool) -> None:
+    """Removing an allowed request type narrows the contract for writers only."""
+    old = _doc()
+    kept = _ref("Function") if mixed else {"type": "integer"}
+    old["components"]["schemas"]["Item"]["properties"]["input"] = {keyword: [{"type": "string"}, kept]}
+    new = deepcopy(old)
+    new["components"]["schemas"]["Item"]["properties"]["input"][keyword] = [kept]
+    report = _diff(old, new)
+    assert report.summary["priority_operations"] == [_WRITE]
+    [change] = report.components[_SCHEMA + "Item"].changes
+    assert change.reason == "accepted schema branch removed"
+    assert change.before == 'type="string"'
+    assert change.after is None
+    assert _gate(tmp_path, old, new) == 1
+    assert _gate(tmp_path, new, old) == 0
+
+
+@pytest.mark.parametrize("keyword", ["oneOf", "anyOf", "allOf"])
+def test_inline_branch_documentation_cannot_reorder_types(keyword: str, tmp_path: Path) -> None:
+    """Editing prose must not change which alternatives are compared against each other."""
+    old = _doc()
+    schema = {keyword: [{"description": "a", "type": "integer"}, {"description": "z", "type": "string"}]}
+    old["paths"]["/pipelines"]["post"]["requestBody"] = _json(schema)
+    new = deepcopy(old)
+    branches = new["paths"]["/pipelines"]["post"]["requestBody"]["content"]["application/json"]["schema"][keyword]
+    branches[1]["description"] = "0"
+    branches.reverse()
+    report = _diff(old, new)
+    assert not report.operations
+    assert report.documentation_only == [_WRITE]
+    assert _gate(tmp_path, old, new, "review") == 0
+
+
+@pytest.mark.parametrize("key", ["const", "default", "enum", "properties"])
+def test_branch_identity_preserves_data_named_like_documentation(key: str) -> None:
+    """Reordering branches that differ only by payload data is a no-op."""
+    old = _doc()
+    branches = []
+    for kind in ("integer", "string"):
+        value = {"description": {"type": kind}}
+        branches.append({key: [value] if key == "enum" else value})
+    old["components"]["schemas"]["Item"]["oneOf"] = branches
+    new = deepcopy(old)
+    new["components"]["schemas"]["Item"]["oneOf"].reverse()
+    report = _diff(old, new)
+    assert not report.operations
+    assert not report.components
+    assert not report.documentation_only
+
+
+def test_repeated_inline_alternatives_remain_distinct() -> None:
+    """Matching normalized alternatives should not collapse duplicates."""
+    old = _doc()
+    old["components"]["schemas"]["Item"]["oneOf"] = [{"type": "string"}, {"type": "string"}]
+    new = deepcopy(old)
+    new["components"]["schemas"]["Item"]["oneOf"].pop()
+    [change] = _diff(old, new).components[_SCHEMA + "Item"].changes
+    assert change.location == "/oneOf/1"
+    assert change.reason == "accepted schema branch removed"
+
+
+@pytest.mark.parametrize("name", ["responses", "parameters", "properties", "content", "headers", "oneOf"])
+def test_payload_property_names_are_not_openapi_containers(name: str, tmp_path: Path) -> None:
+    """Fields named like OpenAPI containers still have ordinary schema keywords."""
+    old = _doc()
+    old["components"]["schemas"]["Page"]["properties"][name] = {"type": "string"}
+    new = deepcopy(old)
+    new["components"]["schemas"]["Page"]["properties"][name]["type"] = "integer"
+    report = _diff(old, new)
+    [change] = report.components[_SCHEMA + "Page"].changes
+    assert change.reason == "type changed"
+    assert report.summary["priority_operations"] == [_PIPELINE]
+    assert _gate(tmp_path, old, new) == 1
+
+
+def test_new_array_type_has_same_risk_as_scalar_type(tmp_path: Path) -> None:
+    """A union of specific types also restricts a previously unconstrained input."""
+    old = _doc()
+    old["paths"]["/pipelines"]["post"]["requestBody"] = _json({})
+    new = deepcopy(old)
+    new["paths"]["/pipelines"]["post"]["requestBody"] = _json({"type": ["string", "null"]})
+    report = _diff(old, new)
+    assert report.summary["priority_operations"] == [_WRITE]
+    assert _gate(tmp_path, old, new) == 1
+    moved = deepcopy(new)
+    moved["components"]["schemas"]["Text"] = {"type": ["null", "string"]}
+    moved["paths"]["/pipelines"]["post"]["requestBody"] = _json(_ref("Text"))
+    assert _gate(tmp_path, new, moved) == 0
+
+
+def test_invalid_nested_pointer_warns_even_with_visited_component(tmp_path: Path) -> None:
+    """Reaching an owner via one pointer cannot make a different pointer valid."""
+    doc = _doc()
+    props = doc["components"]["schemas"]["Item"]["properties"]
+    props["bad"] = _ref("Item/properties/missing")
+    props["missingIndex"] = _ref("Item/properties/choice/oneOf/2")
+    props["choice"] = {"oneOf": [{"type": "string"}, {"type": "integer"}]}
+    props["validIndex"] = _ref("Item/properties/choice/oneOf/0")
+    props["a/b~c d"] = {"type": "integer"}
+    props["validName"] = _ref("Item/properties/a~1b~0c%20d")
+    doc["components"]["schemas"]["Unused"] = _ref("Item/properties/choice/oneOf/01")
+    warnings = _diff(doc, doc).warnings
+    assert len(warnings) == 3
+    assert any("Item/properties/missing" in warning for warning in warnings)
+    assert any("Item/properties/choice/oneOf/2" in warning for warning in warnings)
+    assert any("Item/properties/choice/oneOf/01" in warning for warning in warnings)
+    for level in ("review", "breaking"):
+        assert _gate(tmp_path, doc, doc, level) == 1
 
 
 def _commit(repo: Path, message: str) -> str:

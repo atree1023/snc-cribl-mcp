@@ -2,7 +2,7 @@
 
 import re
 from collections import defaultdict
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from urllib.parse import unquote
 
@@ -44,6 +44,23 @@ def _object(value: object, name: str) -> Object:
     return value
 
 
+def _pointer(value: object, tokens: list[str]) -> object:
+    """Follow a decoded JSON pointer, including array indices and escaped property names."""
+    for token in tokens:
+        if re.search(r"~(?![01])", token):
+            return None
+        if isinstance(value, dict):
+            value = value.get(token.replace("~1", "/").replace("~0", "~"))
+        elif isinstance(value, list) and re.fullmatch(r"0|[1-9][0-9]*", token):
+            try:
+                value = value[int(token)]
+            except ValueError, IndexError:
+                return None
+        else:
+            return None
+    return value
+
+
 def _follow(doc: Object, obj: Object) -> Object:
     """Resolve a local parameter or path-item reference for its identity."""
     seen: set[str] = set()
@@ -53,9 +70,7 @@ def _follow(doc: Object, obj: Object) -> Object:
             msg = f"Unsupported external or recursive path/parameter reference {ref!r}"
             raise ValueError(msg)
         seen.add(ref)
-        value = doc
-        for token in ref[2:].split("/"):
-            value = _object(value.get(token.replace("~1", "/").replace("~0", "~")), ref)
+        value = _object(_pointer(doc, ref[2:].split("/")), ref)
         obj = {**value, **{k: v for k, v in obj.items() if k != "$ref"}}
     return obj
 
@@ -105,7 +120,7 @@ def _references(node: object, *, names: bool = False) -> Iterator[str]:
     elif isinstance(node, dict):
         if not names:
             if isinstance(node.get("$ref"), str):
-                yield unquote(node["$ref"])
+                yield node["$ref"]
             discriminator = node.get("discriminator")
             if isinstance(discriminator, dict):
                 for target in discriminator.get("mapping", {}).values():
@@ -161,21 +176,51 @@ class Contract:
         result._index()
         return result
 
+    def _target(self, ref: str) -> tuple[str, object]:
+        """Validate the full fragment before aggregating dependencies by component."""
+        target = unquote(ref)
+        if target in self.components:
+            return target, self.components[target]
+        parts = target.split("/")
+        key = "/".join(parts[:4])
+        return key, _pointer(self.components.get(key), parts[4:])
+
+    def definition(self, obj: object) -> object:
+        """Follow local aliases, leaving nested references for the field walker."""
+        seen: set[str] = set()
+        while isinstance(obj, dict) and isinstance(ref := obj.get("$ref"), str):
+            if ref in seen:
+                return None
+            seen.add(ref)
+            _, target = self._target(ref)
+            if isinstance(target, dict) and len(obj) > 1:
+                target = {**target, **{key: value for key, value in obj.items() if key != "$ref"}}
+            obj = target
+        return obj
+
+    def _owners(self, references: Iterable[str]) -> set[str]:
+        """Validate each complete pointer before deduplicating edges to the same component."""
+        owners: set[str] = set()
+        for ref in references:
+            key, value = self._target(ref)
+            if value is None or key.startswith("#/components/examples/"):
+                self.warnings.add(f"Unresolved or external reference {ref!r}. No external documents were fetched.")
+            else:
+                owners.add(key)
+        return owners
+
     def _index(self) -> None:
         edges = {
-            key: set(_references(obj)) for key, obj in self.components.items() if not key.startswith("#/components/examples/")
+            key: self._owners(_references(obj))
+            for key, obj in self.components.items()
+            if not key.startswith("#/components/examples/")
         }
         for operation, obj in self.operations.items():
-            for role, pending in _roots(obj):
+            for role, references in _roots(obj):
+                pending = self._owners(references)
                 visited: set[str] = set()
                 while pending:
-                    target = pending.pop()
-                    key = "/".join(target.split("/", 4)[:4])
-                    if key in visited:
-                        continue
+                    key = pending.pop()
                     visited.add(key)
-                    if key not in edges:
-                        self.warnings.add(f"Unresolved or external reference {target!r}. No external documents were fetched.")
-                        continue
                     self.uses[key].setdefault(operation, set()).add(role)
                     pending.update(edges[key] - visited)
