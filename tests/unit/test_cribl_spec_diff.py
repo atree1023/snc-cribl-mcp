@@ -577,6 +577,51 @@ def test_new_array_type_has_same_risk_as_scalar_type(tmp_path: Path) -> None:
     assert _gate(tmp_path, new, moved) == 0
 
 
+@pytest.mark.parametrize(
+    ("original", "equivalent"),
+    [
+        ("string", ["string"]),
+        ("integer", ["integer"]),
+        ("number", ["integer", "number"]),
+        (["number", "null"], ["null", "integer", "number"]),
+    ],
+)
+def test_equivalent_type_spellings_do_not_change_contracts(original: object, equivalent: object, tmp_path: Path) -> None:
+    """Schema types are a union, including the integer subset of number."""
+    old, new = _doc(), _doc()
+    for doc, kind in ((old, original), (new, equivalent)):
+        props = doc["components"]["schemas"]["Item"]["properties"]
+        props["value"] = {"type": kind}
+        props["type"] = {"type": kind}
+        alternatives = [{"type": kind}, {"type": "boolean"}]
+        props["choice"] = {"oneOf": list(reversed(alternatives)) if doc is new else alternatives}
+    assert not _diff(old, new).operations
+    assert _gate(tmp_path, old, new, "review") == 0
+    assert _gate(tmp_path, new, old, "review") == 0
+
+
+def test_type_spelling_preserves_restrictions_and_literal_type_fields(tmp_path: Path) -> None:
+    """Both removing null from a real union and changing a literal payload remain visible."""
+    old = _doc()
+    old["paths"]["/pipelines"]["post"]["requestBody"] = _json({"type": ["string", "null"]})
+    new = deepcopy(old)
+    new["paths"]["/pipelines"]["post"]["requestBody"] = _json({"type": "string"})
+    assert _gate(tmp_path, old, new) == 1
+    for doc, literal in ((old, "string"), (new, ["string"])):
+        doc["paths"]["/pipelines"]["post"]["requestBody"] = _json({"enum": [{"type": literal}]})
+    assert _gate(tmp_path, old, new) == 1
+
+
+def test_equivalent_reference_type_sibling_does_not_restrict_input(tmp_path: Path) -> None:
+    """Equivalent schema types should not create an artificial allOf during alias resolution."""
+    old = _doc()
+    old["paths"]["/pipelines"]["post"]["requestBody"] = _json({"type": "integer"})
+    new = deepcopy(old)
+    new["components"]["schemas"]["Count"] = {"type": ["integer"]}
+    new["paths"]["/pipelines"]["post"]["requestBody"] = _json({**_ref("Count"), "type": "integer"})
+    assert _gate(tmp_path, old, new) == 0
+
+
 def test_invalid_nested_pointer_warns_even_with_visited_component(tmp_path: Path) -> None:
     """Reaching an owner via one pointer cannot make a different pointer valid."""
     doc = _doc()

@@ -8,7 +8,7 @@ from itertools import zip_longest
 
 from .contracts import NAME_MAPS, Contract, escape
 from .inputs import Object
-from .schemas import NUMERIC_BOUNDS, one_of_conflicts, tighter_number
+from .schemas import NUMERIC_BOUNDS, normalize_types, one_of_conflicts, tighter_number
 
 RANK = {"breaking": 0, "review": 1, "additive": 2}
 _DOCS = frozenset(
@@ -219,7 +219,7 @@ def _branch_shape(value: object, *, names: bool = False) -> object:
     if names:
         return {name: _branch_shape(child) for name, child in value.items()}
     shape: Object = {}
-    for key, child in value.items():
+    for key, child in normalize_types(value).items():
         if key in _DOCS:
             continue
         if key in {"const", "default"}:
@@ -260,7 +260,7 @@ def _tag_key(branch: object) -> str | None:
 def _type_key(branch: object) -> str | None:
     if not isinstance(branch, dict):
         return None
-    kind = branch.get("type")
+    kind = normalize_types(branch).get("type")
     if kind:
         return _canonical(sorted(kind) if isinstance(kind, list) else [kind])
     if "properties" in branch:
@@ -383,9 +383,11 @@ class Diff:
         yield self._change(path, left, right, signal)
 
     def _mapping(self, path: Path, old: Object, new: Object, *, names: bool) -> Iterator[Change]:
-        if not names and old.get("$ref") != new.get("$ref"):
-            yield from self._reference(path, old, new)
-            return
+        if not names:
+            if old.get("$ref") != new.get("$ref"):
+                yield from self._reference(path, old, new)
+                return
+            old, new = normalize_types(old), normalize_types(new)
         for key in sorted(old.keys() | new.keys()):
             left, right = old.get(key, _MISSING), new.get(key, _MISSING)
             if not names and key == "$ref":

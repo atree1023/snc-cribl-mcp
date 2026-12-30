@@ -44,6 +44,18 @@ _ANNOTATIONS = frozenset(
 )
 
 
+def normalize_types(schema: Object) -> Object:
+    """Compare singleton and union spellings of a schema type without rewriting literal values."""
+    raw = schema.get("type")
+    if not isinstance(raw, list) or not raw or not all(isinstance(t, str) and t in _TYPES for t in raw):
+        return schema
+    kinds = set(raw)
+    if "number" in kinds:
+        kinds.discard("integer")
+    ordered = sorted(kinds)
+    return {**schema, "type": ordered[0] if len(ordered) == 1 else ordered}
+
+
 def _kind(value: object) -> str:
     if isinstance(value, float) and value.is_integer():
         return "integer"
@@ -79,6 +91,7 @@ def _with_target(target: Object, siblings: Object) -> Object:
 
 def conjoin(target: Object, siblings: Object) -> object:
     """Keep both schemas. Collapse common intersections to avoid reporting equivalent moves."""
+    target, siblings = normalize_types(target), normalize_types(siblings)
     if _separate_scopes(target, siblings):
         return _with_target(target, siblings)
     result = {**target, **siblings}
@@ -193,7 +206,9 @@ def _disjoint_values(left: Object, right: Object) -> bool:
 def _values(schema: object) -> Object:
     if schema is False:
         return {"enum": []}  # An explicitly forbidden property has no possible value.
-    return {key: value for key, value in schema.items() if key in _DOMAIN} if isinstance(schema, dict) else {}
+    if not isinstance(schema, dict):
+        return {}
+    return normalize_types({key: value for key, value in schema.items() if key in _DOMAIN})
 
 
 def _alternative(branch: object, resolve: Resolve) -> object:
