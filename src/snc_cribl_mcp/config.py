@@ -14,6 +14,7 @@ import tomllib
 from collections.abc import Mapping
 from functools import cache, lru_cache
 from pathlib import Path
+from typing import Literal
 from urllib.parse import urlparse, urlunparse
 
 import keyring
@@ -463,6 +464,7 @@ class CriblConfig(BaseModel):
     verify_ssl: bool = True
     timeout_ms: int = Field(default=10000, ge=1000, le=600000)
     server_name: str | None = None
+    fleet_mapping_path: Literal["/fleet-mappings", "/admin/products/edge/mappings"] = "/fleet-mappings"
     allow_custom_pack_functions: bool = False
     allowed_pack_source_hosts: tuple[str, ...] = ()
     pack_upload_dir: Path | None = None

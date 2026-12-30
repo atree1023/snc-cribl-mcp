@@ -317,11 +317,16 @@ Lists installed Packs. Optionally pass `with_="inputs"`, `with_="outputs"`, `wit
 
 #### `get_pack`
 
-Gets one installed Pack by Pack ID. By default, this returns the Pack metadata plus a bounded summary of the Pack's sources, destinations, pipelines, routes, knowledge categories, and settings categories. Pass `kind` to drill into one concrete section or category, `object_id` to fetch one object, `detail="full"` to include full payloads (with sensitive fields redacted to `[REDACTED]`) from that selected section/category, and `cursor`/`limit` to page that selected section/category.
+Gets an installed Pack by ID. Omit `kind` for Pack metadata and bounded summaries of its sources,
+destinations, pipelines, routes, and knowledge. Use the same optional `product` and `group` arguments
+as `list_packs` for distributed deployments. Use `validate_system_settings` to compare global settings.
 
-- **Supported `kind` values:** `sources`, `destinations`, `pipelines`, `routes`, `knowledge`, `knowledge.lookups`, `knowledge.breakers`, `knowledge.parsers`, `knowledge.variables`, `knowledge.samples`, `knowledge.regexes`, `knowledge.grok`, `knowledge.schemas`, `knowledge.functions`, `knowledge.hmac_functions`, `knowledge.appscope_configs`, `knowledge.database_connections`, `settings`, `settings.system`, `settings.cribl`, `settings.conf`, `settings.auth`, `settings.git`.
-- **Returns:** JSON containing Pack metadata and either section summaries or the requested Pack object details.
-- **Distributed scope:** Supports the same optional `product` and `group` arguments as `list_packs`.
+- Set `kind` to `sources`, `destinations`, `pipelines`, or `routes` for a single section.
+- Use `knowledge` for all categories, or select `knowledge.breakers`, `knowledge.database_connections`,
+  `knowledge.functions`, `knowledge.grok`, `knowledge.hmac_functions`, `knowledge.lookups`,
+  `knowledge.parsers`, `knowledge.regexes`, `knowledge.samples`, `knowledge.schemas`, or `knowledge.variables`.
+- For a concrete section or category, pass `object_id` to fetch one object or `cursor` and `limit` to
+  page the results. Use `detail="full"` for full payloads with sensitive values masked as `[REDACTED]`.
 
 #### `install_pack`
 
@@ -443,10 +448,19 @@ or use a manifest to create a whole hierarchy in one application.
 
 #### `replicate_fleet_mapping_ruleset`
 
-Copies one ruleset with `source_server`, target `server`, and `ruleset_id`. Uses the Leader-level
-`/fleet-mappings` API because the installed Python SDK has no mapping component. Missing rulesets are
-created; existing rulesets are updated, or skipped with `overwrite=false`. Dry-run, plan-hash confirmation,
-and job polling work as for fleet creation.
+Copies one ruleset with `source_server`, target `server`, and `ruleset_id`. The tool creates missing
+rulesets and updates existing ones unless `overwrite=false`. Dry-run, plan-hash confirmation, and job
+polling work as for fleet creation.
+
+The tool and manifests use the Leader-level `/fleet-mappings` API by default. If a Leader grants
+access to the product-specific Edge API, set `fleet_mapping_path = "/admin/products/edge/mappings"`
+in that Leader's `config.toml` section. The two paths are relative to `/api/v1`. Source and target
+Leaders can use different paths. Verify access with a known ruleset before switching. Some Leaders
+return HTTP 403 on the admin route even when the default route works.
+
+The selected route handles reads, creates, updates, and verification. A failed request never retries
+on the other route. Changing the target route requires a fresh plan, including for a resumed job.
+For either route, the manifest checks the Leader Git diff for `local/cribl/fleet-mappings.yml`.
 
 Rule order, filters, and destination fleet IDs are functional configuration and are preserved exactly.
 Literal destinations must exist on the target (or be declared in the same manifest). Dynamic assignment
@@ -719,6 +733,7 @@ snc-cribl-mcp/
 │   ├── resources.py      # MCP resource definitions
 │   └── server.py         # FastMCP app entry point
 ├── scripts/
+│   ├── cribl_spec_diff/   # Offline OpenAPI changelog and MCP review plan
 │   └── check_dead_code.py # AST entry-point reachability gate
 ├── tests/
 │   └── unit/             # Unit tests with pytest
@@ -742,6 +757,66 @@ operations use the SDK-owned HTTP client and preserve raw JSON. SDK 0.14–0.15 
 pipeline function settings. SDK 0.15 also omits OpenTelemetry input and Cribl Lake output
 fields. Collection reads follow pagination to exhaustion. Saved collector jobs and Pack
 source and destination reads still use their SDK methods.
+
+### Reviewing Cribl API changes
+
+Run the comparison from this repository. It reads Git objects in the sibling
+`../cribl-openapi-spec` clone, leaving both checkouts alone. Use `--repo PATH` for
+another clone. Update that clone separately when you want newer revisions. The
+comparison runs offline and needs no Leader credentials.
+
+```bash
+# Find the product build and exact commit for each release or spec correction.
+uv run python -m scripts.cribl_spec_diff --history 10
+
+# Quick look at the last change to specs/control-plane.yml.
+uv run python -m scripts.cribl_spec_diff
+
+# Review the entire interval since a known baseline, even if several releases passed.
+uv run python -m scripts.cribl_spec_diff --base 11cc210 --head 19d764b \
+  --markdown docs/cribl-api-4.21.1.md --json docs/cribl-api-4.21.1.json
+
+# After reviewing that report, use its ending commit as the next baseline.
+uv run python -m scripts.cribl_spec_diff --since-report docs/cribl-api-4.21.1.json \
+  --markdown docs/cribl-api-next.md --json docs/cribl-api-next.json
+```
+
+Keep the JSON from the last completed review. Cribl sometimes changes the spec
+without changing `info.version`. Without a baseline, the tool uses the previous
+commit that touched each selected file and compares it to `HEAD` or `--head`.
+`--since-report` reuses the Git revisions and spec selection from the report.
+Use a new output path for each review. Generated reports under `docs/` stay local.
+
+- Repeat `--spec control-plane --spec control-plane-v2-full` for separate reports in
+  one run. The full v2 spec can flag changes to direct HTTP routes absent from the
+  standard spec. Confirm v1 behavior independently. Prefer unexpanded specs because
+  resolved files can contain depth limits and omit component definitions.
+- Use `--files old.yml new.json` to compare two local OpenAPI 3 documents, including
+  uncommitted edits. The default Git mode ignores working tree edits.
+- Start with the mapped potential breaks. Check the named modules and SDK methods,
+  run the suggested focused tests, and verify any changed runtime assumptions.
+  Review shared errors, unmapped changes and routes missing from both specs separately.
+  A clean diff cannot detect undocumented server behavior or SDK-only regressions.
+- Treat schema findings as prompts for targeted tests. The comparison checks
+  common constraints, including types, enums, bounds, and object fields inside
+  `allOf` and `oneOf`. It flags changed request patterns conservatively without
+  running them. For complex alternatives, test representative payloads against
+  both versions. The comparison cannot prove that two schemas accept the same inputs.
+- Markdown shows 20 details per section by default. Use `--limit 0` for all rows.
+  JSON schema version 1 records provenance, all detected findings with bounded value
+  previews, component consumers, per-operation risk, tools, source and test files,
+  documentation-only subjects, coverage gaps and warnings.
+- By default a successful comparison exits 0. `--fail-on breaking` exits 1 on a
+  potential break affecting a mapped operation. `--fail-on review` also includes
+  review-level changes. Either gate returns 1 on comparison warnings. Input or
+  command errors return 2. A gate still writes the reports before exiting.
+
+The review map in [impact.py](scripts/cribl_spec_diff/impact.py) associates HTTP
+methods and path templates with likely callers. Update it when tools or transports
+change. Tests check registration names, module and test paths, the direct HTTP
+resource registry, Pack categories, and both Edge mapping routes. The full v2 spec covers
+`/admin/products/{product}/mappings` and can still omit the three `/fleet-mappings`
+operations used by default. Review them independently when validating a release.
 
 ### Running Tests
 

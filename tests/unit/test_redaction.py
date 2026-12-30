@@ -263,12 +263,12 @@ def _build_mock_cribl_handler(captured_patches: list[dict[str, Any]] | None = No
     static_routes: dict[str, dict[str, Any]] = {
         "/auth/login": {"token": "mock-session-token", "forcePasswordChange": False},
         "/packs/demo": {"count": 1, "items": [{"id": "demo", "displayName": "Demo Pack", "version": "1.0.0"}]},
-        "/p/demo/system/settings/auth": {
+        "/p/demo/lib/database-connections": {
             "count": 1,
             "items": [
                 {
-                    "id": "auth",
-                    "type": "local",
+                    "id": "demo_db",
+                    "type": "postgres",
                     "password": _CANARY_SECRETS["password"],
                     "clientSecret": _CANARY_SECRETS["clientSecret"],
                     "authToken": _CANARY_SECRETS["authToken"],
@@ -384,7 +384,7 @@ async def test_mcp_read_validation_and_resource_responses_redact_all_canary_secr
             async with Client(app) as client:
                 pack_res = await client.call_tool(
                     "get_pack",
-                    {"pack_id": "demo", "kind": "settings.auth", "detail": "full"},
+                    {"pack_id": "demo", "kind": "knowledge.database_connections", "detail": "full"},
                 )
                 sys_res = await client.call_tool(
                     "validate_system_settings",
@@ -418,7 +418,7 @@ async def test_mcp_read_validation_and_resource_responses_redact_all_canary_secr
     # Verify validate_system_settings still reports the differing secret path.
     assert "api.password" in sys_text
     # Verify non-secret operational fields remain intact.
-    assert "Demo Pack" in pack_text or "local" in pack_text
+    assert "demo_db" in pack_text
     assert "var_creds" in cfg_text
     assert "var_creds" in list_vars_text
     assert "logs-bucket" in list_dest_text

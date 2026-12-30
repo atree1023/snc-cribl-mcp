@@ -1,6 +1,7 @@
 """HTTP contract regressions for lossless pipeline reads and writes."""
 
 import json
+from copy import deepcopy
 from typing import Any, Literal
 from unittest.mock import AsyncMock, MagicMock
 
@@ -34,7 +35,7 @@ def config() -> CriblConfig:
 
 @pytest.fixture
 def pipeline() -> dict[str, Any]:
-    """The SDK's empty schema used to discard this function's complete configuration."""
+    """Exercise the SDK's formerly empty mapper schema and Cribl 4.21's SNMP key selectors."""
     return {
         "id": "schema_mapper",
         "conf": {
@@ -42,7 +43,21 @@ def pipeline() -> dict[str, Any]:
                 {
                     "id": "local_search_datatype_schema_mapper",
                     "conf": {"schema": "test-schema", "mappings": [{"field": "source", "enabled": False}], "optional": None},
-                }
+                },
+                {
+                    "id": "snmp_trap_serialize",
+                    "conf": {
+                        "v3User": {
+                            "name": "test",
+                            "authProtocol": "sha256",
+                            "authKeyType": "secret",
+                            "authKeySecret": "test-auth-reference",
+                            "privProtocol": "aes",
+                            "privKeyType": "secret",
+                            "privKeySecret": "test-privacy-reference",
+                        }
+                    },
+                },
             ],
             "__template_streamtags": "edge.pipeline_tags",
             "futureOption": {"enabled": False},
@@ -127,7 +142,7 @@ async def test_pipeline_collector_preserves_json(
 async def test_pack_pipeline_reads_preserve_json(
     config: CriblConfig, pipeline: dict[str, Any], httpx_mock: HTTPXMock, *, single: bool
 ) -> None:
-    """Pack pipeline inspection preserves JSON and distributed Pack URL scoping."""
+    """Pack inspection preserves SNMP selectors and masks both secret references."""
     url = f"{BASE}/m/fleet/p/test-pack/pipelines"
     page_url = f"{url}/schema_mapper" if single else f"{url}?offset=0&limit={DEFAULT_PAGE_LIMIT}"
     httpx_mock.add_response(url=page_url, json={"count": 1, "items": [pipeline]})
@@ -144,7 +159,9 @@ async def test_pack_pipeline_reads_preserve_json(
             object_id="schema_mapper" if single else None,
             security=Security(bearer_auth="test-token"),
         )
-    assert result["objects"]["items"][0]["payload"] == pipeline
+    expected = deepcopy(pipeline)
+    expected["conf"]["functions"][1]["conf"]["v3User"].update(authKeySecret="[REDACTED]", privKeySecret="[REDACTED]")
+    assert result["objects"]["items"][0]["payload"] == expected
     assert all(request.headers["Authorization"] == "Bearer test-token" for request in httpx_mock.get_requests())
 
 
