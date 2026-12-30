@@ -1166,6 +1166,56 @@ def test_releasing_required_key_can_overlap_when_protocol_is_optional(tmp_path: 
     assert _gate(tmp_path, old, new) == 0
 
 
+@pytest.mark.parametrize(
+    ("choice", "peer", "breaking"),
+    [("b", "b", True), ("c", "b", False), ("b", "c", False)],
+)
+@pytest.mark.parametrize("placement", ["branch", "property", "referenced"])
+def test_one_of_overlap_after_widening_all_of(
+    choice: str, peer: str, placement: str, tmp_path: Path, *, breaking: bool
+) -> None:
+    """An alternative must satisfy every conjunct, including a referenced enum and a fixed outer limit."""
+    old, new = _doc(), _doc()
+    for doc, values in ((old, ["a"]), (new, ["a", choice])):
+        schemas = doc["components"]["schemas"]
+        rule = {"enum": values}
+        if placement == "referenced":
+            schemas["Conjunct"] = rule
+            rule = _ref("Conjunct")
+        first = {"allOf": [{"type": "string", "enum": ["a", "b"]}, {"allOf": [rule]}]}
+        other = {"const": peer}
+        if placement == "property":
+            first = {"type": "object", "properties": {"kind": first}}
+            other = {"type": "object", "properties": {"kind": other}}
+        schemas["Item"]["properties"]["choice"] = {"oneOf": [first, other]}
+    assert _diff(old, new).summary["priority_operations"] == ([_WRITE] if breaking else [])
+    assert _gate(tmp_path, old, new) == int(breaking)
+
+
+@pytest.mark.parametrize(("maximum", "breaking"), [(4, False), (6, True)])
+def test_shared_recursive_all_of_keeps_tightest_numeric_bound(maximum: int, tmp_path: Path, *, breaking: bool) -> None:
+    """A repeated or cyclic edge must not hide the strongest inherited restriction or loop forever."""
+    old, new = _doc(), _doc()
+    for doc, limit in ((old, 3), (new, 7)):
+        schemas = doc["components"]["schemas"]
+        schemas["Base"] = {"type": "integer", "maximum": maximum, "allOf": [_ref("Base")]}
+        schemas["Part"] = {"allOf": [_ref("Base"), {"maximum": limit}, _ref("Base")]}
+        doc["paths"]["/pipelines"]["post"]["requestBody"] = _json({"oneOf": [_ref("Part"), {"type": "integer", "minimum": 5}]})
+    assert _gate(tmp_path, old, new) == int(breaking)
+
+
+def test_existing_request_pattern_change_requires_review_before_reuse(tmp_path: Path) -> None:
+    """A changed expression can narrow an existing input, without executing the expression."""
+    old = _doc()
+    old["components"]["schemas"]["Item"]["properties"]["id"] = {"type": "string", "pattern": "^[a-z]+$"}
+    new = deepcopy(old)
+    new["components"]["schemas"]["Item"]["properties"]["id"]["pattern"] = "^[a-z]{2,4}$"
+    assert _diff(old, new).summary["priority_operations"] == [_WRITE]
+    assert _gate(tmp_path, old, new) == 1
+    new["components"]["schemas"]["Item"]["properties"]["id"]["pattern"] = ".*"
+    assert _gate(tmp_path, old, new) == 0
+
+
 def test_one_of_replacement_cannot_overlap_removed_alternative() -> None:
     """Only retained branches can cause ambiguous matches after an alternative is renamed."""
     old = _doc()

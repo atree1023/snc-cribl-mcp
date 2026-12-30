@@ -138,8 +138,9 @@ def _request_constraint(key: str, old: object, new: object) -> str | None:
     unrestricted = old is True or (old is _MISSING and key in {"items", "schema", "propertyNames"})
     if key in _SCHEMA_FIELDS and (new is False or (unrestricted and _constrains(new))):
         return "request schema rejects every value" if new is False else "request schema restricted"
-    if key == "pattern" and old is _MISSING and isinstance(new, str) and new not in {"", ".*"}:
-        return "new request pattern may restrict strings"
+    if key == "pattern" and isinstance(new, str) and new not in {"", ".*"}:
+        action = "new" if old is _MISSING else "changed"
+        return f"{action} request pattern may restrict strings"
     if key in _BOUNDS and _tighter_bound(key, old, new):
         return f"request {key} tightened"
     if key == "uniqueItems" and new is True and old is not True:

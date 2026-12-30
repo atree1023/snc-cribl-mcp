@@ -1,6 +1,6 @@
 """Conservative JSON Schema checks for reference siblings and exclusive alternatives."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator
 from math import ceil, floor, inf
 
 from .inputs import Object
@@ -203,36 +203,89 @@ def _disjoint_values(left: Object, right: Object) -> bool:
     return first is not None and second is not None and not any(_same_value(a, b) for a in first for b in second)
 
 
-def _values(schema: object) -> Object:
-    if schema is False:
-        return {"enum": []}  # An explicitly forbidden property has no possible value.
-    if not isinstance(schema, dict):
+def _conjuncts(branch: object, resolve: Resolve) -> Iterator[Object]:
+    """Walk only allOf edges, visiting a reused or recursive definition once per intersection."""
+    pending = [branch]
+    visited: set[int] = set()
+    while pending:
+        raw = pending.pop()
+        if id(raw) in visited:
+            continue
+        visited.add(id(raw))
+        schema = resolve(raw)
+        if schema is False:
+            yield {"enum": []}  # An explicitly forbidden value leaves an empty intersection.
+            return
+        if isinstance(schema, dict):
+            yield schema
+            pending.extend(schema.get("allOf", []))
+
+
+def _common_bounds(parts: list[Object]) -> Object:
+    bounds: Object = {}
+    for low, high in _SIZE.values():
+        if starts := [part[low] for part in parts if low in part]:
+            bounds[low] = max(starts)
+        if ends := [part[high] for part in parts if high in part]:
+            bounds[high] = min(ends)
+    for lower, name in ((True, "minimum"), (False, "maximum")):
+        endpoints = (_numeric_bound(part, lower=lower, integer=False) for part in parts)
+        value, edge = (max if lower else min)(endpoints)
+        if value not in {inf, -inf}:
+            bounds["exclusive" + name.title() if edge else name] = value
+    return bounds
+
+
+def _values(schemas: Iterable[Object]) -> Object:
+    """Intersect the types, literal choices and bounds used for oneOf overlap checks."""
+    parts = [schema for schema in schemas if not _DOMAIN.isdisjoint(schema)]
+    if not parts:
         return {}
-    return normalize_types({key: value for key, value in schema.items() if key in _DOMAIN})
-
-
-def _alternative(branch: object, resolve: Resolve) -> object:
-    """Resolve each branch and its possible discriminator fields once, without following recursive content."""
-    schema = resolve(branch)
-    if not isinstance(schema, dict):
-        return schema
-    # Cribl connectors often use a referenced enum such as TypeOptions for the required type tag.
-    properties = {name: _values(resolve(prop)) for name, prop in schema.get("properties", {}).items()}
-    # Pattern-based exceptions prevent assuming that all unnamed fields are forbidden.
-    extra = {} if schema.get("patternProperties") else _values(resolve(schema.get("additionalProperties")))
-    return {**_values(schema), "required": schema.get("required", []), "properties": properties, "additionalProperties": extra}
+    if len(parts) == 1:
+        return normalize_types({key: value for key, value in parts[0].items() if key in _DOMAIN})
+    result = _common_bounds(parts)
+    allowed = set(_TYPES)
+    choices: list[object] | None = None
+    for part in parts:
+        allowed.intersection_update(_types(part))
+        if (values := _literals(part)) is not None:
+            choices = values if choices is None else [v for v in choices if any(_same_value(v, w) for w in values)]
+    if allowed != _TYPES:
+        result["type"] = sorted(allowed)
+    if choices is not None:
+        result["enum"] = choices
+    return normalize_types(result)
 
 
 def _property(schema: Object, name: str | None) -> Object:
-    """Use the fallback schema for unnamed keys, including the remaining key space (None)."""
-    return schema.get("properties", {}).get(name, schema.get("additionalProperties", {}))
+    """Look up a named or additional field in a combined alternative."""
+    return schema["properties"].get(name, schema["additionalProperties"])
 
 
-def _may_overlap(left: object, right: object) -> bool:
-    if left is False or right is False:
-        return False
-    if not isinstance(left, dict) or not isinstance(right, dict):
-        return True
+def _alternative(branch: object, resolve: Resolve) -> Object:
+    """Combine allOf rules for one branch, keeping each additionalProperties rule in its original scope."""
+    parts = list(_conjuncts(branch, resolve))
+    required = {name for part in parts for name in part.get("required", [])}
+    names = {name for part in parts for name in part.get("properties", {})}
+
+    def field(name: str | None) -> Object:
+        # A pattern may allow a field otherwise excluded by additionalProperties.
+        rules = (
+            part.get("properties", {}).get(name, part.get("additionalProperties", True))
+            for part in parts
+            if name in part.get("properties", {}) or not part.get("patternProperties")
+        )
+        return _values(node for rule in rules for node in _conjuncts(rule, resolve))
+
+    return {
+        **_values(parts),
+        "required": sorted(required),
+        "properties": {name: field(name) for name in names},
+        "additionalProperties": field(None),
+    }
+
+
+def _may_overlap(left: Object, right: Object) -> bool:
     if _disjoint_values(left, right):
         return False
     if _types(left) & _types(right) == {"object"}:
@@ -275,18 +328,12 @@ def _gained_property(previous: Object, current: Object, peer: Object) -> bool:
     return False
 
 
-def _new_match(previous: object, current: object, peer: object) -> bool:
+def _new_match(previous: Object, current: Object, peer: Object) -> bool:
     if not _may_overlap(current, peer):
         return False
-    if not _may_overlap(previous, peer):
+    if not _may_overlap(previous, peer) or _gained_values(previous, current, peer):
         return True
-    if not isinstance(previous, dict):
-        return False
-    value = current if isinstance(current, dict) else {}
-    other = peer if isinstance(peer, dict) else {}
-    if _gained_values(previous, value, other):
-        return True
-    return "object" in _types(value) & _types(other) and _gained_property(previous, value, other)
+    return "object" in _types(current) & _types(peer) and _gained_property(previous, current, peer)
 
 
 def one_of_conflicts(edits: dict[str, tuple[object, object]], before: Resolve, after: Resolve) -> set[str]:

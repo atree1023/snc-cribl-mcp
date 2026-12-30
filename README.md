@@ -797,6 +797,11 @@ Use a new output path for each review. Generated reports under `docs/` stay loca
   run the suggested focused tests, and verify any changed runtime assumptions.
   Review shared errors, unmapped changes and routes missing from both specs separately.
   A clean diff cannot detect undocumented server behavior or SDK-only regressions.
+- Treat schema findings as prompts for targeted tests. The comparison checks
+  common constraints, including types, enums, bounds, and object fields inside
+  `allOf` and `oneOf`. It flags changed request patterns conservatively without
+  running them. For complex alternatives, test representative payloads against
+  both versions. The comparison cannot prove that two schemas accept the same inputs.
 - Markdown shows 20 details per section by default. Use `--limit 0` for all rows.
   JSON schema version 1 records provenance, all detected findings with bounded value
   previews, component consumers, per-operation risk, tools, source and test files,
