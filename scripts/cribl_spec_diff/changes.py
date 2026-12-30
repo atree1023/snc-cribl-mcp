@@ -15,6 +15,11 @@ _DOCS = frozenset(
 )
 _SET_FIELDS = frozenset({"enum", "required", "type", "security", "x-cribl-api-context"})
 _COMPOSITION = frozenset({"anyOf", "oneOf", "allOf"})
+_LOWER_BOUNDS = frozenset({"minimum", "exclusiveMinimum", "minLength", "minItems", "minProperties", "minContains"})
+_UPPER_BOUNDS = frozenset({"maximum", "exclusiveMaximum", "maxLength", "maxItems", "maxProperties", "maxContains"})
+_BOUNDS = _LOWER_BOUNDS | _UPPER_BOUNDS
+_IMPLICIT_MINIMUM = {"minLength": 0, "minItems": 0, "minProperties": 0, "minContains": 1}
+_SCHEMA_FIELDS = frozenset({"schema", "items", "contains", "propertyNames", "unevaluatedItems", "unevaluatedProperties"})
 _MISSING = object()
 _PREVIEW = 180
 type Path = tuple[str, ...]
@@ -83,18 +88,51 @@ def _constraint(key: str, old: object, new: object, roles: set[str]) -> tuple[st
     return "review", "enum changed"
 
 
+def _tighter_bound(key: str, old: object, new: object) -> bool:
+    """OpenAPI 3.0 uses Boolean exclusivity flags, while 3.1 uses numeric limits."""
+    if isinstance(new, bool):
+        return new and old is not True
+    if not isinstance(new, int | float):
+        return False
+    if old is _MISSING and key in _IMPLICIT_MINIMUM:
+        old = _IMPLICIT_MINIMUM[key]
+    if old is _MISSING or isinstance(old, bool):
+        return True
+    if not isinstance(old, int | float):
+        return False
+    return new > old if key in _LOWER_BOUNDS else new < old
+
+
+def _constrains(value: object) -> bool:
+    return value is False or (isinstance(value, dict) and bool(value.keys() - _DOCS))
+
+
+def _request_constraint(key: str, old: object, new: object) -> str | None:
+    if key in _SCHEMA_FIELDS and new is False:
+        return "request schema rejects every value"
+    if key in _BOUNDS and _tighter_bound(key, old, new):
+        return f"request {key} tightened"
+    if key == "allOf" and old is _MISSING and isinstance(new, list) and any(map(_constrains, new)):
+        return "request allOf constraint added"
+    return None
+
+
 def _field_risk(key: str, old: object, new: object, roles: set[str]) -> tuple[str, str]:
+    if "request" in roles and (reason := _request_constraint(key, old, new)):
+        return "breaking", reason
     if key in {"required", "enum"}:
         return _constraint(key, old, new, roles)
     if key in {"type", "const", "nullable", "discriminator", "additionalProperties"}:
         return "breaking", f"{key} changed"
     if key in {"operationId", "x-speakeasy-name-override", "x-speakeasy-group"}:
-        return "review", "generated SDK name changed"
-    if key == "deprecated" and new is True:
-        return "review", "newly deprecated"
-    if key == "security":
-        return "review", "authentication requirements changed"
-    return "review", "API or SDK metadata changed" if key.startswith("x-") else f"{key} changed"
+        reason = "generated SDK name changed"
+    elif key == "deprecated" and new is True:
+        reason = "newly deprecated"
+    elif key == "security":
+        reason = "authentication requirements changed"
+    else:
+        reason = "API or SDK metadata changed" if key.startswith("x-") else f"{key} changed"
+    return "review", reason
 
 
 def _schema_member_risk(parent: str, old: object, new: object, roles: set[str]) -> tuple[str, str]:
@@ -104,6 +142,8 @@ def _schema_member_risk(parent: str, old: object, new: object, roles: set[str]) 
         if old is _MISSING:
             return "additive", "field added"
         return "breaking", "field schema changed"
+    if parent == "allOf" and "request" in roles and _constrains(new) and (old is _MISSING or old is True):
+        return "breaking", "request allOf constraint added"
     if parent != "allOf" and new is _MISSING and "request" in roles:
         return "breaking", "accepted schema branch removed"
     return "review", f"{parent} branch changed"
@@ -111,10 +151,10 @@ def _schema_member_risk(parent: str, old: object, new: object, roles: set[str]) 
 
 def _risk(key: str, container: str, old: object, new: object, roles: set[str]) -> tuple[str, str]:
     """Only actual map members and alternatives inherit their container's semantics."""
+    if container == "dependentRequired":
+        return _constraint("required", old, new, roles)
     if container == "responses":
-        if new is _MISSING and key.startswith("2"):
-            return "breaking", "success status removed"
-        return "review", "response status removed" if new is _MISSING else "response status added"
+        return _response_risk(key, new)
     if container == "properties" or container in _COMPOSITION:
         return _schema_member_risk(container, old, new, roles)
     if container in {"content", "headers"} and new is _MISSING:
@@ -122,6 +162,12 @@ def _risk(key: str, container: str, old: object, new: object, roles: set[str]) -
     if container == "parameters" or (not container and key == "requestBody"):
         return _input_risk(old, new)
     return _field_risk(key, old, new, roles)
+
+
+def _response_risk(code: str, new: object) -> tuple[str, str]:
+    if new is _MISSING and code.startswith("2"):
+        return "breaking", "success status removed"
+    return "review", "response status removed" if new is _MISSING else "response status added"
 
 
 def _branch_shape(value: object, *, names: bool = False) -> object:
@@ -138,6 +184,8 @@ def _branch_shape(value: object, *, names: bool = False) -> object:
             continue
         if key in {"const", "default"}:
             shape[key] = child
+        elif key == "dependentRequired" and isinstance(child, dict):
+            shape[key] = {name: sorted(values) for name, values in child.items()}
         elif key in _SET_FIELDS and isinstance(child, list):
             # Enum members can be literal objects with keys such as "description".
             shape[key] = sorted(child, key=_canonical)
@@ -146,6 +194,57 @@ def _branch_shape(value: object, *, names: bool = False) -> object:
         else:
             shape[key] = _branch_shape(child, names=key in NAME_MAPS)
     return shape
+
+
+def _shape_key(branch: object) -> str:
+    return _canonical(_branch_shape(branch))
+
+
+def _tag_key(branch: object) -> str | None:
+    """Prefer references and literal tags over a shared type such as object."""
+    if not isinstance(branch, dict):
+        return None
+    if isinstance(ref := branch.get("$ref"), str):
+        return ref
+    constants: Object = {}
+    singletons: Object = {}
+    for name, schema in branch.get("properties", {}).items():
+        if isinstance(schema, dict):
+            if "const" in schema:
+                constants[name] = schema["const"]
+            elif isinstance(values := schema.get("enum"), list) and len(values) == 1:
+                singletons[name] = values[0]
+    return _canonical(constants or singletons) if constants or singletons else None
+
+
+def _type_key(branch: object) -> str | None:
+    if not isinstance(branch, dict):
+        return None
+    kind = branch.get("type")
+    if kind:
+        return _canonical(sorted(kind) if isinstance(kind, list) else [kind])
+    if "properties" in branch:
+        return _canonical(sorted(branch["properties"]))
+    return None
+
+
+def _branch_pairs(old: list[object], new: list[object]) -> Iterator[tuple[int | None, int | None]]:
+    """Pair exact matches before edits, retaining duplicates and deterministic tie order."""
+    removed, added = set(range(len(old))), set(range(len(new)))
+    for identity in (_shape_key, _tag_key, _type_key):
+        if not removed or not added:
+            break
+        positions: dict[str, deque[int]] = defaultdict(deque)
+        for i in sorted(removed):
+            if (key := identity(old[i])) is not None:
+                positions[key].append(i)
+        for j in sorted(added):
+            if (key := identity(new[j])) is not None and (matches := positions.get(key)):
+                i = matches.popleft()
+                removed.remove(i)
+                added.remove(j)
+                yield i, j
+    yield from zip_longest(sorted(removed), sorted(added))
 
 
 @dataclass(slots=True)
@@ -218,7 +317,9 @@ class Diff:
                 self.documentation_changed |= left != right
                 continue
             child = (*path, key)
-            if not names and key in {"default", "const"}:
+            if names and path[-1] == "dependentRequired":
+                yield from self._members(child, left, right, container="dependentRequired")
+            elif not names and key in {"default", "const"}:
                 # These values are payloads. Keys like "description" are data here.
                 if left is _MISSING or right is _MISSING or _canonical(left) != _canonical(right):
                     yield self._change(child, left, right)
@@ -231,10 +332,10 @@ class Diff:
             else:
                 yield from self.walk(left, right, child, container=path[-1] if names else "")
 
-    def _members(self, path: Path, old: object, new: object) -> Iterator[Change]:
+    def _members(self, path: Path, old: object, new: object, *, container: str = "") -> Iterator[Change]:
         # Adding the first enum constrains an unrestricted field. Removing the
         # entire enum has the opposite meaning to removing one member.
-        if path[-1] != "required" and (old is _MISSING or new is _MISSING):
+        if not container and path[-1] != "required" and (old is _MISSING or new is _MISSING):
             signal = ("review", "enum changed") if path[-1] == "enum" else None
             if (
                 path[-1] == "enum"
@@ -249,12 +350,12 @@ class Diff:
         if new is _MISSING:
             new = []
         if not isinstance(old, list) or not isinstance(new, list):
-            yield self._change(path, old, new)
+            yield self._change(path, old, new, container=container)
             return
         left = {_canonical(v): v for v in old}
         right = {_canonical(v): v for v in new}
         for key in sorted(left.keys() ^ right.keys()):
-            yield self._change(path, left.get(key, _MISSING), right.get(key, _MISSING))
+            yield self._change(path, left.get(key, _MISSING), right.get(key, _MISSING), container=container)
 
     def _branches(self, path: Path, old: list[object], new: list[object]) -> Iterator[Change]:
         """Match stable alternatives first, then diff edits and unmatched additions or removals."""
@@ -264,20 +365,7 @@ class Diff:
                 yield from self._mapping(path, left, right, names=True)
                 return
 
-        # A queue per shape preserves repeated alternatives, which matter for oneOf.
-        positions: dict[str, deque[int]] = defaultdict(deque)
-        for i, branch in enumerate(old):
-            positions[_canonical(_branch_shape(branch))].append(i)
-        added: list[int] = []
-        for j, branch in enumerate(new):
-            matches = positions.get(_canonical(_branch_shape(branch)))
-            if matches:
-                yield from self.walk(old[matches.popleft()], branch, (*path, str(j)))
-            else:
-                added.append(j)
-
-        removed = sorted(i for indices in positions.values() for i in indices)
-        for i, j in zip_longest(removed, added):
+        for i, j in _branch_pairs(old, new):
             yield from self.walk(
                 old[i] if i is not None else _MISSING,
                 new[j] if j is not None else _MISSING,

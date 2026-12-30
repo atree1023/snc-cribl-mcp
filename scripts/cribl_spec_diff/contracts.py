@@ -17,6 +17,7 @@ NAME_MAPS = frozenset(
         "properties",
         "patternProperties",
         "dependentSchemas",
+        "dependentRequired",
         "$defs",
         "content",
         "responses",
@@ -35,6 +36,11 @@ NAME_MAPS = frozenset(
 def escape(part: str) -> str:
     """Encode a single JSON pointer segment."""
     return part.replace("~", "~0").replace("/", "~1")
+
+
+def owner(pointer: str) -> str:
+    """Return the named component containing a decoded local reference."""
+    return "/".join(pointer.split("/", 4)[:4])
 
 
 def _object(value: object, name: str) -> Object:
@@ -176,14 +182,11 @@ class Contract:
         result._index()
         return result
 
-    def _target(self, ref: str) -> tuple[str, object]:
-        """Validate the full fragment before aggregating dependencies by component."""
-        target = unquote(ref)
-        if target in self.components:
-            return target, self.components[target]
-        parts = target.split("/")
-        key = "/".join(parts[:4])
-        return key, _pointer(self.components.get(key), parts[4:])
+    def target(self, pointer: str) -> object:
+        """Resolve a decoded pointer without interpreting percent escapes a second time."""
+        if pointer in self.components:
+            return self.components[pointer]
+        return _pointer(self.components.get(owner(pointer)), pointer.split("/")[4:])
 
     def definition(self, obj: object) -> object:
         """Follow local aliases, leaving nested references for the field walker."""
@@ -192,35 +195,37 @@ class Contract:
             if ref in seen:
                 return None
             seen.add(ref)
-            _, target = self._target(ref)
+            target = self.target(unquote(ref))
             if isinstance(target, dict) and len(obj) > 1:
                 target = {**target, **{key: value for key, value in obj.items() if key != "$ref"}}
             obj = target
         return obj
 
-    def _owners(self, references: Iterable[str]) -> set[str]:
-        """Validate each complete pointer before deduplicating edges to the same component."""
-        owners: set[str] = set()
+    def _targets(self, references: Iterable[str]) -> set[str]:
+        """Validate each complete pointer and keep independently referenced subtrees distinct."""
+        targets: set[str] = set()
         for ref in references:
-            key, value = self._target(ref)
-            if value is None or key.startswith("#/components/examples/"):
+            pointer = unquote(ref)
+            if self.target(pointer) is None or pointer.startswith("#/components/examples/"):
                 self.warnings.add(f"Unresolved or external reference {ref!r}. No external documents were fetched.")
             else:
-                owners.add(key)
-        return owners
+                targets.add(pointer)
+        return targets
 
     def _index(self) -> None:
         edges = {
-            key: self._owners(_references(obj))
+            key: self._targets(_references(obj))
             for key, obj in self.components.items()
             if not key.startswith("#/components/examples/")
         }
         for operation, obj in self.operations.items():
             for role, references in _roots(obj):
-                pending = self._owners(references)
+                pending = self._targets(references)
                 visited: set[str] = set()
                 while pending:
                     key = pending.pop()
                     visited.add(key)
                     self.uses[key].setdefault(operation, set()).add(role)
+                    if key not in edges:
+                        edges[key] = self._targets(_references(self.target(key)))
                     pending.update(edges[key] - visited)

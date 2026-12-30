@@ -1,10 +1,10 @@
 """Combine component and operation changes into a reviewable, serializable report."""
 
 from collections import Counter, defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 
 from .changes import Change, Diff, highest
-from .contracts import ERROR_STATUS, Contract
+from .contracts import ERROR_STATUS, Contract, owner
 from .impact import BY_ROUTE, CATALOG, Review, mapping_warnings, route_key
 from .inputs import Object, Snapshot
 
@@ -56,54 +56,105 @@ def _status(name: str, before: Object, after: Object) -> str:
     return "changed"
 
 
-def _components(old: Contract, new: Contract, docs: list[str]) -> tuple[dict[str, Component], dict[str, dict[str, str]]]:
+@dataclass(slots=True)
+class _Affected:
+    """Component risks and roles reached through changed pointers only."""
+
+    risks: dict[str, str] = field(default_factory=dict)
+    roles: set[str] = field(default_factory=set)
+
+    def record(self, name: str, risk: str, roles: set[str]) -> None:
+        self.risks[name] = highest([self.risks.get(name, risk), risk])
+        self.roles.update(roles)
+
+
+def _component(old: Contract, new: Contract, pointer: str, roles: set[str], docs: list[str]) -> Component | None:
+    left, right = old.target(pointer), new.target(pointer)
+    if left is None:
+        return Component("added", "additive", [], [])
+    if right is None:
+        return Component("removed", "review", [], [])
+    diff = Diff(old, new, roles)
+    changes = list(diff.walk(left, right))
+    if changes:
+        return Component("changed", highest([c.risk for c in changes]), changes, [])
+    if diff.documentation_changed:
+        docs.append(pointer)
+    return None
+
+
+type Consumers = dict[str, dict[str, set[str]]]
+
+
+def _consumers(old: Contract, new: Contract) -> dict[str, Consumers]:
+    """Group by owner for reporting, retaining the exact target and role for each consumer."""
+    result: dict[str, Consumers] = defaultdict(dict)
+    for pointer in sorted(old.uses.keys() | new.uses.keys()):
+        previous, current = old.uses.get(pointer, {}), new.uses.get(pointer, {})
+        result[owner(pointer)][pointer] = {
+            op: previous.get(op, set()) | current.get(op, set()) for op in previous.keys() | current.keys()
+        }
+    return result
+
+
+def _propagate(
+    old: Contract, new: Contract, name: str, consumers: Consumers, affected: dict[str, _Affected], docs: list[str]
+) -> Component | None:
+    # Walk each distinct subtree and role set once. A shared definition can
+    # tighten a POST input while only changing the values a GET may return.
+    roles = {role for operations in consumers.values() for usage in operations.values() for role in usage}
+    component = _component(old, new, name, roles, docs)
+    if component is None and consumers.keys() <= {name}:
+        return None
+    cache = {(name, frozenset(roles)): component}
+    changed: set[str] = set()
+    for pointer, operations in consumers.items():
+        for op, usage in operations.items():
+            key = (pointer, frozenset(usage))
+            if key not in cache:
+                cache[key] = _component(old, new, pointer, usage, [])
+            if subject := cache[key]:
+                if component is None:
+                    # A positional reference can change when the owner merely reorders branches.
+                    prefix = pointer.removeprefix(name)
+                    component = replace(subject, changes=[replace(c, location=prefix + c.location) for c in subject.changes])
+                changed.add(op)
+                affected[op].record(name, subject.risk, usage)
+    if component:
+        component.operations = sorted(changed)
+    return component
+
+
+def _components(old: Contract, new: Contract, docs: list[str]) -> tuple[dict[str, Component], dict[str, _Affected]]:
     result: dict[str, Component] = {}
-    affected: dict[str, dict[str, str]] = defaultdict(dict)
+    affected: dict[str, _Affected] = defaultdict(_Affected)
+    consumers = _consumers(old, new)
     for name in sorted(old.components.keys() | new.components.keys()):
-        left, right = old.components.get(name), new.components.get(name)
         if name.startswith("#/components/examples/"):
-            if left != right:
+            if old.components.get(name) != new.components.get(name):
                 docs.append(name)
             continue
-        previous, current = old.uses.get(name, {}), new.uses.get(name, {})
-        roles = {op: previous.get(op, set()) | current.get(op, set()) for op in previous.keys() | current.keys()}
-        status = _status(name, old.components, new.components)
-        diff = Diff(old, new, set().union(*roles.values()))
-        changes = list(diff.walk(left, right)) if status == "changed" else []
-        if status == "changed" and not changes:
-            if diff.documentation_changed:
-                docs.append(name)
-            continue
-        risk = highest([c.risk for c in changes]) if changes else ("review" if status == "removed" else "additive")
-        result[name] = Component(status, risk, changes, sorted(roles))
-        # A shared schema can tighten POST inputs while only changing the set
-        # of values GET may return. Keep each operation's own risk in that case.
-        by_role = {frozenset(diff.roles): risk}
-        for op, usage in roles.items():
-            key = frozenset(usage)
-            if changes and key not in by_role:
-                by_role[key] = highest([c.risk for c in Diff(old, new, usage).walk(left, right)])
-            affected[op][name] = by_role.get(key, risk)
+        if component := _propagate(old, new, name, consumers.get(name, {}), affected, docs):
+            result[name] = component
     return result, affected
 
 
-def _error_only(name: str, changes: list[Change], components: dict[str, str], old: Contract, new: Contract) -> bool:
+def _error_only(changes: list[Change], roles: set[str]) -> bool:
     """Keep common error schema churn out of otherwise unchanged workflows."""
     for change in changes:
         prefix, _, code = change.location.removeprefix("/").partition("/")
         if prefix != "responses" or not ERROR_STATUS.fullmatch(code.partition("/")[0]):
             return False
-    return all(
-        (old.uses.get(key, {}).get(name, set()) | new.uses.get(key, {}).get(name, set())) == {"error"} for key in components
-    )
+    return roles <= {"error"}
 
 
-def _operations(old: Contract, new: Contract, affected: dict[str, dict[str, str]], docs: list[str]) -> dict[str, Operation]:
+def _operations(old: Contract, new: Contract, affected: dict[str, _Affected], docs: list[str]) -> dict[str, Operation]:
     result: dict[str, Operation] = {}
     for name in sorted(old.operations.keys() | new.operations.keys()):
         left, right = old.operations.get(name, {}), new.operations.get(name, {})
         status = _status(name, old.operations, new.operations)
-        components = affected.get(name, {})
+        dependencies = affected.get(name, _Affected())
+        components = dependencies.risks
         changes: list[Change] = []
         if status == "changed":
             diff = Diff(old, new, set())
@@ -115,7 +166,7 @@ def _operations(old: Contract, new: Contract, affected: dict[str, dict[str, str]
             risk = highest([*(c.risk for c in changes), *components.values()])
         else:
             risk = "breaking" if status == "removed" else "additive"
-        error_only = status == "changed" and _error_only(name, changes, components, old, new)
+        error_only = status == "changed" and _error_only(changes, dependencies.roles)
         result[name] = Operation(
             status,
             risk,

@@ -22,7 +22,7 @@ def _ref(name: str) -> Object:
     return {"$ref": _SCHEMA + name}
 
 
-def _json(schema: Object) -> Object:
+def _json(schema: object) -> Object:
     return {"content": {"application/json": {"schema": schema}}}
 
 
@@ -539,6 +539,185 @@ def test_invalid_nested_pointer_warns_even_with_visited_component(tmp_path: Path
     assert any("Item/properties/choice/oneOf/01" in warning for warning in warnings)
     for level in ("review", "breaking"):
         assert _gate(tmp_path, doc, doc, level) == 1
+
+
+@pytest.mark.parametrize("location", ["inline", "component", "items"])
+def test_boolean_request_schema_can_reject_every_input(location: str, tmp_path: Path) -> None:
+    """Boolean schemas are contracts, including at the root of a shared component."""
+    old, new = _doc(), _doc()
+    for doc, allowed in ((old, True), (new, False)):
+        schema: object = allowed
+        if location == "component":
+            doc["components"]["schemas"]["Allowed"] = allowed
+            schema = _ref("Allowed")
+            doc["paths"]["/pipelines"]["get"] = _get(_ref("Allowed"))
+        elif location == "items":
+            schema = {"type": "array", "items": allowed}
+        doc["paths"]["/pipelines"]["post"]["requestBody"] = _json(schema)
+    assert _diff(old, new).summary["priority_operations"] == [_WRITE]
+    assert _gate(tmp_path, old, new) == 1
+    assert _gate(tmp_path, new, old) == 0
+
+
+@pytest.mark.parametrize(
+    ("field", "initial", "stricter"),
+    [
+        ("minimum", -1, 0),
+        ("exclusiveMinimum", 1, 1.5),
+        ("maximum", 5, 4),
+        ("exclusiveMaximum", 0, -1),
+        ("minLength", 1, 3),
+        ("maxLength", 100, 10),
+        ("minItems", 1, 2),
+        ("maxItems", 10, 0),
+        ("minProperties", 1, 2),
+        ("maxProperties", 3, 2),
+        ("minContains", 1, 2),
+        ("maxContains", 2, 1),
+        ("exclusiveMinimum", False, True),
+        ("exclusiveMaximum", False, True),
+    ],
+)
+def test_tightened_request_bounds_only_break_writers(field: str, initial: object, stricter: object, tmp_path: Path) -> None:
+    """Both the first bound and a more restrictive value can invalidate a request."""
+    original, limited, tightened = _doc(), _doc(), _doc()
+    for doc, value in ((limited, initial), (tightened, stricter)):
+        doc["components"]["schemas"]["Item"]["properties"]["value"] = {field: value}
+    original["components"]["schemas"]["Item"]["properties"]["value"] = {}
+    for before in (original, limited):
+        assert _diff(before, tightened).summary["priority_operations"] == [_WRITE]
+        assert _gate(tmp_path, before, tightened) == 1
+        assert _gate(tmp_path, tightened, before) == 0
+
+
+def test_implicit_bounds_and_unconstrained_branches_do_not_break_requests(tmp_path: Path) -> None:
+    """Introducing an existing default or accepting all values adds no restriction."""
+    old, new = _doc(), _doc()
+    new["components"]["schemas"]["Item"].update(
+        {"minLength": 0, "minProperties": 0, "minItems": 0, "minContains": 1, "allOf": [True, {}, {"description": "help"}]}
+    )
+    assert _gate(tmp_path, old, new) == 0
+
+
+@pytest.mark.parametrize("existing", [False, True])
+@pytest.mark.parametrize("constraint", [{"required": ["id"]}, _ref("Function"), False])
+def test_new_request_all_of_conjunct(tmp_path: Path, constraint: object, *, existing: bool) -> None:
+    """A new allOf constraint matters even when it is the first branch or a reference."""
+    old = _doc()
+    if existing:
+        old["components"]["schemas"]["Item"]["allOf"] = [_ref("Page")]
+    new = deepcopy(old)
+    new["components"]["schemas"]["Item"].setdefault("allOf", []).append(constraint)
+    assert _diff(old, new).summary["priority_operations"] == [_WRITE]
+    assert _gate(tmp_path, old, new) == 1
+    assert _gate(tmp_path, new, old) == 0
+
+
+@pytest.mark.parametrize("name", ["description", "enum", "required", "x/a~b"])
+def test_dependent_required_uses_literal_names_and_unordered_sets(tmp_path: Path, name: str) -> None:
+    """Property dependencies are not documentation or keywords, even inside alternatives."""
+    old = _doc()
+    old["components"]["schemas"]["Item"]["oneOf"] = [{"dependentRequired": {name: ["a", "b"]}}, {"type": "string"}]
+    new = deepcopy(old)
+    branches = new["components"]["schemas"]["Item"]["oneOf"]
+    dependencies = branches[0]["dependentRequired"][name]
+    dependencies.reverse()
+    branches.reverse()
+    assert _gate(tmp_path, old, new, "review") == 0
+    dependencies.append("c")
+    report = _diff(old, new)
+    [change] = report.components[_SCHEMA + "Item"].changes
+    assert "/dependentRequired/" in change.location
+    assert change.after == '"c"'
+    assert report.summary["priority_operations"] == [_WRITE]
+    assert _gate(tmp_path, old, new, "review") == 1
+    # Removing the dependency instead weakens the guarantee for readers.
+    assert _diff(new, old).summary["priority_operations"] == [_PIPELINE]
+
+
+def test_reference_fragment_limits_changes_and_reachable_dependencies(tmp_path: Path) -> None:
+    """Neither sibling fields nor their dependencies belong to a property reference."""
+    old = _doc()
+    old["components"]["schemas"].update(
+        {
+            "Options": {"properties": {"a/b~c d": {"type": "string"}, "unused": _ref("Other")}},
+            "Other": {"type": "integer"},
+        }
+    )
+    old["paths"]["/pipelines"]["post"]["requestBody"] = _json(_ref("Options/properties/a~1b~0c%20d"))
+    old["paths"]["/pipelines"]["get"] = _get(_ref("Options"))
+    new = deepcopy(old)
+    del new["components"]["schemas"]["Options"]["properties"]["unused"]
+    new["components"]["schemas"]["Other"]["type"] = "string"
+    report = _diff(old, new)
+    assert not report.warnings
+    assert set(report.operations) == {_PIPELINE}
+    assert report.components[_SCHEMA + "Options"].operations == [_PIPELINE]
+    assert report.components[_SCHEMA + "Other"].operations == [_PIPELINE]
+    for doc in (old, new):
+        del doc["paths"]["/pipelines"]["get"]
+    assert _gate(tmp_path, old, new, "review") == 0
+    new["components"]["schemas"]["Options"]["properties"]["a/b~c d"]["type"] = "integer"
+    assert _gate(tmp_path, old, new) == 1
+
+
+def test_reference_to_a_branch_index_is_positional_even_if_the_union_is_unchanged(tmp_path: Path) -> None:
+    """Reordering alternatives only changes the operation that references an array position."""
+    old = _doc()
+    old["components"]["schemas"]["Options"] = {"anyOf": [{"type": "string"}, {"type": "integer"}]}
+    old["paths"]["/pipelines"]["post"]["requestBody"] = _json(_ref("Options/anyOf/0"))
+    old["paths"]["/pipelines"]["get"] = _get(_ref("Options"))
+    new = deepcopy(old)
+    new["components"]["schemas"]["Options"]["anyOf"].reverse()
+    report = _diff(old, new)
+    assert set(report.operations) == {_WRITE}
+    [change] = report.components[_SCHEMA + "Options"].changes
+    assert change.location == "/anyOf/0/type"
+    assert _gate(tmp_path, old, new) == 1
+
+
+def test_fragment_risk_excludes_sibling_breaks_and_follows_recursive_refs(tmp_path: Path) -> None:
+    """A changed sibling must not raise a fragment's own risk or pull in other references."""
+    old = _doc()
+    ref = _ref("Options/oneOf/0")
+    old["components"]["schemas"].update(
+        {
+            "Options": {
+                "oneOf": [{"properties": {"mode": {"enum": ["a"]}, "self": ref, "nested": _ref("Nested")}}, {"type": "string"}]
+            },
+            "Nested": {"type": "integer"},
+        }
+    )
+    old["paths"]["/pipelines"]["post"]["requestBody"] = _json(ref)
+    new = deepcopy(old)
+    options = new["components"]["schemas"]["Options"]["oneOf"]
+    options[0]["properties"]["mode"]["enum"].append("b")
+    options[1]["type"] = "integer"
+    assert _diff(old, new).operations[_WRITE].risk == "review"
+    assert _gate(tmp_path, old, new) == 0
+    new["components"]["schemas"]["Nested"]["type"] = "string"
+    assert _diff(old, new).operations[_WRITE].components[_SCHEMA + "Nested"] == "breaking"
+    assert _gate(tmp_path, old, new) == 1
+
+
+@pytest.mark.parametrize("keyword", ["oneOf", "anyOf"])
+@pytest.mark.parametrize("tagged", [False, True])
+def test_edited_inline_alternatives_match_after_reordering(keyword: str, tmp_path: Path, *, tagged: bool) -> None:
+    """Pair different types or same-type tagged objects before comparing expanded enums."""
+    old, new = _doc(), _doc()
+    for doc, count in ((old, 1), (new, 2)):
+        branches = []
+        for kind, values in (("string", ["a", "b"]), ("integer", [1, 2])):
+            value = {"type": kind, "enum": values[:count]}
+            branches.append({"type": "object", "properties": {"kind": {"const": kind}, "value": value}} if tagged else value)
+        if doc is new:
+            branches.reverse()
+        doc["paths"]["/pipelines"]["post"]["requestBody"] = _json({keyword: branches})
+    report = _diff(old, new)
+    assert report.operations[_WRITE].risk == "review"
+    assert {c.reason for c in report.operations[_WRITE].changes} == {"enum changed"}
+    assert _gate(tmp_path, old, new) == 0
+    assert _gate(tmp_path, new, old) == 1
 
 
 def _commit(repo: Path, message: str) -> str:
