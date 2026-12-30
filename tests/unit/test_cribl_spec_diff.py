@@ -76,7 +76,8 @@ def _gate(tmp_path: Path, before: Object, after: Object, level: str = "breaking"
     old, new = tmp_path / "before.json", tmp_path / "after.json"
     old.write_bytes(_snapshot(before).data)
     new.write_bytes(_snapshot(after).data)
-    return main(["--files", str(old), str(new), "--markdown", str(tmp_path / "report.md"), "--fail-on", level])
+    outputs = ["--markdown", str(tmp_path / "report.md"), "--json", str(tmp_path / "report.json")]
+    return main(["--files", str(old), str(new), *outputs, "--fail-on", level])
 
 
 def test_review_map_tracks_the_checked_out_server() -> None:
@@ -736,6 +737,99 @@ def test_edited_inline_alternatives_match_after_reordering(keyword: str, tmp_pat
     assert {c.reason for c in report.operations[_WRITE].changes} == {"enum changed"}
     assert _gate(tmp_path, old, new) == 0
     assert _gate(tmp_path, new, old) == 1
+
+
+@pytest.mark.parametrize(
+    ("keyword", "branches", "breaking"),
+    [
+        ("anyOf", [{"type": "string"}], True),
+        ("oneOf", [{"type": "string"}], True),
+        ("anyOf", [False, {"type": "integer"}], True),
+        ("anyOf", [{}, {"type": "string"}], False),
+        ("anyOf", [_ref("Any"), {"type": "integer"}], False),
+        ("oneOf", [True], False),
+        ("oneOf", [False, {"description": "unconstrained"}], False),
+        ("oneOf", [_ref("Any"), _ref("Never")], False),
+        ("oneOf", [True, {"type": "string"}], True),
+        ("oneOf", [{}, {}], True),
+        ("allOf", [_ref("Any"), {"default": 1}], False),
+    ],
+)
+def test_first_alternatives_respect_unconstrained_branches(
+    keyword: str, branches: list[object], tmp_path: Path, *, breaking: bool
+) -> None:
+    """A catch-all satisfies anyOf while oneOf must match exactly once."""
+    old = _doc()
+    old["components"]["schemas"].update({"Any": True, "Never": False, "Value": {}})
+    old["paths"]["/pipelines"]["post"]["requestBody"] = _json(_ref("Value"))
+    old["paths"]["/pipelines"]["get"] = _get(_ref("Value"))
+    new = deepcopy(old)
+    new["components"]["schemas"]["Value"][keyword] = branches
+    report = _diff(old, new)
+    assert report.summary["priority_operations"] == ([_WRITE] if breaking else [])
+    assert report.operations[_PIPELINE].risk == "review"
+    assert _gate(tmp_path, old, new) == int(breaking)
+    assert _gate(tmp_path, new, old) == 0
+
+
+@pytest.mark.parametrize("keyword", ["allOf", "anyOf", "oneOf"])
+@pytest.mark.parametrize("disabled", [False, _ref("Never")])
+def test_disabling_request_branch_breaks_writers(keyword: str, disabled: object, tmp_path: Path) -> None:
+    """A branch that previously accepted values can become an always-false schema."""
+    old = _doc()
+    old["components"]["schemas"]["Never"] = False
+    old["paths"]["/pipelines"]["post"]["requestBody"] = _json({keyword: [{"type": "string"}]})
+    new = deepcopy(old)
+    new["paths"]["/pipelines"]["post"]["requestBody"] = _json({keyword: [disabled]})
+    assert _diff(old, new).summary["priority_operations"] == [_WRITE]
+    assert _gate(tmp_path, old, new) == 1
+    assert _gate(tmp_path, new, old) == 0
+
+
+@pytest.mark.parametrize("via_alias", [True, False])
+def test_boolean_reference_siblings_and_false_target(tmp_path: Path, *, via_alias: bool) -> None:
+    """A true target leaves sibling constraints intact. A false target rejects everything."""
+    old = _doc()
+    old["components"]["schemas"].update({"Any": True, "Alias": _ref("Any"), "Never": False})
+    old["paths"]["/pipelines"]["post"]["requestBody"] = _json({})
+    new = deepcopy(old)
+    schema = {**_ref("Alias" if via_alias else "Any"), "type": "string"}
+    new["paths"]["/pipelines"]["post"]["requestBody"] = _json(schema)
+    assert any(c.location.endswith("/schema/type") for c in _diff(old, new).operations[_WRITE].changes)
+    assert _gate(tmp_path, old, new) == 1
+    rejected = deepcopy(old)
+    rejected["paths"]["/pipelines"]["post"]["requestBody"] = _json({**_ref("Never"), "description": "never valid"})
+    assert _gate(tmp_path, old, rejected) == 1
+
+
+@pytest.mark.parametrize("owner_edit", [False, True])
+def test_report_merges_all_referenced_positions_and_keeps_highest_risk(tmp_path: Path, *, owner_edit: bool) -> None:
+    """An expanding enum and a narrowing enum can trade positions in the same union."""
+    old = _doc()
+    old["components"]["schemas"]["Options"] = {"anyOf": [{"enum": ["a"]}, {"enum": ["a", "b"]}]}
+    old["paths"]["/pipelines"]["post"]["requestBody"] = _json(
+        {"properties": {"first": _ref("Options/anyOf/0"), "second": _ref("Options/anyOf/1")}}
+    )
+    old["paths"]["/pipelines"]["get"] = _get(_ref("Options/anyOf/1"))
+    new = deepcopy(old)
+    options = new["components"]["schemas"]["Options"]
+    options["anyOf"].reverse()
+    if owner_edit:
+        options["default"] = "a"
+    assert _gate(tmp_path, old, new) == 1
+    md = (tmp_path / "report.md").read_text()
+    report = json.loads((tmp_path / "report.json").read_bytes())["reports"][0]
+    component = report["components"][_SCHEMA + "Options"]
+    assert component["risk"] == "breaking"
+    assert report["operations"][_PIPELINE]["risk"] == "review"
+    assert report["operations"][_WRITE]["risk"] == "breaking"
+    expected = {"/anyOf/0/enum": "review", "/anyOf/1/enum": "breaking"}
+    if owner_edit:
+        expected["/default"] = "review"
+    assert len(component["changes"]) == len(expected)
+    assert {c["location"]: c["risk"] for c in component["changes"]} == expected
+    for location in expected:
+        assert md.count(f"`{location}`") == 1
 
 
 def _commit(repo: Path, message: str) -> str:

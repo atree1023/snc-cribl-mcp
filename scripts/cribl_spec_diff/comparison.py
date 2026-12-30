@@ -3,7 +3,7 @@
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field, replace
 
-from .changes import Change, Diff, highest
+from .changes import RANK, Change, Diff, highest
 from .contracts import ERROR_STATUS, Contract, owner
 from .impact import BY_ROUTE, CATALOG, Review, mapping_warnings, route_key
 from .inputs import Object, Snapshot
@@ -77,6 +77,12 @@ def _component(old: Contract, new: Contract, pointer: str, roles: set[str], docs
     diff = Diff(old, new, roles)
     changes = list(diff.walk(left, right))
     if changes:
+        prefix = pointer.removeprefix(owner(pointer))
+        if prefix:
+            # A scalar compared at the root uses a synthetic /schema location.
+            # For a fragment the pointer itself already names that schema.
+            scalar = isinstance(left, bool) or isinstance(right, bool)
+            changes = [replace(c, location=prefix if scalar else prefix + c.location) for c in changes]
         return Component("changed", highest([c.risk for c in changes]), changes, [])
     if diff.documentation_changed:
         docs.append(pointer)
@@ -84,6 +90,7 @@ def _component(old: Contract, new: Contract, pointer: str, roles: set[str], docs
 
 
 type Consumers = dict[str, dict[str, set[str]]]
+type Comparisons = dict[tuple[str, frozenset[str]], Component | None]
 
 
 def _consumers(old: Contract, new: Contract) -> dict[str, Consumers]:
@@ -92,9 +99,27 @@ def _consumers(old: Contract, new: Contract) -> dict[str, Consumers]:
     for pointer in sorted(old.uses.keys() | new.uses.keys()):
         previous, current = old.uses.get(pointer, {}), new.uses.get(pointer, {})
         result[owner(pointer)][pointer] = {
-            op: previous.get(op, set()) | current.get(op, set()) for op in previous.keys() | current.keys()
+            op: previous.get(op, set()) | current.get(op, set()) for op in sorted(previous.keys() | current.keys())
         }
     return result
+
+
+def _merge_fragments(root: Component | None, comparisons: Comparisons) -> Component | None:
+    """Combine positional changes with the owner's edits, keeping the strongest signal per edit."""
+    if root and root.status != "changed":
+        return root
+    edits: dict[tuple[str, str | None, str | None], Change] = {}
+    for subject in comparisons.values():
+        if subject is None:
+            continue
+        for change in subject.changes:
+            identity = (change.location, change.before, change.after)
+            previous = edits.get(identity)
+            if previous is None or RANK[change.risk] < RANK[previous.risk]:
+                edits[identity] = change
+    if not edits:
+        return root
+    return Component("changed", highest([change.risk for change in edits.values()]), list(edits.values()), [])
 
 
 def _propagate(
@@ -102,11 +127,11 @@ def _propagate(
 ) -> Component | None:
     # Walk each distinct subtree and role set once. A shared definition can
     # tighten a POST input while only changing the values a GET may return.
-    roles = {role for operations in consumers.values() for usage in operations.values() for role in usage}
+    roles = {role for usage in consumers.get(name, {}).values() for role in usage}
     component = _component(old, new, name, roles, docs)
     if component is None and consumers.keys() <= {name}:
         return None
-    cache = {(name, frozenset(roles)): component}
+    cache: Comparisons = {(name, frozenset(roles)): component}
     changed: set[str] = set()
     for pointer, operations in consumers.items():
         for op, usage in operations.items():
@@ -114,12 +139,10 @@ def _propagate(
             if key not in cache:
                 cache[key] = _component(old, new, pointer, usage, [])
             if subject := cache[key]:
-                if component is None:
-                    # A positional reference can change when the owner merely reorders branches.
-                    prefix = pointer.removeprefix(name)
-                    component = replace(subject, changes=[replace(c, location=prefix + c.location) for c in subject.changes])
                 changed.add(op)
                 affected[op].record(name, subject.risk, usage)
+    if consumers.keys() - {name}:
+        component = _merge_fragments(component, cache)
     if component:
         component.operations = sorted(changed)
     return component
@@ -134,8 +157,11 @@ def _components(old: Contract, new: Contract, docs: list[str]) -> tuple[dict[str
             if old.components.get(name) != new.components.get(name):
                 docs.append(name)
             continue
-        if component := _propagate(old, new, name, consumers.get(name, {}), affected, docs):
+        notes: list[str] = []
+        if component := _propagate(old, new, name, consumers.get(name, {}), affected, notes):
             result[name] = component
+        else:
+            docs.extend(notes)
     return result, affected
 
 

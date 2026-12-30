@@ -196,6 +196,10 @@ class Contract:
                 return None
             seen.add(ref)
             target = self.target(unquote(ref))
+            # A true schema accepts everything, so its siblings supply the
+            # entire constraint. A false schema stays unsatisfiable.
+            if target is True and len(obj) > 1:
+                target = {}
             if isinstance(target, dict) and len(obj) > 1:
                 target = {**target, **{key: value for key, value in obj.items() if key != "$ref"}}
             obj = target

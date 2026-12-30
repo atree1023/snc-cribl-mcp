@@ -13,6 +13,7 @@ RANK = {"breaking": 0, "review": 1, "additive": 2}
 _DOCS = frozenset(
     {"description", "summary", "example", "examples", "title", "externalDocs", "tags", "x-speakeasy-enum-descriptions"}
 )
+_ANNOTATIONS = _DOCS | {"$comment", "$defs", "$id", "$schema", "default", "deprecated", "readOnly", "writeOnly", "xml"}
 _SET_FIELDS = frozenset({"enum", "required", "type", "security", "x-cribl-api-context"})
 _COMPOSITION = frozenset({"anyOf", "oneOf", "allOf"})
 _LOWER_BOUNDS = frozenset({"minimum", "exclusiveMinimum", "minLength", "minItems", "minProperties", "minContains"})
@@ -104,16 +105,29 @@ def _tighter_bound(key: str, old: object, new: object) -> bool:
 
 
 def _constrains(value: object) -> bool:
-    return value is False or (isinstance(value, dict) and bool(value.keys() - _DOCS))
+    """Recognize Boolean and annotation-only schemas without attempting general schema equivalence."""
+    return value is False or (isinstance(value, dict) and any(not key.startswith("x-") for key in value.keys() - _ANNOTATIONS))
+
+
+def _restricts_composition(keyword: str, branches: list[object]) -> bool:
+    """A catch-all satisfies anyOf. For oneOf it must be the only possible match."""
+    if keyword == "allOf":
+        return any(map(_constrains, branches))
+    if keyword == "anyOf":
+        return all(map(_constrains, branches))
+    possible = [branch for branch in branches if branch is not False]
+    return len(possible) != 1 or _constrains(possible[0])
 
 
 def _request_constraint(key: str, old: object, new: object) -> str | None:
     if key in _SCHEMA_FIELDS and new is False:
         return "request schema rejects every value"
+    if key in _SCHEMA_FIELDS and old is True and _constrains(new):
+        return "request schema restricted"
     if key in _BOUNDS and _tighter_bound(key, old, new):
         return f"request {key} tightened"
-    if key == "allOf" and old is _MISSING and isinstance(new, list) and any(map(_constrains, new)):
-        return "request allOf constraint added"
+    if key in _COMPOSITION and old is _MISSING and isinstance(new, list) and _restricts_composition(key, new):
+        return f"request {key} constraint added"
     return None
 
 
@@ -135,33 +149,41 @@ def _field_risk(key: str, old: object, new: object, roles: set[str]) -> tuple[st
     return "review", reason
 
 
-def _schema_member_risk(parent: str, old: object, new: object, roles: set[str]) -> tuple[str, str]:
-    if parent == "properties":
-        if new is _MISSING:
-            return "breaking", "field removed"
-        if old is _MISSING:
-            return "additive", "field added"
-        return "breaking", "field schema changed"
-    if parent == "allOf" and "request" in roles and _constrains(new) and (old is _MISSING or old is True):
-        return "breaking", "request allOf constraint added"
-    if parent != "allOf" and new is _MISSING and "request" in roles:
-        return "breaking", "accepted schema branch removed"
+def _property_risk(old: object, new: object) -> tuple[str, str]:
+    if new is _MISSING:
+        return "breaking", "field removed"
+    if old is _MISSING:
+        return "additive", "field added"
+    return "breaking", "field schema changed"
+
+
+def _branch_risk(parent: str, old: object, new: object, roles: set[str]) -> tuple[str, str]:
+    if "request" in roles:
+        if old is not _MISSING and new is False:
+            return "breaking", "request schema branch disabled"
+        if parent == "allOf" and old is _MISSING and _constrains(new):
+            return "breaking", "request allOf constraint added"
+        if old is True and _constrains(new):
+            return "breaking", "request schema branch restricted"
+        if parent != "allOf" and new is _MISSING and old is not False:
+            return "breaking", "accepted schema branch removed"
     return "review", f"{parent} branch changed"
 
 
 def _risk(key: str, container: str, old: object, new: object, roles: set[str]) -> tuple[str, str]:
     """Only actual map members and alternatives inherit their container's semantics."""
-    if container == "dependentRequired":
-        return _constraint("required", old, new, roles)
     if container == "responses":
         return _response_risk(key, new)
-    if container == "properties" or container in _COMPOSITION:
-        return _schema_member_risk(container, old, new, roles)
+    if container == "properties":
+        return _property_risk(old, new)
+    if container in _COMPOSITION:
+        return _branch_risk(container, old, new, roles)
     if container in {"content", "headers"} and new is _MISSING:
         return "breaking", "media type or header removed"
     if container == "parameters" or (not container and key == "requestBody"):
         return _input_risk(old, new)
-    return _field_risk(key, old, new, roles)
+    # Each dependency set has required-field semantics regardless of its trigger name.
+    return _field_risk("required" if container == "dependentRequired" else key, old, new, roles)
 
 
 def _response_risk(code: str, new: object) -> tuple[str, str]:
@@ -266,7 +288,10 @@ class Diff:
         elif path[0] == "responses":
             roles = {"response"}
         literal = not container and path[-1] in {"default", "const", "enum"}
-        definition = new if literal else self.after.definition(new)
+        if not container and path[-1] in _COMPOSITION and isinstance(new, list):
+            definition = [self.after.definition(branch) for branch in new]
+        else:
+            definition = new if literal else self.after.definition(new)
         risk, reason = signal or _risk(path[-1], container, old, definition, roles)
         return Change(
             "/" + "/".join(map(escape, path)),
@@ -292,7 +317,9 @@ class Diff:
         right = self.after.definition(new)
         signal = ("review", "schema reference changed")
         is_request = "request" in self.roles or (path and path[0] in {"requestBody", "parameters"})
-        if isinstance(left, dict) and isinstance(right, dict) and "enum" in right:
+        if is_request and right is False and left is not False:
+            signal = ("breaking", "request schema rejects every value")
+        elif isinstance(left, dict) and isinstance(right, dict) and "enum" in right:
             removed = set(map(_canonical, left.get("enum", []))) - set(map(_canonical, right["enum"]))
             if is_request and ("enum" not in left or removed):
                 signal = ("breaking", "schema change restricts accepted values")
