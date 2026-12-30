@@ -1,0 +1,586 @@
+"""Offline contract and command-line tests for the Cribl API change review."""
+
+import json
+from copy import deepcopy
+from pathlib import Path
+
+import pytest
+from scripts.cribl_spec_diff.__main__ import main
+from scripts.cribl_spec_diff.comparison import Report, compare
+from scripts.cribl_spec_diff.impact import BY_ROUTE, CATALOG, mapping_warnings, route_key
+from scripts.cribl_spec_diff.inputs import Object, Snapshot, git, revision
+from scripts.cribl_spec_diff.markdown import markdown
+
+from snc_cribl_mcp.operations import packs, resource_actions
+
+_SCHEMA = "#/components/schemas/"
+_PIPELINE = "GET /pipelines"
+_WRITE = "POST /pipelines"
+
+
+def _ref(name: str) -> Object:
+    return {"$ref": _SCHEMA + name}
+
+
+def _json(schema: Object) -> Object:
+    return {"content": {"application/json": {"schema": schema}}}
+
+
+def _get(schema: Object) -> Object:
+    return {"responses": {"200": {"description": "Success", **_json(schema)}}}
+
+
+def _doc() -> Object:
+    return {
+        "openapi": "3.1.0",
+        "info": {"version": "4.test", "title": "Cribl"},
+        "paths": {
+            "/pipelines": {
+                "get": _get(_ref("Page")),
+                "post": {"requestBody": _json(_ref("Item")), "responses": {"201": {"description": "Created"}}},
+            },
+            "/health": {"get": _get({"type": "object"})},
+        },
+        "components": {
+            "schemas": {
+                "Page": {
+                    "type": "object",
+                    "properties": {"count": {"type": "integer"}, "items": {"type": "array", "items": _ref("Item")}},
+                },
+                "Item": {
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "string"},
+                        "conf": _ref("Function"),
+                        "children": {"type": "array", "items": _ref("Item")},
+                    },
+                    "required": ["conf", "id"],
+                },
+                "Function": {"type": "object", "properties": {"description": {"type": "string"}, "mode": {"enum": ["a", "b"]}}},
+            }
+        },
+    }
+
+
+def _snapshot(doc: Object) -> Snapshot:
+    return Snapshot("test.yml", json.dumps(doc).encode())
+
+
+def _diff(before: Object, after: Object) -> Report:
+    return compare(_snapshot(before), _snapshot(after))
+
+
+def test_review_map_tracks_the_checked_out_server() -> None:
+    """Registration changes and missing sources or suggested tests must surface."""
+    assert mapping_warnings() == []
+    assert len(BY_ROUTE) == len(CATALOG)
+    assert "get_config_deployment_job" not in CATALOG["POST /auth/login"].tools
+    assert "list_sources" not in CATALOG["PATCH /system/inputs/{id}"].tools
+    assert "list_sources" in CATALOG["GET /lib/jobs"].tools
+    assert "create_edge_fleet" in CATALOG["POST /products/{product}/groups"].tools
+    assert "commit_and_deploy_manifest" in CATALOG["POST /version/commit"].tools
+    assert "GET /system/info" in CATALOG
+    assert "push_config_git" not in CATALOG["GET /version"].tools
+
+
+def test_review_map_matches_config_and_pack_routes() -> None:
+    """A change in the server's HTTP resource registry should force a mapping review."""
+    templates = {
+        "list": "GET /{path}",
+        "get": "GET /{path}/{{id}}",
+        "create": "POST /{path}",
+        "update": "PATCH /{path}/{{id}}",
+        "append": "POST /{path}/{{id}}/append",
+    }
+    for resource in resource_actions.RESOURCE_SPECS.values():
+        if resource.transport == "http":
+            for action in resource.supported_actions:
+                route = templates[action].format(path=resource.endpoint_path)
+                assert CATALOG[route].transport == "direct HTTP"
+    for endpoint in (packs._KNOWLEDGE_ENDPOINTS | packs._SETTINGS_ENDPOINTS).values():
+        for suffix in ("", "/{id}"):
+            review = CATALOG[f"GET /p/{{pack}}/{endpoint}{suffix}"]
+            assert review.tools == ["get_pack"]
+            assert review.transport == "direct HTTP"
+
+
+@pytest.mark.parametrize(
+    ("operation", "tool", "transport"),
+    [
+        ("GET /system/inputs", "list_sources", "direct HTTP"),
+        ("GET /p/{packId}/system/inputs", "get_pack", "SDK"),
+        ("GET /p/{pack}/pipelines/{pipeline}", "get_pack", "direct HTTP"),
+        ("PATCH /routes/{routeId}", "copy_resource_config", "direct HTTP"),
+        ("GET /system/lookups/{id}/content", "replicate_config_manifest", "direct HTTP"),
+        ("GET /lib/vars", "list_variables", "direct HTTP"),
+        ("POST /fleet-mappings", "replicate_fleet_mapping_ruleset", "direct HTTP"),
+        ("GET /version/status", "get_manifest_git_status", "SDK"),
+        ("PATCH /system/settings/conf", "replicate_system_settings", "direct HTTP"),
+        ("GET /products/{product}/workers", "get_leader_overview", "SDK"),
+    ],
+)
+def test_endpoint_ownership(operation: str, tool: str, transport: str) -> None:
+    """Distinguish scoped Pack and group traffic and normalize template names."""
+    review = BY_ROUTE[route_key(operation)]
+    assert tool in review.tools
+    assert review.transport == transport
+
+
+def test_transitive_dependencies_cycles_and_field_named_description() -> None:
+    """Report the field once and link to its real consumers, including shared Pack data."""
+    old = _doc()
+    old["paths"]["/p/{pack}/pipelines"] = {"get": _get(_ref("Page"))}
+    new = deepcopy(old)
+    del new["components"]["schemas"]["Function"]["properties"]["description"]
+    report = _diff(old, new)
+    key = _SCHEMA + "Function"
+    assert list(report.components) == [key]
+    assert report.components[key].changes[0].location == "/properties/description"
+    assert set(report.operations) == {_PIPELINE, _WRITE, "GET /p/{pack}/pipelines"}
+    assert report.operations[_PIPELINE].components == {key: "breaking"}
+    assert {"list_pipelines", "get_pack", "copy_resource_config"} <= set(report.summary["tools"])
+    assert "tests/unit/test_pipeline_api.py" in report.summary["tests"]
+    assert "list_sources" not in report.summary["tools"]
+    assert not report.warnings
+
+
+def test_enum_and_required_direction() -> None:
+    """A tighter input can be a weaker signal for a reader of the same component."""
+    old = _doc()
+    new = deepcopy(old)
+    schema = new["components"]["schemas"]["Function"]
+    schema["properties"]["mode"]["enum"].remove("a")
+    schema["required"] = ["mode"]
+    report = _diff(old, new)
+    assert report.operations[_WRITE].risk == "breaking"
+    assert report.operations[_PIPELINE].risk == "review"
+    assert report.summary["priority_operations"] == [_WRITE]
+    assert report.summary["mapped_by_risk"] == {"breaking": 1, "review": 1}
+    assert "tests/unit/test_pipeline_api.py" in report.summary["priority_tests"]
+    changes = report.components[_SCHEMA + "Function"].changes
+    assert {c.reason for c in changes} == {"new required input", "request enum narrowed"}
+    assert changes[0].before == '"a"'
+    reverse = _diff(new, old)
+    assert reverse.operations[_PIPELINE].risk == "breaking"
+    assert reverse.operations[_WRITE].risk != "breaking"
+
+
+def test_numeric_enum_extension_is_not_narrowing() -> None:
+    """Numeric enum changes observed in Cribl follow the same rules as strings."""
+    old = _doc()
+    old["components"]["schemas"]["Function"]["properties"]["mode"]["enum"] = [1, 2]
+    new = deepcopy(old)
+    new["components"]["schemas"]["Function"]["properties"]["mode"]["enum"].append(3)
+    report = _diff(old, new)
+    assert report.operations[_WRITE].risk != "breaking"
+    assert report.operations[_PIPELINE].risk == "review"
+
+
+def test_parameter_merging_order_and_component_references() -> None:
+    """Only inherited inputs affect operations without overrides."""
+    old = _doc()
+    param = {"in": "query", "name": "limit", "schema": {"type": "integer"}}
+    old["components"]["parameters"] = {"Limit": param}
+    item = old["paths"]["/pipelines"]
+    item["parameters"] = [{"$ref": "#/components/parameters/Limit"}]
+    item["post"]["parameters"] = [deepcopy(param)]
+    new = deepcopy(old)
+    new["components"]["parameters"]["Limit"]["required"] = True
+    report = _diff(old, new)
+    assert list(report.operations) == [_PIPELINE]
+    assert report.operations[_PIPELINE].risk == "breaking"
+    removed = _diff(old, {**old, "paths": {"/pipelines": {"get": item["get"]}}})
+    assert removed.operations[_PIPELINE].changes[0].location == "/parameters/query:limit"
+    assert removed.operations[_PIPELINE].risk == "breaking"
+
+
+def test_changing_response_envelope_and_status() -> None:
+    """Counted to direct responses and HTTP code changes both reach the review."""
+    old = _doc()
+    new = deepcopy(old)
+    new["paths"]["/pipelines"]["get"] = _get(_ref("Item"))
+    new["paths"]["/pipelines"]["post"]["responses"] = {"204": {"description": "No body"}}
+    report = _diff(old, new)
+    assert report.operations[_PIPELINE].risk == "breaking"
+    assert report.operations[_WRITE].risk == "breaking"
+    assert {c.location for c in report.operations[_WRITE].changes} == {"/responses/201", "/responses/204"}
+    assert "/responses/200/content/application~1json/schema/$ref" in markdown([report], 0)
+
+
+def test_normalized_order_and_documentation_only() -> None:
+    """Order, examples and prose edits should not trigger a contract check."""
+    old = _doc()
+    op = old["paths"]["/pipelines"]["get"]
+    op["parameters"] = [{"in": "query", "name": name} for name in ("offset", "limit")]
+    old["components"]["schemas"]["Alternative"] = {"oneOf": [_ref("Item"), _ref("Function")]}
+    new = deepcopy(old)
+    new["paths"]["/pipelines"]["get"]["parameters"].reverse()
+    new["components"]["schemas"]["Item"]["required"].reverse()
+    new["components"]["schemas"]["Function"]["properties"]["mode"]["enum"].reverse()
+    new["components"]["schemas"]["Alternative"]["oneOf"].reverse()
+    new["paths"]["/health"]["get"]["summary"] = "Changed"
+    new["components"]["examples"] = {"BigExample": {"value": "raw-example-value"}}
+    new["info"]["version"] = "4.next"
+    report = _diff(old, new)
+    assert not report.operations
+    assert not report.components
+    assert report.documentation_only == ["#/components/examples/BigExample", "GET /health"]
+    assert "raw-example-value" not in markdown([report], 0)
+    assert report.after["version"] == "4.next"
+
+
+def test_security_inheritance_and_generated_sdk_contracts() -> None:
+    """A scheme change reaches secured methods and leaves explicit public health alone."""
+    old = _doc()
+    old["components"]["securitySchemes"] = {"bearerAuth": {"type": "http", "scheme": "bearer"}}
+    old["security"] = [{"bearerAuth": []}]
+    old["paths"]["/health"]["get"]["security"] = []
+    new = deepcopy(old)
+    new["components"]["securitySchemes"]["bearerAuth"]["scheme"] = "basic"
+    new["paths"]["/pipelines"]["get"].update(
+        {"operationId": "getAll", "x-speakeasy-pagination": {"type": "offsetLimit"}, "x-cribl-api-context": ["group"]}
+    )
+    report = _diff(old, new)
+    assert set(report.operations) == {_PIPELINE, _WRITE}
+    assert report.operations[_WRITE].components == {"#/components/securitySchemes/bearerAuth": "review"}
+    assert len(report.operations[_PIPELINE].changes) == 3
+
+
+def test_change_in_escaped_discriminator_target() -> None:
+    """Discriminator-only references and escaped JSON pointers link back to endpoints."""
+    old = _doc()
+    old["components"]["schemas"]["a/b~c"] = {"type": "string"}
+    old["components"]["schemas"]["Item"]["discriminator"] = {"propertyName": "kind", "mapping": {"test": _SCHEMA + "a~1b~0c"}}
+    new = deepcopy(old)
+    new["components"]["schemas"]["a/b~c"]["type"] = "integer"
+    report = _diff(old, new)
+    assert set(report.operations) == {_PIPELINE, _WRITE}
+    assert not report.warnings
+
+
+def test_method_change_and_uncharted_route() -> None:
+    """A deploy method move should flag the active caller without hiding unknown APIs."""
+    path = "/products/{product}/groups/{id}/deploy"
+    old = _doc()
+    old["paths"][path] = {"patch": _get({})}
+    new = deepcopy(old)
+    new["paths"][path] = {"post": _get({})}
+    new["paths"]["/other"] = {"get": _get({})}
+    report = _diff(old, new)
+    moved = report.operations["PATCH " + path]
+    assert moved.possible_replacement == "POST " + path
+    assert moved.impact
+    assert "deploy_group_config" in moved.impact.tools
+    assert report.operations["GET /other"].impact is None
+    assert "GET /other" in markdown([report], 0)
+    assert "GET /system/info" in report.missing_from_both
+
+
+def test_error_only_changes_have_shared_test_guidance() -> None:
+    """A ubiquitous 403 addition need not trigger every endpoint's workflow tests."""
+    old = _doc()
+    new = deepcopy(old)
+    for item in new["paths"].values():
+        for op in item.values():
+            op["responses"]["403"] = {"description": "Forbidden"}
+    new["paths"]["/health"]["get"]["responses"]["403"].update(_json({"type": "string"}))
+    report = _diff(old, new)
+    assert report.summary["error_only"] == 3
+    assert "tests/unit/test_error_sanitization.py" in report.summary["tests"]
+    assert "tests/unit/test_pipelines.py" not in report.summary["tests"]
+    assert markdown([report], 0).count("/responses/403") == 1
+    assert "`/responses/403` added on 3 operations" in markdown([report], 0)
+
+
+def test_shared_errors_are_separate_from_success_responses() -> None:
+    """One error component change can reach many paths without changing their successful payloads."""
+    old = _doc()
+    old["components"]["schemas"]["Error"] = {"type": "object", "properties": {"status": {"type": "integer"}}}
+    for item in old["paths"].values():
+        for op in item.values():
+            op["responses"]["5XX"] = _json(_ref("Error"))
+    old["paths"]["/health"]["get"]["responses"]["200"] = _json(_ref("Error"))
+    new = deepcopy(old)
+    del new["components"]["schemas"]["Error"]["properties"]["status"]
+    report = _diff(old, new)
+    assert report.operations[_PIPELINE].error_only
+    assert not report.operations["GET /health"].error_only
+    assert report.summary["mapped_error_only"] == 2
+    assert "tests/unit/test_leader_overview.py" in report.summary["tests"]
+    assert "tests/unit/test_pipeline_api.py" not in report.summary["tests"]
+
+
+def test_literal_defaults_and_boolean_schema_changes() -> None:
+    """Names in literal values are data and OpenAPI 3.1 supports boolean schemas."""
+    old = _doc()
+    props = old["components"]["schemas"]["Item"]["properties"]
+    props["payload"] = {"default": {"description": "before"}}
+    props["extension"] = True
+    new = deepcopy(old)
+    new_props = new["components"]["schemas"]["Item"]["properties"]
+    new_props["payload"]["default"]["description"] = "after"
+    new_props["extension"] = False
+    report = _diff(old, new)
+    changes = report.components[_SCHEMA + "Item"].changes
+    assert {c.location: c.risk for c in changes} == {
+        "/properties/payload/default": "review",
+        "/properties/extension": "breaking",
+    }
+    assert changes[1].after == '{"description":"after"}'
+
+
+def test_reference_change_can_narrow_an_existing_enum() -> None:
+    """Catch real-world transitions from a shared enum to a smaller inline set of options."""
+    old = _doc()
+    old["components"]["schemas"]["Mode"] = {"type": "string", "enum": ["a", "b"]}
+    old["components"]["schemas"]["Item"]["properties"]["mode"] = _ref("Mode")
+    new = deepcopy(old)
+    new["components"]["schemas"]["Item"]["properties"]["mode"] = {"type": "string", "enum": ["a"]}
+    report = _diff(old, new)
+    assert report.summary["priority_operations"] == [_WRITE]
+    assert report.operations[_PIPELINE].risk == "review"
+    assert "restricts accepted values" in markdown([report], 0)
+    assert any(
+        change.location.endswith("/mode/enum") and change.before == '"b"' and change.after is None
+        for change in report.components[_SCHEMA + "Item"].changes
+    )
+
+
+def _commit(repo: Path, message: str) -> str:
+    git(repo, "add", "--", "specs")
+    git(
+        repo,
+        "-c",
+        "user.name=Spec Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "-c",
+        "commit.gpgSign=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "commit",
+        "-q",
+        "-m",
+        message,
+    )
+    return revision(repo, "HEAD")
+
+
+def _repository(tmp_path: Path) -> Path:
+    repo = tmp_path / "local spec clone"
+    (repo / "specs").mkdir(parents=True)
+    git(repo, "init", "--quiet")
+    return repo
+
+
+def test_git_defaults_history_explicit_range_and_multiple_specs(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Select previous commits independently and never read or alter dirty checkout data."""
+    repo = _repository(tmp_path)
+    one = repo / "specs/control-plane.yml"
+    two = repo / "specs/control-plane-v2-full.yml"
+    doc = _doc()
+    one.write_bytes(_snapshot(doc).data)
+    two.write_bytes(_snapshot(doc).data)
+    first = _commit(repo, "start")
+    del doc["paths"]["/health"]
+    one.write_bytes(_snapshot(doc).data)
+    second = _commit(repo, "first release")
+    two.write_bytes(_snapshot(doc).data)
+    third = _commit(repo, "another channel")
+    one.write_text("dirty", encoding="utf-8")
+
+    args = ["--repo", str(repo)]
+    assert main([*args, "--history", "2"]) == 0
+    log = capsys.readouterr().out
+    assert first in log
+    assert second in log
+    assert "4.test" in log
+    assert third not in log
+    out = tmp_path / "new dir/out.json"
+    md = tmp_path / "out.md"
+    opts = [*args, "--json", str(out), "--markdown", str(md)]
+    assert main([*opts, "--spec", "control-plane", "--spec", "specs/control-plane-v2-full.yml", "--fail-on", "breaking"]) == 1
+    reports = json.loads(out.read_text(encoding="utf-8"))["reports"]
+    assert len(reports) == 2
+    for r in reports:
+        assert r["before"]["commit"] == first
+        assert r["after"]["commit"] == third
+        assert r["operations"]["GET /health"]["status"] == "removed"
+        assert r["warnings"] == []
+    assert "GET /health" in md.read_text(encoding="utf-8")
+    assert main([*opts, "--base", "HEAD~1", "--head", third]) == 0
+    scoped = json.loads(out.read_text(encoding="utf-8"))["reports"][0]
+    assert scoped["before"]["commit"] == second
+    assert not scoped["operations"]
+    assert one.read_text(encoding="utf-8") == "dirty"
+    assert revision(repo, "HEAD") == third
+
+
+def test_local_files_cli_yaml_json_and_display_limits(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Compare snapshots offline with numeric status keys and preserve machine-readable detail."""
+    old = tmp_path / "first.yml"
+    new = tmp_path / "second.json"
+    out = tmp_path / "report.json"
+    old.write_text(
+        "openapi: 3.0.3\ninfo: {version: '1'}\npaths:\n  /health:\n    get:\n      responses:\n"
+        "        200: {description: OK}\n  /pipelines:\n    get:\n      responses:\n        '200': {description: OK}\n",
+        encoding="utf-8",
+    )
+    new.write_text('{"openapi":"3.0.3","info":{"version":"2"},"paths":{}}', encoding="utf-8")
+    args = ["--files", str(old), str(new), "--json", str(out), "--limit", "1"]
+    assert main(args) == 0
+    assert "1 more" in capsys.readouterr().out
+    payload = json.loads(out.read_text(encoding="utf-8"))
+    assert payload["schema_version"] == 1
+    report = payload["reports"][0]
+    assert len(report["operations"]) == 2
+    assert report["before"]["sha256"] != report["after"]["sha256"]
+    assert report["after"]["commit"] is None
+    original = out.read_bytes()
+    assert main(args) == 0
+    assert original == out.read_bytes()
+
+
+def test_resume_report_uses_every_reviewed_commit_even_when_versions_repeat(tmp_path: Path) -> None:
+    """A later run includes skipped revisions and uses all previously reviewed channels."""
+    repo = _repository(tmp_path)
+    first = repo / "specs/control-plane.yml"
+    other = repo / "specs/control-plane-v2-full.yml"
+    doc = _doc()
+    first.write_bytes(_snapshot(doc).data)
+    other.write_bytes(_snapshot(doc).data)
+    base = _commit(repo, "baseline")
+    reviewed = tmp_path / "reviewed.json"
+    out = tmp_path / "new.json"
+    args = ["--repo", str(repo), "--markdown", str(tmp_path / "report.md")]
+    assert (
+        main([*args, "--base", base, "--spec", "control-plane", "--spec", "control-plane-v2-full", "--json", str(reviewed)])
+        == 0
+    )
+    original = reviewed.read_bytes()
+    del doc["paths"]["/health"]
+    first.write_bytes(_snapshot(doc).data)
+    _commit(repo, "removed health")
+    del doc["paths"]["/pipelines"]["post"]
+    first.write_bytes(_snapshot(doc).data)
+    head = _commit(repo, "removed writes")
+    followup = [*args, "--since-report", str(reviewed)]
+    assert main([*followup, "--json", str(out), "--fail-on", "breaking"]) == 1
+    one, two = json.loads(out.read_bytes())["reports"]
+    assert one["before"]["commit"] == two["before"]["commit"] == base
+    assert one["after"]["commit"] == two["after"]["commit"] == head
+    assert one["before"]["version"] == one["after"]["version"]
+    assert set(one["operations"]) == {"GET /health", _WRITE}
+    assert not two["operations"]
+    for extra in (["--json", str(reviewed)], ["--spec", "mgmt-plane"], ["--base", head]):
+        with pytest.raises(SystemExit) as exc:
+            main([*followup, *extra])
+        assert exc.value.code == 2
+    assert reviewed.read_bytes() == original
+
+
+@pytest.mark.parametrize("value", [{}, {"schema_version": 1, "reports": [{"after": {"file": "old.json", "commit": None}}]}])
+def test_reject_invalid_baseline(value: Object, tmp_path: Path) -> None:
+    """Never silently fall back to HEAD when the reviewed baseline is unavailable."""
+    path = tmp_path / "report.json"
+    path.write_text(json.dumps(value), encoding="utf-8")
+    with pytest.raises(SystemExit) as error:
+        main(["--since-report", str(path)])
+    assert error.value.code == 2
+
+
+def test_review_gate_separates_unknown_breakage_and_mapped_deprecations(tmp_path: Path) -> None:
+    """The optional check should trigger only at the requested mapped risk level."""
+    old = _doc()
+    old["paths"]["/unknown"] = {"get": _get({})}
+    new = deepcopy(old)
+    del new["paths"]["/unknown"]
+    before, after = tmp_path / "old.json", tmp_path / "new.json"
+    before.write_bytes(_snapshot(old).data)
+    after.write_bytes(_snapshot(new).data)
+    args = ["--files", str(before), str(after), "--fail-on"]
+    assert main([*args, "review"]) == 0
+    new["paths"]["/pipelines"]["get"]["deprecated"] = True
+    after.write_bytes(_snapshot(new).data)
+    assert "### Newly deprecated\n\n- `GET /pipelines`\n" in markdown([_diff(old, new)], 1)
+    assert main([*args, "breaking"]) == 0
+    assert main([*args, "review"]) == 1
+
+
+def test_history_hints_use_top_level_info_and_skip_schema_version_fields() -> None:
+    """The production and full specs use different indentation and info placement."""
+    data = b'openapi: 3.1.0\npaths: {}\ninfo:\n    description: |\n        Some text\n\n    version: "4.21"\ncomponents: {}'
+    assert Snapshot("v2.yml", data).version_hint() == "4.21"
+    assert Snapshot("other.yml", b"other:\n  version: 1").version_hint() == "unknown"
+
+
+def test_ref_warnings_and_review_exit(tmp_path: Path) -> None:
+    """Missing and external targets stay visible, including in otherwise identical specs."""
+    doc = _doc()
+    doc["paths"]["/health"] = {"get": _get({"$ref": "https://example.invalid/common.yml#/Type"})}
+    del doc["components"]["schemas"]["Function"]
+    file = tmp_path / "invalid.json"
+    file.write_bytes(_snapshot(doc).data)
+    report = _diff(doc, doc)
+    assert len(report.warnings) == 2
+    assert "Unresolved" in markdown([report], 0)
+    assert main(["--files", str(file), str(file), "--fail-on", "review"]) == 1
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [["--spec", "../bad"], ["--head", "--all"], ["--history", "0"], ["--base", "nonexistent"], ["--spec", "missing.yml"], []],
+)
+def test_invalid_revision_and_missing_baseline_fail_cleanly(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], extra: list[str]
+) -> None:
+    """Never substitute an empty document for an unavailable revision."""
+    repo = _repository(tmp_path)
+    (repo / "specs/control-plane.yml").write_bytes(_snapshot(_doc()).data)
+    _commit(repo, "only one")
+    with pytest.raises(SystemExit) as exc:
+        main(["--repo", str(repo), *extra])
+    assert exc.value.code == 2
+    assert "Traceback" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"openapi: 3.1.0\npaths: {}\npaths: {}",
+        b'{"openapi":"3.1.0","paths":{},"paths":{}}',
+        b"openapi: 3.1.0\npaths: !!python/object/apply:builtins.str [x]",
+        b"paths: {}",
+        b"openapi: 3.1.0\npaths: []",
+        b"invalid yaml: [",
+    ],
+)
+def test_duplicate_keys_unsafe_tags_and_bad_schemas(content: bytes) -> None:
+    """Malformed documents are not usable baselines."""
+    with pytest.raises(ValueError, match=r"test\.yml"):
+        Snapshot("test.yml", content).parse()
+
+
+def test_yaml_fields_and_native_null() -> None:
+    """OpenAPI field names such as 'on' and '=' must survive loading."""
+    snap = Snapshot("test.yml", b"openapi: 3.1.0\npaths: {}\ninfo: {on: false, off: true, sample: =, other: null}")
+    assert snap.parse()["info"] == {"on": False, "off": True, "sample": "=", "other": None}
+
+
+def test_output_conflicts_and_errors_do_not_overwrite_input(tmp_path: Path) -> None:
+    """Reject input/output collisions before writing any file."""
+    file = tmp_path / "spec.yml"
+    file.write_bytes(_snapshot(_doc()).data)
+    args = ["--files", str(file), str(file)]
+    out = tmp_path / "report.out"
+    for extra in (
+        ["--markdown", str(file)],
+        ["--json", str(out), "--markdown", str(out)],
+        ["--base", "HEAD"],
+        ["--limit", "-1"],
+    ):
+        with pytest.raises(SystemExit) as exc:
+            main([*args, *extra])
+        assert exc.value.code == 2
+    assert file.read_bytes() == _snapshot(_doc()).data
+    assert not out.exists()

@@ -26,6 +26,12 @@ MCP server exposing Cribl deployment metadata through tools. Uses FastMCP 4 and 
 uv run snc-cribl-mcp                       # run server via console script
 uv run python -m snc_cribl_mcp.server      # run server via module
 
+# Offline Cribl API release review (see README, Reviewing Cribl API changes)
+uv run python -m scripts.cribl_spec_diff --history 10
+uv run python -m scripts.cribl_spec_diff --since-report docs/last-reviewed.json --markdown docs/next.md --json docs/next.json
+# For a first review, replace --since-report and its path with --base <last-reviewed-spec-commit>.
+# Inspect the suggested callers and tests, including coverage gaps. Keep scripts/cribl_spec_diff/impact.py in sync with routes.
+
 # Testing (run in this order before committing)
 uv run pytest                              # all tests
 uv run pytest tests/unit/test_server.py   # single file

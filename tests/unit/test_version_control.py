@@ -1275,6 +1275,26 @@ async def test_commit_and_deploy_all_skips_descendant_deploy_after_parent_deploy
     assert harness.deploy_order == ["sibling"]
 
 
+async def test_sdk_group_history_fallback_requests_only_latest_commit(httpx_mock: HTTPXMock) -> None:
+    """Use the current pagination contract when group inventory omits git.commit."""
+    config = CriblConfig(url="https://cribl.example.test/api/v1", username="user", password="pass", timeout_ms=1000)
+    security = Security(bearer_auth="test-token")
+    latest = "123abcd" + "0" * 33
+    target = vc.GroupTarget(product=ProductsCore.EDGE, group_id="linux", config_version=latest[:7])
+    httpx_mock.add_response(
+        method="GET",
+        json={"count": 1, "items": [{"hash": latest}], "offset": 0, "limit": 1, "totalCount": 20},
+    )
+    async with create_control_plane(config, security=security) as client:
+        resolved = ResolvedControlPlane(server_name="test", config=config, client=client, security=security)
+        status, _ = await vc._group_status_from_raw(resolved, target, {})
+    assert status["committed_version"] == latest
+    assert status["deployment_pending"] is False
+    [request] = httpx_mock.get_requests()
+    assert request.url.path == "/api/v1/m/linux/version"
+    assert dict(request.url.params) == {"limit": "1", "offset": "0"}
+
+
 @pytest.mark.parametrize("messages", [["raw remote push output"], []])
 async def test_push_accepts_real_sdk_string_response(httpx_mock: HTTPXMock, messages: list[str]) -> None:
     """The installed SDK must parse successful HTTP push responses without model-item serialization."""
@@ -1308,6 +1328,7 @@ async def _sdk_workflow_response(  # ruff: ignore[complex-structure] - model eac
     elif path == "/products/edge/groups/linux":
         result = await harness._get_group(product=ProductsCore.EDGE, id="linux")
     elif path == "/products/edge/groups/linux/deploy":
+        assert request.method == "POST"
         result = await harness._deploy(product=ProductsCore.EDGE, id="linux", version=body["version"])
     elif path == "/version/status":
         result = await harness._status(server_url=scoped_url)

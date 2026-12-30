@@ -719,6 +719,7 @@ snc-cribl-mcp/
 │   ├── resources.py      # MCP resource definitions
 │   └── server.py         # FastMCP app entry point
 ├── scripts/
+│   ├── cribl_spec_diff/   # Offline OpenAPI changelog and MCP review plan
 │   └── check_dead_code.py # AST entry-point reachability gate
 ├── tests/
 │   └── unit/             # Unit tests with pytest
@@ -742,6 +743,59 @@ operations use the SDK-owned HTTP client and preserve raw JSON. SDK 0.14–0.15 
 pipeline function settings. SDK 0.15 also omits OpenTelemetry input and Cribl Lake output
 fields. Collection reads follow pagination to exhaustion. Saved collector jobs and Pack
 source and destination reads still use their SDK methods.
+
+### Reviewing Cribl API changes
+
+Run the comparison from this repository. It reads Git objects in the sibling
+`../cribl-openapi-spec` clone, leaving both checkouts alone. Use `--repo PATH` for
+another clone. Update that clone separately when you want newer revisions. The
+comparison runs offline and needs no Leader credentials.
+
+```bash
+# Find the product build and exact commit for each release or spec correction.
+uv run python -m scripts.cribl_spec_diff --history 10
+
+# Quick look at the last change to specs/control-plane.yml.
+uv run python -m scripts.cribl_spec_diff
+
+# Review the entire interval since a known baseline, even if several releases passed.
+uv run python -m scripts.cribl_spec_diff --base 11cc210 --head 19d764b \
+  --markdown docs/cribl-api-4.21.1.md --json docs/cribl-api-4.21.1.json
+
+# After reviewing that report, use its ending commit as the next baseline.
+uv run python -m scripts.cribl_spec_diff --since-report docs/cribl-api-4.21.1.json \
+  --markdown docs/cribl-api-next.md --json docs/cribl-api-next.json
+```
+
+Keep the JSON from the last completed review. Cribl sometimes changes the spec
+without changing `info.version`. Without a baseline, the tool uses the previous
+commit that touched each selected file and compares it to `HEAD` or `--head`.
+`--since-report` reuses the Git revisions and spec selection from the report.
+Use a new output path for each review. Generated reports under `docs/` stay local.
+
+- Repeat `--spec control-plane --spec control-plane-v2-full` for separate reports in
+  one run. The full v2 spec can flag changes to direct HTTP routes absent from the
+  standard spec. Confirm v1 behavior independently. Prefer unexpanded specs because
+  resolved files can contain depth limits and omit component definitions.
+- Use `--files old.yml new.json` to compare two local OpenAPI 3 documents, including
+  uncommitted edits. The default Git mode ignores working tree edits.
+- Start with the mapped potential breaks. Check the named modules and SDK methods,
+  run the suggested focused tests, and verify any changed runtime assumptions.
+  Review shared errors, unmapped changes and routes missing from both specs separately.
+  A clean diff cannot detect undocumented server behavior or SDK-only regressions.
+- Markdown shows 20 details per section by default. Use `--limit 0` for all rows.
+  JSON schema version 1 records provenance, all detected findings with bounded value
+  previews, component consumers, per-operation risk, tools, source and test files,
+  documentation-only subjects, coverage gaps and warnings.
+- By default a successful comparison exits 0. `--fail-on breaking` exits 1 on a
+  potential break affecting a mapped operation. `--fail-on review` also includes
+  review-level changes. Either gate returns 1 on comparison warnings. Input or
+  command errors return 2. A gate still writes the reports before exiting.
+
+The review map in [impact.py](scripts/cribl_spec_diff/impact.py) associates HTTP
+methods and path templates with likely callers. Update it when tools or transports
+change. Tests check registration names, module and test paths, the direct HTTP
+resource registry and Pack categories. Verify the suggested callers in the code.
 
 ### Running Tests
 

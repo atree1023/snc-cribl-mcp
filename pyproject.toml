@@ -116,6 +116,7 @@ unsound-return = "error"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]  # Exercise the local scripts package under --import-mode=importlib.
 minversion = "8.4"
 addopts = [
   "-ra",

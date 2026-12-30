@@ -489,7 +489,8 @@ async def _group_status_from_raw(
     committed_version = target.committed_version
     if committed_version is None:
         history = await resolved.client.versions.commits.list_async(
-            count=1,
+            limit=1,
+            offset=0,
             server_url=_group_server_url(resolved.config.base_url_str, target.group_id),
             timeout_ms=resolved.config.timeout_ms,
         )
