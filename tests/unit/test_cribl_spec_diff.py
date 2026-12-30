@@ -832,6 +832,153 @@ def test_report_merges_all_referenced_positions_and_keeps_highest_risk(tmp_path:
         assert md.count(f"`{location}`") == 1
 
 
+@pytest.mark.parametrize("initial", [{}, {"uniqueItems": False}])
+def test_only_enforcing_unique_request_items_breaks_writers(initial: Object, tmp_path: Path) -> None:
+    """Removing a uniqueness constraint expands the set of accepted inputs."""
+    old = _doc()
+    old["components"]["schemas"]["Item"]["properties"]["values"] = {"type": "array", **initial}
+    new = deepcopy(old)
+    new["components"]["schemas"]["Item"]["properties"]["values"]["uniqueItems"] = True
+    report = _diff(old, new)
+    assert report.summary["priority_operations"] == [_WRITE]
+    assert report.operations[_PIPELINE].risk == "review"
+    assert _gate(tmp_path, old, new) == 1
+    assert _gate(tmp_path, new, old) == 0
+
+
+def _tagged(tag: str) -> Object:
+    return {"type": "object", "required": ["kind"], "properties": {"kind": {"const": tag}}}
+
+
+@pytest.mark.parametrize(
+    ("original", "extra", "overlap"),
+    [
+        ([{"type": "string"}, {"type": "integer"}], {"enum": ["a"]}, True),
+        ([{"type": "string"}], {"type": "integer"}, False),
+        ([{"type": "number"}], {"type": "integer"}, True),
+        ([{"type": ["string", "null"]}], {"const": None}, True),
+        ([{"enum": ["a", "b"]}], {"const": "c"}, False),
+        ([{"enum": ["a", "b"]}], {"const": "a"}, True),
+        ([{"type": "string"}], False, False),
+        ([{"type": "integer"}], {"enum": [False]}, False),
+        ([{"type": "integer"}], {"enum": [1.0]}, True),
+        ([_tagged("csv")], _tagged("json"), False),
+        ([_tagged("csv")], _tagged("csv"), True),
+        ([{"type": "object"}], {"type": "object", "required": ["id"]}, True),
+        ([_ref("Text")], _ref("Choice"), True),
+        ([_ref("Function")], _ref("Choice"), False),
+    ],
+)
+def test_new_one_of_branch_can_invalidate_existing_inputs(
+    original: list[object], extra: object, tmp_path: Path, *, overlap: bool
+) -> None:
+    """Unions require distinct matches only for oneOf, and only requests should block writers."""
+    old = _doc()
+    schemas = old["components"]["schemas"]
+    schemas.update({"Text": {"type": "string"}, "Choice": {"enum": ["x"]}})
+    schemas["Item"]["properties"]["value"] = {"oneOf": original}
+    new = deepcopy(old)
+    new["components"]["schemas"]["Item"]["properties"]["value"]["oneOf"].append(extra)
+    assert _diff(old, new).summary["priority_operations"] == ([_WRITE] if overlap else [])
+    assert _gate(tmp_path, old, new) == int(overlap)
+    for doc in (old, new):
+        value = doc["components"]["schemas"]["Item"]["properties"]["value"]
+        value["anyOf"] = value.pop("oneOf")
+    assert _gate(tmp_path, old, new) == 0
+
+
+@pytest.mark.parametrize("disabled", [False, _ref("Never")])
+def test_one_of_disabled_branch_only_matters_when_enabled(disabled: object, tmp_path: Path) -> None:
+    """Enabling a branch can introduce overlap, while dropping a disabled alternative cannot."""
+    old = _doc()
+    old["components"]["schemas"]["Never"] = False
+    old["components"]["schemas"]["Text"] = {"type": "string"}
+    old["paths"]["/pipelines"]["post"]["requestBody"] = _json({"oneOf": [_ref("Text"), disabled]})
+    new = deepcopy(old)
+    new["paths"]["/pipelines"]["post"]["requestBody"] = _json({"oneOf": [_ref("Text")]})
+    assert _gate(tmp_path, old, new) == 0
+    new["paths"]["/pipelines"]["post"]["requestBody"] = _json({"oneOf": [_ref("Text"), {"const": "a"}]})
+    assert _gate(tmp_path, old, new) == 1
+
+
+def test_one_of_replacement_cannot_overlap_removed_alternative() -> None:
+    """Only retained branches can cause ambiguous matches after an alternative is renamed."""
+    old = _doc()
+    old["components"]["schemas"].update({"Text": {"type": "string"}, "TextUpdate": {"type": "string"}})
+    old["paths"]["/pipelines"]["post"]["requestBody"] = _json({"oneOf": [_ref("Text"), _ref("Item")]})
+    new = deepcopy(old)
+    new["paths"]["/pipelines"]["post"]["requestBody"] = _json({"oneOf": [_ref("TextUpdate"), _ref("Item")]})
+    changes = _diff(old, new).operations[_WRITE].changes
+    assert {change.reason for change in changes} == {"accepted schema branch removed", "oneOf branch changed"}
+
+
+@pytest.mark.parametrize(("added_type", "breaking"), [("new_connector", False), ("kafka", True)])
+def test_connector_one_of_distinguishes_referenced_type_tags(added_type: str, tmp_path: Path, *, breaking: bool) -> None:
+    """Cribl defines some required connector tags through separate TypeOptions components."""
+    old = _doc()
+    schemas = old["components"]["schemas"]
+    schemas["TypeOptions"] = {"type": "string", "enum": ["kafka"]}
+    schemas["Kafka"] = {
+        "type": "object",
+        "required": ["type"],
+        "properties": {"type": {**_ref("TypeOptions"), "description": "Connector type identifier."}},
+    }
+    old["paths"]["/pipelines"]["post"]["requestBody"] = _json({"oneOf": [_ref("Kafka")]})
+    new = deepcopy(old)
+    new["components"]["schemas"]["AddedType"] = {"enum": [added_type]}
+    new["components"]["schemas"]["Added"] = {
+        "type": "object",
+        "required": ["type"],
+        "properties": {"type": _ref("AddedType")},
+    }
+    new["paths"]["/pipelines"]["post"]["requestBody"] = _json({"oneOf": [_ref("Kafka"), _ref("Added")]})
+    assert _gate(tmp_path, old, new) == int(breaking)
+
+
+@pytest.mark.parametrize(
+    ("target", "sibling", "breaking"),
+    [
+        (["a"], ["a", "b"], True),
+        (["a", "b"], ["b"], True),
+        (["a"], ["b"], True),
+        (["a", "b", "c"], ["a", "b"], False),
+        (["a", "b"], ["a", "b", "c"], False),
+    ],
+)
+def test_schema_reference_and_sibling_enums_both_limit_inputs(
+    target: list[str], sibling: list[str], tmp_path: Path, *, breaking: bool
+) -> None:
+    """An alias cannot override the referenced enum, regardless of which side narrows it."""
+    old = _doc()
+    old["paths"]["/pipelines"]["post"]["requestBody"] = _json({"enum": ["a", "b"]})
+    new = deepcopy(old)
+    new["components"]["schemas"].update({"Mode": {"enum": target}, "Alias": {**_ref("Mode"), "enum": sibling}})
+    new["paths"]["/pipelines"]["post"]["requestBody"] = _json(_ref("Alias"))
+    assert _gate(tmp_path, old, new) == int(breaking)
+
+
+def test_schema_reference_siblings_preserve_nested_constraints(tmp_path: Path) -> None:
+    """Colliding object keywords must keep restrictions from both schema locations."""
+    old = _doc()
+    original = {"properties": {"name": {"maxLength": 50}}}
+    old["paths"]["/pipelines"]["post"]["requestBody"] = _json(original)
+    new = deepcopy(old)
+    new["components"]["schemas"]["Options"] = {"properties": {"name": {"maxLength": 10}}}
+    new["paths"]["/pipelines"]["post"]["requestBody"] = _json({**_ref("Options"), **original})
+    assert _gate(tmp_path, old, new) == 1
+
+
+def test_non_schema_reference_siblings_retain_reference_behavior(tmp_path: Path) -> None:
+    """A shared response with its own description should remain equivalent to the inline response."""
+    old = _doc()
+    new = deepcopy(old)
+    response = new["paths"]["/pipelines"]["get"]["responses"]["200"]
+    new["components"]["responses"] = {"Page": {**response, "description": "Shared"}}
+    new["paths"]["/pipelines"]["get"]["responses"]["200"] = {"$ref": "#/components/responses/Page", "description": "Success"}
+    assert _gate(tmp_path, old, new) == 0
+    assert not any(c.location.endswith("/allOf") for c in _diff(old, new).operations[_PIPELINE].changes)
+
+
 def _commit(repo: Path, message: str) -> str:
     git(repo, "add", "--", "specs")
     git(

@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from urllib.parse import unquote
 
 from .inputs import Object, Snapshot
+from .schemas import conjoin
 
 METHODS = frozenset({"get", "post", "put", "patch", "delete", "head", "options", "trace"})
 ERROR_STATUS = re.compile(r"[45](?:\d\d|XX)")
@@ -191,18 +192,24 @@ class Contract:
     def definition(self, obj: object) -> object:
         """Follow local aliases, leaving nested references for the field walker."""
         seen: set[str] = set()
+        layers: list[tuple[bool, Object]] = []
         while isinstance(obj, dict) and isinstance(ref := obj.get("$ref"), str):
-            if ref in seen:
+            pointer = unquote(ref)
+            if pointer in seen:
                 return None
-            seen.add(ref)
-            target = self.target(unquote(ref))
-            # A true schema accepts everything, so its siblings supply the
-            # entire constraint. A false schema stays unsatisfiable.
-            if target is True and len(obj) > 1:
-                target = {}
-            if isinstance(target, dict) and len(obj) > 1:
-                target = {**target, **{key: value for key, value in obj.items() if key != "$ref"}}
-            obj = target
+            seen.add(pointer)
+            if len(obj) > 1:
+                schema = pointer.startswith("#/components/schemas/") or "schema" in pointer.split("/")[4:]
+                layers.append((schema, {key: value for key, value in obj.items() if key != "$ref"}))
+            obj = self.target(pointer)
+        for schema, siblings in reversed(layers):
+            if obj is True:
+                obj = {}
+            if isinstance(obj, dict):
+                if schema and not str(self.metadata["openapi"]).startswith("3.0."):
+                    obj = conjoin(obj, siblings)
+                else:
+                    obj = {**obj, **siblings}
         return obj
 
     def _targets(self, references: Iterable[str]) -> set[str]:

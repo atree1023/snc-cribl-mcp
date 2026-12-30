@@ -8,6 +8,7 @@ from itertools import zip_longest
 
 from .contracts import NAME_MAPS, Contract, escape
 from .inputs import Object
+from .schemas import may_overlap
 
 RANK = {"breaking": 0, "review": 1, "additive": 2}
 _DOCS = frozenset(
@@ -126,6 +127,8 @@ def _request_constraint(key: str, old: object, new: object) -> str | None:
         return "request schema restricted"
     if key in _BOUNDS and _tighter_bound(key, old, new):
         return f"request {key} tightened"
+    if key == "uniqueItems" and new is True and old is not True:
+        return "request array items must be unique"
     if key in _COMPOSITION and old is _MISSING and isinstance(new, list) and _restricts_composition(key, new):
         return f"request {key} constraint added"
     return None
@@ -269,6 +272,19 @@ def _branch_pairs(old: list[object], new: list[object]) -> Iterator[tuple[int | 
     yield from zip_longest(sorted(removed), sorted(added))
 
 
+def _branch_edits(old: list[object], new: list[object]) -> Iterator[tuple[str, object, object]]:
+    """Use reference names when unambiguous, otherwise preserve positions and duplicates."""
+    if all(isinstance(v, dict) and "$ref" in v for v in old + new):
+        left, right = ({v["$ref"]: v for v in branch if isinstance(v, dict)} for branch in (old, new))
+        if len(left) == len(old) and len(right) == len(new):
+            for ref in sorted(left.keys() | right.keys()):
+                yield ref, left.get(ref, _MISSING), right.get(ref, _MISSING)
+            return
+
+    for i, j in _branch_pairs(old, new):
+        yield str(j if j is not None else i), old[i] if i is not None else _MISSING, new[j] if j is not None else _MISSING
+
+
 @dataclass(slots=True)
 class Diff:
     """Compare a pair of subjects. Do not expand arbitrary graphs recursively."""
@@ -279,20 +295,23 @@ class Diff:
     documentation_changed: bool = field(default=False, init=False)
     _active_refs: set[tuple[str | int, str | int]] = field(default_factory=set, init=False)
 
+    def _roles_at(self, path: Path) -> set[str]:
+        if path and path[0] in {"parameters", "requestBody"}:
+            return {"request"}
+        if path and path[0] == "responses":
+            return {"response"}
+        return self.roles
+
     def _change(
         self, path: Path, old: object, new: object, signal: tuple[str, str] | None = None, *, container: str = ""
     ) -> Change:
-        roles = self.roles
-        if path[0] in {"parameters", "requestBody"}:
-            roles = {"request"}
-        elif path[0] == "responses":
-            roles = {"response"}
         literal = not container and path[-1] in {"default", "const", "enum"}
         if not container and path[-1] in _COMPOSITION and isinstance(new, list):
             definition = [self.after.definition(branch) for branch in new]
         else:
             definition = new if literal else self.after.definition(new)
-        risk, reason = signal or _risk(path[-1], container, old, definition, roles)
+        previous = self.before.definition(old) if container in _COMPOSITION else old
+        risk, reason = signal or _risk(path[-1], container, previous, definition, self._roles_at(path))
         return Change(
             "/" + "/".join(map(escape, path)),
             risk,
@@ -316,7 +335,7 @@ class Diff:
         left = self.before.definition(old)
         right = self.after.definition(new)
         signal = ("review", "schema reference changed")
-        is_request = "request" in self.roles or (path and path[0] in {"requestBody", "parameters"})
+        is_request = "request" in self._roles_at(path)
         if is_request and right is False and left is not False:
             signal = ("breaking", "request schema rejects every value")
         elif isinstance(left, dict) and isinstance(right, dict) and "enum" in right:
@@ -364,11 +383,7 @@ class Diff:
         # entire enum has the opposite meaning to removing one member.
         if not container and path[-1] != "required" and (old is _MISSING or new is _MISSING):
             signal = ("review", "enum changed") if path[-1] == "enum" else None
-            if (
-                path[-1] == "enum"
-                and new is not _MISSING
-                and ("request" in self.roles or path[0] in {"requestBody", "parameters"})
-            ):
+            if path[-1] == "enum" and new is not _MISSING and "request" in self._roles_at(path):
                 signal = ("breaking", "new enum restricts accepted values")
             yield self._change(path, old, new, signal)
             return
@@ -386,19 +401,21 @@ class Diff:
 
     def _branches(self, path: Path, old: list[object], new: list[object]) -> Iterator[Change]:
         """Match stable alternatives first, then diff edits and unmatched additions or removals."""
-        if all(isinstance(v, dict) and "$ref" in v for v in old + new):
-            left, right = ({v["$ref"]: v for v in branch if isinstance(v, dict)} for branch in (old, new))
-            if len(left) == len(old) and len(right) == len(new):
-                yield from self._mapping(path, left, right, names=True)
-                return
-
-        for i, j in _branch_pairs(old, new):
-            yield from self.walk(
-                old[i] if i is not None else _MISSING,
-                new[j] if j is not None else _MISSING,
-                (*path, str(j if j is not None else i)),
-                container=path[-1],
-            )
+        edits = list(_branch_edits(old, new))
+        # A removed alternative cannot match twice alongside its replacement.
+        before, after = self.before.definition, self.after.definition
+        retained = []
+        if path[-1] == "oneOf" and "request" in self._roles_at(path):
+            retained = [before(a) for _, a, b in edits if a is not _MISSING and b is not _MISSING]
+        for name, left, right in edits:
+            child = (*path, name)
+            if retained and right is not _MISSING and (left is _MISSING or before(left) is False):
+                addition = after(right)
+                if any(may_overlap(branch, addition, before, after) for branch in retained):
+                    signal = ("breaking", "new oneOf branch may overlap existing inputs")
+                    yield self._change(child, left, right, signal, container=path[-1])
+                    continue
+            yield from self.walk(left, right, child, container=path[-1])
 
     def walk(self, old: object, new: object, path: Path = (), *, container: str = "") -> Iterator[Change]:
         """Compare named maps, unordered schema constraints and ordered arrays separately."""
